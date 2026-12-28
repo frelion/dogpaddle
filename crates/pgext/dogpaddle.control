@@ -1,0 +1,6 @@
+comment = 'dogpaddle: DBSP-powered incremental materialized views for PostgreSQL'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'dogpaddle'
+relocatable = false
+superuser = true
+trusted = false

@@ -1,0 +1,22 @@
+[package]
+name = "dogpaddle-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5"
+dbsp = "=0.401.0"
+feldera-storage = "=0.401.0"
+feldera-types = "=0.401.0"
+libc = "0.2"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
