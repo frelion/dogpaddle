@@ -13,7 +13,10 @@ use pgrx::bgworkers::{
 use pgrx::prelude::*;
 
 use crate::catalog::PgCatalogRepo;
-use crate::kernel::config::{configured_database, configured_max_slot_lag_bytes};
+use crate::journal::FsJournalAdmin;
+use crate::kernel::config::{
+    configured_database, configured_max_journal_bytes, configured_max_slot_lag_bytes,
+};
 use crate::kernel::latch::{my_proc_pid, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
 use crate::kernel::shmem;
@@ -23,6 +26,7 @@ use super::storage::FsStateStore;
 
 #[derive(Default)]
 struct PgWorkerHost {
+    decoder: Option<DynamicBackgroundWorker>,
     workers: HashMap<i64, DynamicBackgroundWorker>,
 }
 
@@ -32,10 +36,51 @@ impl PgWorkerHost {
             pgrx::log!("dogpaddle: terminating view worker for view_id={view_id}");
             let _ = worker.terminate().wait_for_shutdown();
         }
+        self.terminate_decoder();
     }
 }
 
 impl WorkerHost for PgWorkerHost {
+    fn is_decoder_running(&mut self) -> bool {
+        match self.decoder.as_ref() {
+            None => false,
+            Some(w) => match w.pid() {
+                Ok(_) | Err(BackgroundWorkerStatus::NotYetStarted) => true,
+                Err(_) => {
+                    self.decoder = None;
+                    false
+                }
+            },
+        }
+    }
+
+    fn spawn_decoder(&mut self) {
+        match BackgroundWorkerBuilder::new("dogpaddle decoder")
+            .set_type("dogpaddle decoder")
+            .set_library("dogpaddle")
+            .set_function("dogpaddle_decoder_main")
+            .enable_spi_access()
+            .set_restart_time(None)
+            .set_notify_pid(my_proc_pid())
+            .load_dynamic()
+        {
+            Ok(handle) => {
+                pgrx::log!("dogpaddle: launched shared decoder BGW");
+                self.decoder = Some(handle);
+            }
+            Err(err) => {
+                pgrx::warning!("dogpaddle: failed to launch shared decoder BGW: {err:?}");
+            }
+        }
+    }
+
+    fn terminate_decoder(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            pgrx::log!("dogpaddle: terminating shared decoder BGW");
+            let _ = decoder.terminate().wait_for_shutdown();
+        }
+    }
+
     fn stale_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64> {
         self.workers
             .keys()
@@ -144,13 +189,17 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 repl_conninfo: info.repl_conninfo.clone(),
             };
             let store = FsStateStore::from_config(&info.data_directory);
+            let journal = FsJournalAdmin::new(store.journal_dir());
             let mut deps = SupervisorDeps {
                 catalog: &catalog,
                 workers: &mut host,
                 slots: &slots,
+                publications: &catalog,
+                journal: &journal,
                 state_store: &store,
                 observer: &observer,
                 max_slot_lag_bytes: configured_max_slot_lag_bytes(),
+                max_journal_bytes: configured_max_journal_bytes(),
             };
             reconcile_once(&mut deps);
         }

@@ -296,7 +296,11 @@ include = 'dogpaddle_test.conf'
         wait_for_catchup(sock_dir, "sales_summary")
         assert_multiset_equal(sock_dir, "public.sales_summary", REF_SQL, "t2-after-5-txns")
 
+        deadline = time.monotonic() + 5.0
         _, _, applied1, cp_lsn1, cp_uuid1 = get_view_checkpoint_info(sock_dir, "sales_summary")
+        while cp_uuid1 == cp_uuid0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+            _, _, applied1, cp_lsn1, cp_uuid1 = get_view_checkpoint_info(sock_dir, "sales_summary")
         assert cp_uuid1 != cp_uuid0, (
             f"expected periodic checkpoint rotation after 5 txns, still {cp_uuid1}"
         )
@@ -318,16 +322,18 @@ include = 'dogpaddle_test.conf'
             in ("t", "true")
         ), f"expected applied_lsn ({applied2}) > checkpoint_lsn ({cp_lsn2})"
 
-        # Verify slot confirmed_flush_lsn <= checkpoint_lsn invariant!
+        # Verify shared slot exists and Decoder already advanced PG confirmed_flush_lsn
+        # past checkpoint_lsn (local journal decouples PG pg_wal from view checkpoints).
         slot_cf = psql(
             sock_dir,
             "SELECT confirmed_flush_lsn::text FROM pg_replication_slots "
-            "WHERE slot_name = 'dogpaddle_slot_sales_summary'",
+            "WHERE slot_name = 'dogpaddle_slot_shared'",
         )
+        assert slot_cf, "expected shared slot 'dogpaddle_slot_shared' to exist"
         assert (
-            psql(sock_dir, f"SELECT ('{slot_cf}'::pg_lsn <= '{cp_lsn2}'::pg_lsn)::text")
+            psql(sock_dir, f"SELECT ('{slot_cf}'::pg_lsn >= '{cp_lsn2}'::pg_lsn)::text")
             in ("t", "true")
-        ), f"INVARIANT VIOLATION: slot confirmed_flush ({slot_cf}) > checkpoint_lsn ({cp_lsn2})!"
+        ), f"expected Decoder to advance shared slot ({slot_cf}) >= checkpoint_lsn ({cp_lsn2})"
 
         # Terminate View BGW with SIGTERM and write 2 more txns while it restarts!
         log_offset = server_log.stat().st_size
@@ -426,7 +432,6 @@ include = 'dogpaddle_test.conf'
         # Test 5: WAL replication slot lag circuit breaker via SIGHUP reload
         # ------------------------------------------------------------------
         print("[test 5] WAL replication slot lag circuit breaker (SIGHUP reload)...")
-        # Pin checkpoint_lsn (huge intervals) and lower max_slot_lag_kb to 64 KiB.
         write_guc_override(
             pgdata,
             {
@@ -440,35 +445,56 @@ include = 'dogpaddle_test.conf'
         psql(sock_dir, "SELECT pg_reload_conf();")
         time.sleep(0.3)
 
-        # Generate ~500 KiB of WAL in source table transactions so applied_lsn advances
-        # while checkpoint_lsn (and thus slot restart_lsn / confirmed_flush_lsn) stays pinned.
-        for i in range(20):
-            oid = 500 + i
-            psql(
-                sock_dir,
-                f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, repeat('W', 30000));",
-            )
+        # If the lag fuse didn't already trip immediately on reload, stall the shared
+        # Decoder BGW with SIGSTOP while generating ~500 KiB of WAL.
+        dec_pid_str = psql(
+            sock_dir,
+            "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle decoder' LIMIT 1",
+        )
+        decoder_pid = int(dec_pid_str) if dec_pid_str else None
+        if decoder_pid is not None:
+            os.kill(decoder_pid, signal.SIGSTOP)
+        try:
+            if decoder_pid is not None:
+                for i in range(20):
+                    oid = 500 + i
+                    psql(
+                        sock_dir,
+                        f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, repeat('W', 30000));",
+                    )
 
-        # Poll until supervisor trips the WAL lag circuit breaker and drops the slot.
-        deadline = time.monotonic() + 20.0
-        tripped = False
-        last_err = ""
-        while time.monotonic() < deadline:
-            row = psql(
-                sock_dir,
-                "SELECT status, COALESCE(last_error, '') FROM dogpaddle.views WHERE view_name = 'sales_summary'",
-            )
-            status, last_err = row.split("|", 1)
-            slot_cnt = int(
-                psql(
+            deadline = time.monotonic() + 20.0
+            tripped = False
+            last_err = ""
+            resumed = decoder_pid is None
+            while time.monotonic() < deadline:
+                row = psql(
                     sock_dir,
-                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_sales_summary'",
+                    "SELECT status, COALESCE(last_error, '') FROM dogpaddle.views WHERE view_name = 'sales_summary'",
                 )
-            )
-            if status == "error" and slot_cnt == 0:
-                tripped = True
-                break
-            time.sleep(0.1)
+                status, last_err = row.split("|", 1)
+                if not resumed and status == "error" and decoder_pid is not None:
+                    try:
+                        os.kill(decoder_pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                    resumed = True
+                slot_cnt = int(
+                    psql(
+                        sock_dir,
+                        "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'",
+                    )
+                )
+                if status == "error" and slot_cnt == 0:
+                    tripped = True
+                    break
+                time.sleep(0.1)
+        finally:
+            if decoder_pid is not None:
+                try:
+                    os.kill(decoder_pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
 
         assert tripped, (
             f"WAL lag circuit breaker did not trip or did not drop slot! last_err={last_err}"
@@ -526,7 +552,7 @@ include = 'dogpaddle_test.conf'
             int(
                 psql(
                     sock_dir,
-                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_sales_summary'",
+                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'",
                 )
             )
             == 0
@@ -535,7 +561,7 @@ include = 'dogpaddle_test.conf'
             int(
                 psql(
                     sock_dir,
-                    "SELECT count(*) FROM pg_publication WHERE pubname = 'dogpaddle_pub_sales_summary'",
+                    "SELECT count(*) FROM pg_publication WHERE pubname = 'dogpaddle_pub_shared'",
                 )
             )
             == 0

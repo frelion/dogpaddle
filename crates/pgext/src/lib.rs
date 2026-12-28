@@ -10,10 +10,13 @@
 mod catalog;
 mod control;
 mod frontend;
+mod journal;
 mod kernel;
 mod sink;
 
-pub use control::{dogpaddle_supervisor_main, dogpaddle_view_worker_main};
+pub use control::{
+    dogpaddle_decoder_main, dogpaddle_supervisor_main, dogpaddle_view_worker_main,
+};
 
 use pgrx::prelude::*;
 

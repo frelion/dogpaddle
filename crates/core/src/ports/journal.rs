@@ -1,0 +1,87 @@
+//! Ports for the local segmented Change Journal and shared Publication management.
+
+use crate::protocol::Lsn;
+use crate::wire::JournalTxRecord;
+
+/// Shared logical replication slot name (one per database).
+pub const SHARED_SLOT_NAME: &str = "dogpaddle_slot_shared";
+
+/// Shared PostgreSQL publication name (one per database).
+pub const SHARED_PUBLICATION_NAME: &str = "dogpaddle_pub_shared";
+
+/// Result of reading committed transactions from the local Change Journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalRead {
+    /// One or more committed transactions with `commit_lsn > after_lsn`, plus
+    /// any segment-header `Relation` payloads needed for the segments read.
+    Batch {
+        relations: Vec<Vec<u8>>,
+        txs: Vec<JournalTxRecord>,
+    },
+    /// Caught up to the Decoder's latest flushed LSN; no newer commits yet.
+    Empty,
+    /// Requested `after_lsn` fell behind the rolling journal retention window
+    /// (older segments were trimmed). The view must auto-resync via cold start.
+    Trimmed { earliest_lsn: Lsn },
+}
+
+/// Summary returned by one rolling journal GC pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JournalGcReport {
+    pub removed_segments: usize,
+    pub remaining_bytes: u64,
+    pub earliest_lsn: Option<Lsn>,
+}
+
+/// Append-only journal writer owned exclusively by the single Decoder BGW.
+pub trait JournalWriter {
+    /// Highest `commit_lsn` durably flushed to disk.
+    fn flushed_lsn(&self) -> Lsn;
+
+    /// Append a batch of committed transactions, rotating segments if needed
+    /// (writing `active_relations` into new segment headers), `fsync` once,
+    /// and return the new durable `flushed_lsn`.
+    fn append_batch(
+        &mut self,
+        active_relations: &[Vec<u8>],
+        txs: &[JournalTxRecord],
+    ) -> Result<Lsn, String>;
+}
+
+/// Independent cursor-based journal reader used by each View Worker BGW.
+pub trait JournalReader {
+    /// Read up to `max_txs` committed transactions with `commit_lsn > after_lsn`.
+    fn read_after(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String>;
+
+    /// Block until the Decoder flushes past `known_lsn`, `timeout_ms` elapses,
+    /// or the host receives shutdown. Returns `false` on shutdown.
+    fn wait_for_data_or_shutdown(&self, known_lsn: Lsn, timeout_ms: i64) -> bool;
+}
+
+/// Rolling journal garbage-collection port used by the Supervisor.
+pub trait JournalAdmin {
+    /// Delete segments strictly older than `min_retained_lsn` (when `Some`),
+    /// and if total journal bytes still exceed `max_journal_bytes`, trim oldest
+    /// segments FIFO so local disk usage stays bounded.
+    fn gc_segments(
+        &self,
+        min_retained_lsn: Option<Lsn>,
+        max_journal_bytes: u64,
+    ) -> Result<JournalGcReport, String>;
+
+    /// Remove all journal files (called when the last streaming table is dropped).
+    fn remove_all(&self) -> Result<(), String>;
+}
+
+/// Shared PostgreSQL publication synchronization port used by the Supervisor.
+pub trait PublicationAdmin {
+    /// Ensure `pub_name` exists and publishes exactly the given `(schema, table)` set.
+    fn ensure_shared_publication(
+        &self,
+        pub_name: &str,
+        tables: &[(String, String)],
+    ) -> Result<(), String>;
+
+    /// Drop the shared publication when no streaming tables remain.
+    fn drop_shared_publication(&self, pub_name: &str) -> Result<(), String>;
+}

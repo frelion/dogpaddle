@@ -19,6 +19,10 @@ impl FsStateStore {
             .unwrap_or_else(|| PathBuf::from(data_directory).join("dogpaddle_state"));
         Self { base_dir }
     }
+
+    pub fn journal_dir(&self) -> PathBuf {
+        self.base_dir.join("journal")
+    }
 }
 
 impl StateStore for FsStateStore {

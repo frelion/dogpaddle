@@ -1,8 +1,10 @@
 //! Pure-Rust `pgoutput` protocol decoding and `LogicalPlan` mutation mapping.
 
+mod journal;
 mod mapper;
 mod pgoutput;
 
+pub use journal::{FRAME_MAGIC, JOURNAL_VERSION, JournalTxRecord, JournalWireError, SEGMENT_MAGIC, SegmentHeader, crc32};
 pub use mapper::{DecodedPlanDml, MappedSourceRelation, decode_plan_dml};
 pub use pgoutput::{
     OldTupleKind, PgOutputError, PgOutputMessage, RelationColumn, RelationMsg, TupleField,

@@ -73,17 +73,19 @@
    - PG BGW 主线程独占全部 PG 内核 C API（SPI、`libpq`、Latch、GUC、信号）；
    - DBSP 跑在独立 Rust 线程中，**创建线程前必须用 `pthread_sigmask` 屏蔽全部 POSIX 信号**，入口必须用 `catch_unwind` 拦截 panic，严禁 panic 或 PG `ERROR` 跨 FFI 边界。
 3. **事务内严禁同步建复制槽**：在带 XID 的 SQL 事务内执行 `CREATE_REPLICATION_SLOT` 会触发 PG SnapBuild 自死锁；建视图 SQL 函数只写目录表并提交，建槽与导出快照只能由无活动事务的 BGW 执行。
-4. **原子提交与位点不变量**：
+4. **原子提交与三段解耦位点不变量**：
    - 目标表增量写回与更新 `dogpaddle.views.applied_lsn` 必须在**同一个 PG 事务**内提交；
-   - 始终维持 **`slot.confirmed_flush_lsn <= checkpoint_lsn <= applied_lsn`**；
-   - Checkpoint 必须走两阶段轮换：**写新 CP 到盘 → PG 提交新 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP 并推进槽位**；
-   - 崩溃热恢复时，`(checkpoint_lsn, applied_lsn]` 区间只喂给 DBSP 恢复状态（**静默重放**），绝不重复写入 PG 目标表。
+   - 共享解码与视图消费通过本地分段变更日志（Change Journal）解耦，维持三段不变量：
+     - **PG ↔ 本地日志**：`slot.confirmed_flush_lsn <= journal.flushed_lsn`（Decoder 仅在帧带 CRC32 落盘 `fsync` 后立即推进 PG 槽位，不让慢视图钉住 `pg_wal`）；
+     - **本地日志滚动保留**：`journal` 正常按 `min(active 视图 checkpoint_lsn)` 清理旧段，超 `dogpaddle.max_journal_mb` 按 FIFO 滚动淘汰（零中心化驱逐），落后视图读到 `Trimmed` 后自动冷启动自愈；
+     - **单视图内部**：`view.checkpoint_lsn <= view.applied_lsn`，Checkpoint 走两阶段轮换（**写新 CP 到盘 → PG 提交新 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP**）；
+   - 崩溃热恢复时，`(checkpoint_lsn, applied_lsn]` 区间直接从本地日志喂给 DBSP 恢复状态（**静默重放**），绝不重复写入 PG 目标表，也无需回溯 PG WAL。
 5. **Fail-Closed 白名单原则**：
    - 不支持的 SQL 语法、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、非 `C`/`POSIX` Collation 的文本排序/最值、非普通表（分区/外部/UNLOGGED/TEMP/视图）、无主键且未开 `REPLICA IDENTITY FULL` 的源表，一律在创建时明确报错拒绝；
-   - 源表发生 `ALTER`/`DROP` 时通过 Event Trigger 自动将关联视图置为 `invalid` 并释放复制槽。
+   - 源表发生 `ALTER`/`DROP` 时通过 Event Trigger 自动将关联视图置为 `invalid` 并停止其 Worker。
 6. **防 OOM 与防撑爆磁盘**：
    - 所有视图 DBSP 实例必须启用磁盘溢写与 `max_rss_bytes` 软上限；
-   - 复制槽 WAL 滞后超过 `dogpaddle.max_slot_lag_kb` 必须立刻熔断、停 Worker 并删槽。
+   - 本地变更日志受 `dogpaddle.max_journal_mb` 滚动上限保护；共享 PG 槽保留 `dogpaddle.max_slot_lag_kb` 兜底熔断以防 Decoder 异常停摆。
 
 ---
 
@@ -111,10 +113,11 @@ cargo pgrx test pg18
 #    跑 E2E 前必须重新执行 install！）
 cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
 
-# 5. 真实 PostgreSQL 18 端到端差分对账、DDL 熔断、崩溃热恢复与 WAL 积压熔断测试
+# 5. 真实 PostgreSQL 18 端到端差分对账、DDL 熔断、崩溃热恢复、WAL 熔断与共享槽/本地日志测试
 python3 tests/phase1_e2e.py
 python3 tests/phase2_e2e.py
 python3 tests/phase3_e2e.py
+python3 tests/phase4_e2e.py
 ```
 
 ### 协作约定

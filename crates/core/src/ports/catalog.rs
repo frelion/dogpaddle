@@ -70,10 +70,10 @@ pub struct ViewScheduleEntry {
     pub view_id: i64,
     pub view_name: String,
     pub status: ViewStatus,
-    pub slot_name: String,
-    pub publication_name: String,
     pub target_schema: String,
     pub target_table: String,
+    pub checkpoint_lsn: Option<Lsn>,
+    pub source_tables: Vec<(String, String)>,
 }
 
 /// Catalog operations required by a single View Worker session.
@@ -85,7 +85,6 @@ pub trait ViewCatalog {
         checkpoint_lsn: Lsn,
         checkpoint_uuid: Uuid,
     ) -> Result<(), String>;
-    fn query_slot_confirmed_flush(&self, slot_name: &str) -> Result<Option<Lsn>, String>;
 }
 
 /// Catalog operations required by the Supervisor reconciliation loop.

@@ -13,8 +13,12 @@ pub trait StateStore {
     fn remove_dir(&self, view_id: i64);
 }
 
-/// Supervisor-side handle for launching and stopping per-view worker processes.
+/// Supervisor-side handle for launching and stopping the shared Decoder and per-view workers.
 pub trait WorkerHost {
+    fn is_decoder_running(&mut self) -> bool;
+    fn spawn_decoder(&mut self);
+    fn terminate_decoder(&mut self);
+
     fn stale_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64>;
     fn is_running(&mut self, view_id: i64) -> bool;
     fn spawn(&mut self, entry: &ViewScheduleEntry);

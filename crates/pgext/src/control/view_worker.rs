@@ -1,7 +1,7 @@
 //! Dynamic per-view BGW composition root calling
-//! `dogpaddle_core::protocol::run_view_session`.
+//! `dogpaddle_core::protocol::run_view_session` backed by the local Change Journal.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dogpaddle_core::ports::{SupervisorCatalog, ViewStatus};
 use dogpaddle_core::protocol::{
@@ -12,6 +12,7 @@ use pgrx::bgworkers::{BackgroundWorker, SignalWakeFlags};
 use pgrx::prelude::*;
 
 use crate::catalog::{PgCatalogRepo, load_view_record};
+use crate::journal::FsJournalReader;
 use crate::kernel::config::{configured_database, snapshot_session_config};
 use crate::kernel::extract_view_id_datum;
 use crate::kernel::latch::process_sighup_if_received;
@@ -85,7 +86,13 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
     };
     let sink = SpiDeltaSink;
     let state_store = FsStateStore::from_config(&conn_infos.data_directory);
+    let mut journal_reader = FsJournalReader::new(state_store.journal_dir());
     let observer = PgSessionObserver;
+
+    // Backoff state to prevent pathological tight resync loops if a view
+    // repeatedly falls outside a tiny rolling journal window.
+    let mut last_resync_at: Option<Instant> = None;
+    let mut rapid_resync_count: u32 = 0;
 
     while !BackgroundWorker::sigterm_received() {
         let view = match run_bgw_tx_fallible(|| load_view_record(view_id)) {
@@ -108,9 +115,10 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
             return;
         }
 
-        let deps = SessionDeps {
+        let mut deps = SessionDeps {
             engine_factory: &engine_factory,
             wal_factory: &wal_factory,
+            journal: &mut journal_reader,
             scanner: &scanner,
             catalog: &catalog,
             sink: &sink,
@@ -118,7 +126,7 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
             observer: &observer,
         };
 
-        match run_view_session(&view, &deps) {
+        match run_view_session(&view, &mut deps) {
             Ok(SessionOutcome::Shutdown) => {
                 pgrx::log!(
                     "dogpaddle[view={}]: shutting down cleanly on SIGTERM",
@@ -132,16 +140,19 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
                     view.view_name
                 );
                 let _ = SupervisorCatalog::clear_checkpoint_for_resync(&catalog, view.view_id);
-                continue;
-            }
-            Ok(SessionOutcome::Reconnect) => {
-                pgrx::log!(
-                    "dogpaddle[view={}]: replication stream ended, restarting session",
-                    view.view_name
-                );
-                if !BackgroundWorker::wait_latch(Some(Duration::from_millis(200))) {
-                    return;
+                if let Some(prev) = last_resync_at
+                    && prev.elapsed() < Duration::from_secs(10)
+                {
+                    rapid_resync_count = (rapid_resync_count + 1).min(5);
+                    let backoff = Duration::from_millis(250 * (1u64 << rapid_resync_count));
+                    if !BackgroundWorker::wait_latch(Some(backoff)) {
+                        return;
+                    }
+                } else {
+                    rapid_resync_count = 0;
                 }
+                last_resync_at = Some(Instant::now());
+                continue;
             }
             Ok(SessionOutcome::Invalidated(reason)) => {
                 pgrx::warning!(

@@ -77,7 +77,9 @@ SELECT dogpaddle.drop_streaming_table('sales_summary');
 | `dogpaddle.max_rss_mb` | `512` | `SIGHUP` | 单视图 DBSP 内存软上限（MiB，`0` 表示不限） |
 | `dogpaddle.checkpoint_interval_tx` | `100` | `SIGHUP` | 每累计多少个源事务做一次 Checkpoint（`0` 禁用计数触发） |
 | `dogpaddle.checkpoint_interval_sec` | `30` | `SIGHUP` | 距上次 Checkpoint 超过多少秒自动做一次 Checkpoint（`0` 禁用时间触发） |
-| `dogpaddle.max_slot_lag_kb` | `1048576` (1 GiB) | `SIGHUP` | 复制槽 WAL 积压熔断阈值（KiB，`0` 禁用熔断） |
+| `dogpaddle.max_slot_lag_kb` | `1048576` (1 GiB) | `SIGHUP` | 共享复制槽 WAL 积压兜底熔断阈值（KiB，`0` 禁用） |
+| `dogpaddle.max_journal_mb` | `1024` (1 GiB) | `SIGHUP` | 本地变更日志总大小滚动上限（MiB，超限按 FIFO 淘汰最老段，落后视图自动冷启动自愈） |
+| `dogpaddle.journal_segment_mb` | `64` | `SIGHUP` | 单个本地变更日志分段文件的切段目标大小（MiB） |
 
 ## 开发与测试（PG 18）
 
@@ -93,9 +95,10 @@ cargo test --workspace --exclude dogpaddle
 # 3. PG 18 扩展集成测试
 cargo pgrx test pg18
 
-# 4. 重新安装非测试版扩展并跑全部真实 PG 18 E2E 对账、崩溃热恢复与 WAL 熔断测试
+# 4. 重新安装非测试版扩展并跑全部真实 PG 18 E2E（差分对账、DDL 熔断、崩溃热恢复、共享槽与本地日志滚动自愈）
 cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
 python3 tests/phase1_e2e.py
 python3 tests/phase2_e2e.py
 python3 tests/phase3_e2e.py
+python3 tests/phase4_e2e.py
 ```

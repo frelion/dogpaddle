@@ -1,12 +1,11 @@
-//! Pure-Rust synchronization, recovery, and supervision protocols (Sans-I/O
-//! state machines driven over `crate::ports`).
+//! Pure-Rust Sans-I/O synchronization, decoding, recovery, and supervision state machines.
 
+pub mod decoder;
 mod lsn;
-mod session;
-mod supervisor;
+pub mod session;
+pub mod supervisor;
 
+pub use decoder::{DecoderObserver, DecoderOutcome, run_decoder_session};
 pub use lsn::{Lsn, LsnWatermark};
-pub use session::{
-    SessionConfig, SessionDeps, SessionOutcome, SessionObserver, run_view_session,
-};
+pub use session::{SessionConfig, SessionDeps, SessionObserver, SessionOutcome, run_view_session};
 pub use supervisor::{SupervisorDeps, SupervisorObserver, reconcile_once};

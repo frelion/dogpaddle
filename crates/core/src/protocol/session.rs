@@ -1,17 +1,24 @@
-//! Explicit state-machine protocol for one streaming table View Worker session:
-//! cold-start snapshot alignment, warm checkpoint resume, silent replay of
-//! `(checkpoint_lsn, applied_lsn]`, and crash-atomic two-phase checkpointing.
+//! Explicit state-machine protocol for one streaming table View Worker session
+//! reading from the shared local Change Journal:
+//! - Cold-start snapshot alignment via a short-lived temporary replication slot
+//!   (dropped immediately after initial snapshot + checkpoint commit).
+//! - Warm checkpoint resume + silent replay of `(checkpoint_lsn, applied_lsn]`
+//!   directly from the local Change Journal (never touching PG WAL).
+//! - Micro-batched steady-state consumption with zero-decode `rel_id` skipping.
+//! - Automatic cold-start self-healing on `JournalRead::Trimmed` (zero eviction).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::plan::SourceMutation;
 use crate::ports::{
-    ComputeEngine, ComputeEngineFactory, DeltaSink, EngineLaunchConfig, SnapshotScanner,
-    StateStore, StorageSpec, ViewCatalog, ViewRecord, ViewStatus, WalClient, WalClientFactory,
-    WalEvent,
+    ComputeEngine, ComputeEngineFactory, DeltaSink, EngineLaunchConfig, JournalRead, JournalReader,
+    SnapshotScanner, StateStore, StorageSpec, ViewCatalog, ViewRecord, ViewStatus, WalClient,
+    WalClientFactory,
 };
-use crate::wire::{DecodedPlanDml, MappedSourceRelation, PgOutputMessage, decode_pgoutput, decode_plan_dml};
+use crate::wire::{
+    DecodedPlanDml, MappedSourceRelation, decode_pgoutput, decode_plan_dml,
+};
 
 use super::{Lsn, LsnWatermark};
 
@@ -20,7 +27,6 @@ use super::{Lsn, LsnWatermark};
 pub enum SessionOutcome {
     Shutdown,
     NeedsResync,
-    Reconnect,
     Invalidated(String),
 }
 
@@ -32,6 +38,7 @@ pub struct SessionConfig {
     pub checkpoint_interval_tx: u64,
     pub checkpoint_interval_sec: u64,
     pub wait_timeout_ms: i64,
+    pub max_batch_txs: usize,
 }
 
 /// Observer hooks decoupling protocol execution from PostgreSQL logging and signals.
@@ -44,10 +51,11 @@ pub trait SessionObserver {
 }
 
 /// All outer-adapter ports required to drive one View Worker session.
-pub struct SessionDeps<'a, C, W, S, K, D, O>
+pub struct SessionDeps<'a, C, W, J, S, K, D, O>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
+    J: JournalReader,
     S: SnapshotScanner,
     K: ViewCatalog,
     D: DeltaSink,
@@ -55,6 +63,7 @@ where
 {
     pub engine_factory: &'a C,
     pub wal_factory: &'a W,
+    pub journal: &'a mut J,
     pub scanner: &'a S,
     pub catalog: &'a K,
     pub sink: &'a D,
@@ -62,65 +71,23 @@ where
     pub observer: &'a O,
 }
 
-/// Explicit per-transaction state (replaces loose `in_tx`/`tx_needs_resync` flags).
-enum TxState {
-    Idle,
-    InTx {
-        mutations: Vec<(usize, SourceMutation)>,
-        needs_resync: bool,
-    },
-}
-
-impl TxState {
-    const fn is_in_tx(&self) -> bool {
-        matches!(self, Self::InTx { .. })
-    }
-
-    fn begin(&mut self) {
-        *self = Self::InTx {
-            mutations: Vec::new(),
-            needs_resync: false,
-        };
-    }
-
-    fn push_mutations(&mut self, ms: Vec<(usize, SourceMutation)>) {
-        if let Self::InTx { mutations, .. } = self {
-            mutations.extend(ms);
-        }
-    }
-
-    fn mark_needs_resync(&mut self) {
-        if let Self::InTx { needs_resync, .. } = self {
-            *needs_resync = true;
-        }
-    }
-
-    fn commit(&mut self) -> (Vec<(usize, SourceMutation)>, bool) {
-        match std::mem::replace(self, Self::Idle) {
-            Self::InTx {
-                mutations,
-                needs_resync,
-            } => (mutations, needs_resync),
-            Self::Idle => (Vec::new(), false),
-        }
-    }
-}
-
-struct ActiveSession<E: ComputeEngine, W: WalClient> {
+struct ActiveSession<E: ComputeEngine> {
     engine: E,
-    wal: W,
     watermark: LsnWatermark,
+    /// Highest `commit_lsn` already absorbed into `engine`.
+    cursor_lsn: Lsn,
 }
 
 /// Run one full streaming table session (warm resume with cold-start fallback,
-/// followed by the steady-state replication and two-phase checkpoint loop).
-pub fn run_view_session<C, W, S, K, D, O>(
+/// followed by micro-batched local Journal consumption and two-phase checkpointing).
+pub fn run_view_session<C, W, J, S, K, D, O>(
     view: &ViewRecord,
-    deps: &SessionDeps<'_, C, W, S, K, D, O>,
+    deps: &mut SessionDeps<'_, C, W, J, S, K, D, O>,
 ) -> Result<SessionOutcome, String>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
+    J: JournalReader,
     S: SnapshotScanner,
     K: ViewCatalog,
     D: DeltaSink,
@@ -129,13 +96,12 @@ where
     let cfg = deps.observer.config();
     let ActiveSession {
         engine,
-        wal,
         mut watermark,
+        mut cursor_lsn,
     } = if view.status == ViewStatus::Active {
         match try_warm_resume(view, deps, cfg) {
             Ok(session) => session,
             Err(reason) => {
-                // Emitted at LOG level so operators/tests always see fallback transitions.
                 deps.observer.log(&format!(
                     "dogpaddle[view={}]: warm checkpoint resume unavailable ({reason}); falling back to cold-start snapshot resync",
                     view.view_name
@@ -147,8 +113,8 @@ where
         cold_start_session(view, deps, cfg)?
     };
 
+    let view_rel_ids: HashSet<u32> = view.plan.sources.iter().map(|s| s.relid).collect();
     let mut relations: HashMap<u32, MappedSourceRelation> = HashMap::new();
-    let mut tx_state = TxState::Idle;
     let mut tx_since_checkpoint: u64 = 0;
     let mut last_checkpoint_at = Instant::now();
 
@@ -159,119 +125,146 @@ where
         }
         deps.observer.poll_signals();
         let cfg = deps.observer.config();
+        let max_batch = cfg.max_batch_txs.max(1);
 
-        let mut processed_any = false;
-        while let Some(event) = wal.poll_event()? {
-            processed_any = true;
-            match event {
-                WalEvent::CopyEnded => {
-                    engine.shutdown();
-                    return Ok(SessionOutcome::Reconnect);
-                }
-                WalEvent::Keepalive {
-                    wal_end,
-                    reply_requested,
-                } => {
-                    if reply_requested {
-                        let ack = watermark.keepalive_ack(tx_state.is_in_tx(), wal_end);
-                        wal.send_standby_status(ack, false)?;
+        match deps.journal.read_after(cursor_lsn, max_batch)? {
+            JournalRead::Trimmed { earliest_lsn } => {
+                deps.observer.log(&format!(
+                    "dogpaddle[view={}]: local journal trimmed past cursor {cursor_lsn} (earliest={earliest_lsn}); auto-resyncing via cold-start snapshot",
+                    view.view_name
+                ));
+                engine.shutdown();
+                return Ok(SessionOutcome::NeedsResync);
+            }
+            JournalRead::Batch {
+                relations: header_rels,
+                txs,
+            } => {
+                for raw_rel in header_rels {
+                    let msg = decode_pgoutput(&raw_rel)
+                        .map_err(|e| format!("journal relation decode error: {e}"))?;
+                    if let DecodedPlanDml::SchemaDrift(reason) =
+                        decode_plan_dml(msg, &mut relations, &view.plan)?
+                    {
+                        engine.shutdown();
+                        return Ok(SessionOutcome::Invalidated(reason));
                     }
                 }
-                WalEvent::XLogData(payload) => {
-                    let pg_msg = decode_pgoutput(&payload)
-                        .map_err(|e| format!("pgoutput decode error: {e}"))?;
-                    match pg_msg {
-                        PgOutputMessage::Begin { .. } => tx_state.begin(),
-                        PgOutputMessage::Commit { end_lsn, .. } => {
-                            let (mutations, needs_resync) = tx_state.commit();
-                            let end = Lsn(end_lsn);
-                            if end <= watermark.checkpoint() {
-                                continue;
+
+                // Coalesce consecutive live commits (`commit_lsn > watermark.applied()`)
+                // into a single micro-batch while silently replaying `(checkpoint, applied]`.
+                let mut live_mutations: Vec<(usize, SourceMutation)> = Vec::new();
+                let mut live_last_lsn: Option<Lsn> = None;
+                let mut live_mut_txs: u64 = 0;
+
+                for tx in txs {
+                    let end = tx.commit_lsn;
+                    if end <= cursor_lsn {
+                        continue;
+                    }
+                    let relevant = tx.rel_ids.iter().any(|rid| view_rel_ids.contains(rid));
+
+                    if end <= watermark.applied() {
+                        // Silent replay of `(checkpoint_lsn, applied_lsn]`:
+                        // target_table already has this commit; advance engine only.
+                        if relevant {
+                            let mut tx_muts = Vec::new();
+                            for raw in &tx.payloads {
+                                let msg = decode_pgoutput(raw)
+                                    .map_err(|e| format!("journal payload decode error: {e}"))?;
+                                match decode_plan_dml(msg, &mut relations, &view.plan)? {
+                                    DecodedPlanDml::Mutations(ms) => tx_muts.extend(ms),
+                                    DecodedPlanDml::NeedsResync => {
+                                        engine.shutdown();
+                                        return Ok(SessionOutcome::NeedsResync);
+                                    }
+                                    DecodedPlanDml::SchemaDrift(reason) => {
+                                        engine.shutdown();
+                                        return Ok(SessionOutcome::Invalidated(reason));
+                                    }
+                                    DecodedPlanDml::Ignore => {}
+                                }
                             }
-                            if end <= watermark.applied() {
-                                // Silent replay of `(checkpoint_lsn, applied_lsn]`:
-                                // target_table already has this commit; advance engine
-                                // state only and discard deltas.
-                                if needs_resync {
+                            if !tx_muts.is_empty() {
+                                let _discarded = engine.step(tx_muts)?;
+                            }
+                        }
+                        cursor_lsn = end;
+                        deps.observer.log(&format!(
+                            "dogpaddle[view={}]: silent-replayed tx at LSN {end} (applied_lsn={})",
+                            view.view_name,
+                            watermark.applied()
+                        ));
+                        continue;
+                    }
+
+                    // Live transaction (`end > watermark.applied()`):
+                    if relevant {
+                        let mut tx_had_muts = false;
+                        for raw in &tx.payloads {
+                            let msg = decode_pgoutput(raw)
+                                .map_err(|e| format!("journal payload decode error: {e}"))?;
+                            match decode_plan_dml(msg, &mut relations, &view.plan)? {
+                                DecodedPlanDml::Mutations(ms) => {
+                                    if !ms.is_empty() {
+                                        tx_had_muts = true;
+                                        live_mutations.extend(ms);
+                                    }
+                                }
+                                DecodedPlanDml::NeedsResync => {
                                     engine.shutdown();
                                     return Ok(SessionOutcome::NeedsResync);
                                 }
-                                if !mutations.is_empty() {
-                                    let _discarded = engine.step(mutations)?;
+                                DecodedPlanDml::SchemaDrift(reason) => {
+                                    engine.shutdown();
+                                    return Ok(SessionOutcome::Invalidated(reason));
                                 }
-                                deps.observer.log(&format!(
-                                    "dogpaddle[view={}]: silent-replayed tx at LSN {end} (applied_lsn={})",
-                                    view.view_name,
-                                    watermark.applied()
-                                ));
-                                continue;
-                            }
-                            if needs_resync {
-                                engine.shutdown();
-                                return Ok(SessionOutcome::NeedsResync);
-                            }
-
-                            let had_mutations = !mutations.is_empty();
-                            let deltas = if had_mutations {
-                                engine.step(mutations)?
-                            } else {
-                                Vec::new()
-                            };
-                            deps.sink.apply_deltas_tx(view, &deltas, end)?;
-
-                            // Strictly after sink transaction commit succeeds:
-                            watermark.advance_applied(end);
-                            if had_mutations {
-                                tx_since_checkpoint += 1;
-                            }
-
-                            let cfg = deps.observer.config();
-                            if should_checkpoint(
-                                watermark,
-                                tx_since_checkpoint,
-                                last_checkpoint_at,
-                                cfg,
-                            ) {
-                                persist_checkpoint_and_gc(
-                                    &engine,
-                                    &wal,
-                                    deps.catalog,
-                                    deps.observer,
-                                    view,
-                                    &mut watermark,
-                                    &mut tx_since_checkpoint,
-                                    &mut last_checkpoint_at,
-                                )?;
-                            } else {
-                                wal.send_standby_status(watermark.checkpoint(), false)?;
+                                DecodedPlanDml::Ignore => {}
                             }
                         }
-                        other => match decode_plan_dml(other, &mut relations, &view.plan)? {
-                            DecodedPlanDml::Mutations(ms) => tx_state.push_mutations(ms),
-                            DecodedPlanDml::NeedsResync => tx_state.mark_needs_resync(),
-                            DecodedPlanDml::SchemaDrift(reason) => {
-                                engine.shutdown();
-                                return Ok(SessionOutcome::Invalidated(reason));
-                            }
-                            DecodedPlanDml::Ignore => {}
-                        },
+                        if tx_had_muts {
+                            live_mut_txs += 1;
+                        }
+                    }
+                    live_last_lsn = Some(end);
+                }
+
+                if let Some(batch_end) = live_last_lsn {
+                    let deltas = if !live_mutations.is_empty() {
+                        engine.step(live_mutations)?
+                    } else {
+                        Vec::new()
+                    };
+                    deps.sink.apply_deltas_tx(view, &deltas, batch_end)?;
+
+                    watermark.advance_applied(batch_end);
+                    cursor_lsn = batch_end;
+                    tx_since_checkpoint += live_mut_txs;
+
+                    let cfg = deps.observer.config();
+                    if should_checkpoint(watermark, tx_since_checkpoint, last_checkpoint_at, cfg) {
+                        persist_checkpoint_and_gc(
+                            &engine,
+                            deps.catalog,
+                            deps.observer,
+                            view,
+                            &mut watermark,
+                            &mut tx_since_checkpoint,
+                            &mut last_checkpoint_at,
+                        )?;
                     }
                 }
+                continue;
             }
+            JournalRead::Empty => {}
         }
 
-        if processed_any {
-            continue;
-        }
-
-        if !tx_state.is_in_tx()
-            && watermark.has_uncheckpointed()
+        if watermark.has_uncheckpointed()
             && cfg.checkpoint_interval_sec > 0
             && last_checkpoint_at.elapsed() >= Duration::from_secs(cfg.checkpoint_interval_sec)
         {
             persist_checkpoint_and_gc(
                 &engine,
-                &wal,
                 deps.catalog,
                 deps.observer,
                 view,
@@ -281,7 +274,10 @@ where
             )?;
         }
 
-        if !wal.wait_readable_or_shutdown(cfg.wait_timeout_ms) {
+        if !deps
+            .journal
+            .wait_for_data_or_shutdown(cursor_lsn, cfg.wait_timeout_ms)
+        {
             engine.shutdown();
             return Ok(SessionOutcome::Shutdown);
         }
@@ -300,14 +296,15 @@ fn should_checkpoint(
             && last_checkpoint_at.elapsed() >= Duration::from_secs(cfg.checkpoint_interval_sec))
 }
 
-fn try_warm_resume<C, W, S, K, D, O>(
+fn try_warm_resume<C, W, J, S, K, D, O>(
     view: &ViewRecord,
-    deps: &SessionDeps<'_, C, W, S, K, D, O>,
+    deps: &mut SessionDeps<'_, C, W, J, S, K, D, O>,
     cfg: SessionConfig,
-) -> Result<ActiveSession<C::Engine, W::Client>, String>
+) -> Result<ActiveSession<C::Engine>, String>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
+    J: JournalReader,
     S: SnapshotScanner,
     K: ViewCatalog,
     D: DeltaSink,
@@ -332,13 +329,10 @@ where
         ));
     }
 
-    let confirmed_flush = deps
-        .catalog
-        .query_slot_confirmed_flush(&view.slot_name)?
-        .ok_or_else(|| format!("replication slot '{}' does not exist", view.slot_name))?;
-    if watermark.has_uncheckpointed() && confirmed_flush > checkpoint_lsn {
+    // Verify the local journal still covers `checkpoint_lsn` before spawning DBSP.
+    if let JournalRead::Trimmed { earliest_lsn } = deps.journal.read_after(checkpoint_lsn, 0)? {
         return Err(format!(
-            "slot confirmed_flush_lsn ({confirmed_flush}) advanced past checkpoint_lsn ({checkpoint_lsn}) while uncheckpointed transactions exist up to {applied_lsn}"
+            "local journal trimmed past checkpoint_lsn ({checkpoint_lsn} < earliest {earliest_lsn})"
         ));
     }
 
@@ -356,9 +350,6 @@ where
         })
         .map_err(|e| format!("failed to restore DBSP checkpoint {checkpoint_uuid}: {e}"))?;
 
-    let wal = deps.wal_factory.connect()?;
-    wal.start_replication(&view.slot_name, checkpoint_lsn, &view.publication_name)?;
-
     deps.observer.log(&format!(
         "dogpaddle[view={}]: resumed from checkpoint {checkpoint_uuid} at checkpoint_lsn={checkpoint_lsn}, applied_lsn={applied_lsn} (silent_replay={})",
         view.view_name,
@@ -367,19 +358,20 @@ where
 
     Ok(ActiveSession {
         engine,
-        wal,
         watermark,
+        cursor_lsn: checkpoint_lsn,
     })
 }
 
-fn cold_start_session<C, W, S, K, D, O>(
+fn cold_start_session<C, W, J, S, K, D, O>(
     view: &ViewRecord,
-    deps: &SessionDeps<'_, C, W, S, K, D, O>,
+    deps: &mut SessionDeps<'_, C, W, J, S, K, D, O>,
     cfg: SessionConfig,
-) -> Result<ActiveSession<C::Engine, W::Client>, String>
+) -> Result<ActiveSession<C::Engine>, String>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
+    J: JournalReader,
     S: SnapshotScanner,
     K: ViewCatalog,
     D: DeltaSink,
@@ -388,16 +380,29 @@ where
     deps.catalog.clear_checkpoint_for_resync(view.view_id)?;
     let view_dir = deps.state_store.prepare_clean_dir(view.view_id)?;
 
+    // Short-lived temporary slot used strictly to export a consistent snapshot
+    // aligned to `consistent_point`; dropped immediately after snapshot scan.
+    let temp_slot = format!("dogpaddle_snap_v{}", view.view_id);
     let wal = deps.wal_factory.connect()?;
-    wal.drop_slot_if_exists(&view.slot_name)?;
-    let slot = wal.create_slot_export_snapshot(&view.slot_name)?;
+    wal.drop_slot_if_exists(&temp_slot)?;
+    let slot = wal.create_slot_export_snapshot(&temp_slot)?;
 
     deps.observer.log(&format!(
-        "dogpaddle[view={}]: created slot '{}' at consistent_point={} (snapshot={})",
+        "dogpaddle[view={}]: created snapshot slot '{}' at consistent_point={} (snapshot={})",
         view.view_name, slot.slot_name, slot.consistent_point, slot.snapshot_name
     ));
 
-    let initial_mutations = deps.scanner.scan_snapshot(&slot.snapshot_name, &view.plan)?;
+    let scan_res = deps.scanner.scan_snapshot(&slot.snapshot_name, &view.plan);
+    // Always release the temporary snapshot slot as soon as the scan finishes!
+    if let Err(err) = wal.drop_slot_if_exists(&temp_slot) {
+        deps.observer.warn(&format!(
+            "dogpaddle[view={}]: failed to drop temporary snapshot slot '{temp_slot}': {err}",
+            view.view_name
+        ));
+    }
+    drop(wal);
+
+    let initial_mutations = scan_res?;
     let engine = deps.engine_factory.spawn(EngineLaunchConfig {
         plan: view.plan.clone(),
         workers: 1,
@@ -427,24 +432,19 @@ where
         initial_cp.uuid
     ));
 
-    wal.start_replication(&view.slot_name, slot.consistent_point, &view.publication_name)?;
-    wal.send_standby_status(slot.consistent_point, false)?;
-
     Ok(ActiveSession {
         engine,
-        wal,
         watermark: LsnWatermark::new_aligned(slot.consistent_point),
+        cursor_lsn: slot.consistent_point,
     })
 }
 
 /// Crash-atomic two-phase checkpoint rotation:
 /// 1. Write new checkpoint to disk (old checkpoint remains intact).
 /// 2. Durably commit `(checkpoint_lsn, checkpoint_uuid)` in catalog.
-/// 3. GC superseded checkpoints and advance slot `confirmed_flush_lsn`.
-#[allow(clippy::too_many_arguments)]
-fn persist_checkpoint_and_gc<E: ComputeEngine, W: WalClient, K: ViewCatalog, O: SessionObserver>(
+/// 3. GC superseded checkpoints.
+fn persist_checkpoint_and_gc<E: ComputeEngine, K: ViewCatalog, O: SessionObserver>(
     engine: &E,
-    wal: &W,
     catalog: &K,
     observer: &O,
     view: &ViewRecord,
@@ -467,7 +467,6 @@ fn persist_checkpoint_and_gc<E: ComputeEngine, W: WalClient, K: ViewCatalog, O: 
         ));
     }
 
-    wal.send_standby_status(watermark.checkpoint(), false)?;
     observer.log(&format!(
         "dogpaddle[view={}]: checkpointed {} at checkpoint_lsn={cp_lsn}",
         view.view_name, cp.uuid

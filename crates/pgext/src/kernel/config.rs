@@ -16,6 +16,8 @@ static GUC_MAX_RSS_MB: GucSetting<i32> = GucSetting::<i32>::new(512);
 static GUC_CHECKPOINT_INTERVAL_TX: GucSetting<i32> = GucSetting::<i32>::new(100);
 static GUC_CHECKPOINT_INTERVAL_SEC: GucSetting<i32> = GucSetting::<i32>::new(30);
 static GUC_MAX_SLOT_LAG_KB: GucSetting<i32> = GucSetting::<i32>::new(1_048_576);
+static GUC_MAX_JOURNAL_MB: GucSetting<i32> = GucSetting::<i32>::new(1_024);
+static GUC_JOURNAL_SEGMENT_MB: GucSetting<i32> = GucSetting::<i32>::new(64);
 
 /// Register all DogPaddle GUCs and the static supervisor Background Worker during `_PG_init`.
 pub fn register_gucs_and_supervisor() {
@@ -37,7 +39,7 @@ pub fn register_gucs_and_supervisor() {
     );
     GucRegistry::define_string_guc(
         c"dogpaddle.storage_dir",
-        c"Directory for DBSP disk spill files and checkpoints.",
+        c"Directory for DBSP disk spill files, checkpoints, and local change journal.",
         c"When unset or empty, defaults to <data_directory>/dogpaddle_state.",
         &GUC_STORAGE_DIR,
         GucContext::Postmaster,
@@ -66,7 +68,7 @@ pub fn register_gucs_and_supervisor() {
     GucRegistry::define_int_guc(
         c"dogpaddle.checkpoint_interval_tx",
         c"Number of source transactions between DBSP checkpoints (0 disables count trigger).",
-        c"After this many committed source transactions, the View BGW persists a DBSP checkpoint and advances slot confirmed_flush_lsn.",
+        c"After this many committed source transactions, the View BGW persists a DBSP checkpoint.",
         &GUC_CHECKPOINT_INTERVAL_TX,
         0,
         1_000_000,
@@ -76,7 +78,7 @@ pub fn register_gucs_and_supervisor() {
     GucRegistry::define_int_guc(
         c"dogpaddle.checkpoint_interval_sec",
         c"Seconds between DBSP checkpoints when uncheckpointed transactions exist (0 disables time trigger).",
-        c"Limits replay work on restart and bounds WAL retention even on low-traffic tables.",
+        c"Limits replay work on restart and allows local journal segments to be recycled.",
         &GUC_CHECKPOINT_INTERVAL_SEC,
         0,
         86_400,
@@ -85,11 +87,31 @@ pub fn register_gucs_and_supervisor() {
     );
     GucRegistry::define_int_guc(
         c"dogpaddle.max_slot_lag_kb",
-        c"Maximum allowed WAL lag in KiB per replication slot before tripping the circuit breaker (0 disables).",
-        c"If a streaming table's replication slot retains more WAL than this limit, the supervisor stops its worker, drops the slot, and marks the view error.",
+        c"Maximum allowed WAL lag in KiB on the shared replication slot before tripping the circuit breaker (0 disables).",
+        c"Safety net protecting pg_wal if the shared Decoder BGW is stalled or unable to advance.",
         &GUC_MAX_SLOT_LAG_KB,
         0,
         i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"dogpaddle.max_journal_mb",
+        c"Maximum total size in MiB of the local Change Journal before FIFO rolling trim.",
+        c"Oldest journal segments are rolled off automatically; any lagging view auto-resyncs via snapshot.",
+        &GUC_MAX_JOURNAL_MB,
+        1,
+        1_048_576,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"dogpaddle.journal_segment_mb",
+        c"Target size in MiB for each local Change Journal segment file before rotation.",
+        c"Smaller segments allow finer-grained rolling GC; larger segments reduce file churn.",
+        &GUC_JOURNAL_SEGMENT_MB,
+        1,
+        4_096,
         GucContext::Sighup,
         GucFlags::default(),
     );
@@ -128,6 +150,14 @@ pub fn configured_max_slot_lag_bytes() -> Option<i64> {
     (kb > 0).then_some((kb as i64) * 1024)
 }
 
+pub fn configured_max_journal_bytes() -> u64 {
+    (GUC_MAX_JOURNAL_MB.get().max(1) as u64) * 1024 * 1024
+}
+
+pub fn configured_journal_segment_bytes() -> u64 {
+    (GUC_JOURNAL_SEGMENT_MB.get().max(1) as u64) * 1024 * 1024
+}
+
 pub fn snapshot_session_config() -> SessionConfig {
     let max_rss_mb = GUC_MAX_RSS_MB.get();
     SessionConfig {
@@ -135,6 +165,7 @@ pub fn snapshot_session_config() -> SessionConfig {
         max_rss_bytes: (max_rss_mb > 0).then_some((max_rss_mb as u64) * 1024 * 1024),
         checkpoint_interval_tx: GUC_CHECKPOINT_INTERVAL_TX.get().max(0) as u64,
         checkpoint_interval_sec: GUC_CHECKPOINT_INTERVAL_SEC.get().max(0) as u64,
-        wait_timeout_ms: 250,
+        wait_timeout_ms: 50,
+        max_batch_txs: 256,
     }
 }
