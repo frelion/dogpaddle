@@ -2,112 +2,122 @@
 
 DogPaddle 是一个面向 **PostgreSQL 18**、以 **Feldera `dbsp`** 为唯一增量计算引擎的增量物化视图（Streaming Table）扩展。核心底线是**绝对数据正确性**：任意已提交位点 `applied_lsn = L` 下，目标表的多重集结果必须与在 `L` 时刻对原生 SQL 全量重算的结果 **100% 逐行一致**。
 
-工程准则见根目录 [`AGENTS.md`](../AGENTS.md)。
+本文按**渐进式展开（C4 风格）**组织：先用 5 秒看清主线，再逐层下钻关键机制与源码模块。工程准则见根目录 [`AGENTS.md`](../AGENTS.md)。
 
 ---
 
-## 1. 三层正交架构与依赖倒置
-
-全仓按稳定度与变化原因拆分为 **3 个 Crate**，依赖方向严格单向向内：
-
-### 运行时进程与数据流
+## 1. 高屋建瓴：5 秒看懂全局
 
 ```mermaid
-flowchart TB
-    PG["PostgreSQL 18 (WAL / pg_wal)"]
-    Slot["共享复制槽 dogpaddle_slot_shared + 共享 Publication"]
-    Decoder["Decoder BGW (每库 1 个: 仅解码一次 + CRC32 批量 fsync)"]
-    Journal["本地分段变更日志 (<storage_dir>/journal/ + trimmed_lsn)"]
-    Sup["Supervisor BGW (Publication 同步 / 滚动 GC / 槽滞后熔断)"]
-    Boot["Bootstrap Worker (按需 0..M 个短进程: 临时槽快照 -> 初始 CP -> 退出)"]
-
-    subgraph Pool["固定常驻 View Pool Workers (K 个, 按 view_id % K 分片)"]
-        direction LR
-        P0["Pool Worker 0 (独立 DBSP 引擎 + 游标 + 两阶段 Checkpoint)"]
-        PK["Pool Worker K-1 (独立 DBSP 引擎 + 游标 + 两阶段 Checkpoint)"]
-    end
-
-    Target["目标结果表 (SPI 同事务原子写回 + applied_lsn)"]
-
-    PG -->|"WAL 流"| Slot
-    Slot -->|"pgoutput"| Decoder
-    Decoder -->|"fsync 后立刻 ACK confirmed_flush_lsn"| Slot
-    Decoder -->|"顺序追加已提交事务帧"| Journal
-    Journal -->|"微批读取 / rel_id 零解码跳过"| P0
-    Journal -->|"微批读取 / rel_id 零解码跳过"| PK
-    P0 -->|"原子写回"| Target
-    PK -->|"原子写回"| Target
-    Boot -->|"初始快照 + status=active"| Target
-    Sup -->|"生命周期调度"| Decoder
-    Sup -->|"固定维持 K 个"| Pool
-    Sup -->|"限流拉起冷启动 / Trimmed 自愈"| Boot
-    Sup -->|"FIFO 滚动 GC"| Journal
+flowchart LR
+    A["PG 源表 (WAL)"] --> B["Decoder (解码一次)"]
+    B --> C["本地日志 (滚动保存)"]
+    C --> D["固定 K 个 Worker (DBSP 算增量)"]
+    D --> E["结果表 (原子写回)"]
 ```
 
-### 代码三层单向依赖
+整个系统只有 **4 类后台角色**（常驻进程数恒定为 `K + 2`，默认 `K = 4`）：
 
-```mermaid
-flowchart TB
-    subgraph PGExt["外层: crates/pgext (dogpaddle) — 唯一依赖 pgrx / pg_sys / libpq"]
-        direction LR
-        K["kernel/ (薄 unsafe 笼子: config, shmem, spi_tx, latch, repl, pg_ast)"]
-        F["frontend/ (零 unsafe SQL 校验与翻译)"]
-        C["catalog/ (dogpaddle.views, DDL 熔断, PublicationAdmin)"]
-        J["journal/ (分段日志, CRC32 恢复, FIFO GC)"]
-        S["sink/ (SPI DeltaSink)"]
-        CTL["control/ (Supervisor, Decoder, Pool, Bootstrap)"]
-    end
-
-    subgraph Engine["中层: crates/engine (dogpaddle-engine) — 仅依赖 core + dbsp"]
-        direction LR
-        ET["types.rs (#[repr(transparent)] 零拷贝桥接)"]
-        EC["compiler/ (source, join, aggregate, setop)"]
-        ER["runtime/ (信号屏蔽, panic 隔离, Spill / Checkpoint)"]
-    end
-
-    subgraph Core["内核: crates/core (dogpaddle-core) — 零 PG / 零 DBSP"]
-        direction LR
-        CT["types/ (PgNumeric, PgType, Value, Row)"]
-        CP["plan/ + eval/ (LogicalPlan, SQL 三值逻辑)"]
-        CW["wire/ (pgoutput, mapper, journal CRC32)"]
-        CO["ports/ (DIP Traits)"]
-        CPR["protocol/ (decoder, bootstrap, pool_worker, supervisor)"]
-    end
-
-    PGExt -->|"单向依赖"| Engine
-    Engine -->|"单向依赖"| Core
-    PGExt -->|"单向依赖"| Core
-```
-
-### 关键架构收益
-1. **恒定常驻进程数（Worker Pool + 一次性 Bootstrap）**：每库固定 `1` 个 Supervisor + `1` 个 Decoder + `K` 个常驻 View Pool Worker（`dogpaddle.worker_pool_size`，默认 `4`，按 `view_id % K` 分片托管所有 `active` 视图）；冷启动/重同步由受限并发的短命 Bootstrap Worker（`dogpaddle.max_bootstrap_workers`，默认 `2`）完成并在切为 `active` 后立即退出，不阻塞稳态增量。
-2. **单槽解码 + 磁盘/故障隔离**：每库仅维护 1 个共享复制槽（`dogpaddle_slot_shared`）与 1 个共享 Publication（`dogpaddle_pub_shared`）。唯一 Decoder BGW 解码一次并批量 `fsync` 到本地分段变更日志，随即向 PG 确认位点释放 `pg_wal`。Pool Worker 内每个视图保有独立 DBSP 引擎、独立日志游标、独立 Checkpoint 目录与独立 SPI 事务；单视图报错、`Trimmed` 或 DDL 失效仅卸载该视图，不影响同分片其他视图。
-3. **零重复类型定义**：`crates/core` 拥有唯一真相源 `PgNumeric`/`Value`/`Row`/`RowPatch`/`PgType`；`crates/engine` 用 `#[repr(transparent)]` 薄包装桥接 `dbsp::DBData`，零拷贝、零 `dbsp` 依赖泄漏。
-4. **核心协议脱离 PG 可故障注入**：`decoder.rs`、`bootstrap.rs`、`pool_worker.rs` 与 `supervisor.rs` 在纯 Rust 中用内存 Fake 毫秒级验证了去重批量刷盘、临时槽用完即删、同分片多视图故障隔离、微批合并、静默重放、`Trimmed` 自动自愈、两阶段 Checkpoint 失败与 Bootstrap 限流。
-5. **`unsafe` 严格关笼子**：
-   - `crates/core`：生产代码 **0 处 `unsafe`**（仅单测中调用 `rkyv::archived_root`）。
-   - `crates/engine`：`unsafe` **仅限** `runtime/signal.rs`（`pthread_sigmask`）。
-   - `crates/pgext`：`unsafe` **仅限** `kernel/`（及 `_PG_init` 全局变量读取与四个 BGW 入口的 `#[unsafe(no_mangle)]` 属性）。
+- **Decoder（恒定 1 个）**：独占全库唯一共享复制槽，把 `pgoutput` 仅解码一次并批量 `fsync` 到本地分段日志，随即向 PG 确认位点释放 `pg_wal`。
+- **Pool Worker（恒定 K 个）**：按 `view_id % K` 分片托管全部 `active` 视图；每个视图在进程内保有独立 DBSP 引擎、日志游标、Checkpoint 目录与 SPI 事务，单视图故障只卸载自己。
+- **Bootstrap Worker（按需 0..M 个短进程）**：专职冷启动/重同步，扫完快照、写好初始 Checkpoint 并置 `active` 后立即退出，不堵稳态增量。
+- **Supervisor（恒定 1 个）**：同步共享 Publication、看护上述进程、执行本地日志滚动 GC 与共享槽滞后兜底熔断。
 
 ---
 
-## 2. 不可妥协的正确性与安全不变量
+## 2. 核心机制下钻（一图一事）
+
+### 2.1 新视图冷启动与热恢复
+
+新视图加入**不打断**正在运行的 Decoder 与其他视图：
+
+```mermaid
+sequenceDiagram
+    participant SQL as 用户 SQL
+    participant Sup as Supervisor
+    participant Boot as Bootstrap 短进程
+    participant Pool as Pool Worker (shard)
+    SQL->>Sup: create_streaming_table (只写目录 initializing)
+    Sup->>Sup: ALTER PUBLICATION 追加源表
+    Sup->>Boot: 限流拉起 (<= max_bootstrap_workers)
+    Boot->>Boot: 临时槽导快照 C -> 立即删临时槽 -> 初始 DBSP 与 CP
+    Boot->>Pool: 原子写目标表 + applied_lsn=C + status=active 后退出
+    Pool->>Pool: 下次心跳自动挂载并从本地日志 C 之后微批消费
+```
+
+<details>
+<summary><b>展开细节：`kill -9` 崩溃后如何热恢复且不重复写表？</b></summary>
+
+1. Pool Worker 重启后读取目录中该视图的 `(checkpoint_lsn, checkpoint_uuid, applied_lsn)`。
+2. 从 `<storage_dir>/view_<id>/` 加载 DBSP Checkpoint（状态停在 `checkpoint_lsn`），校验本地日志仍覆盖该位点。
+3. 从本地日志读取 `(checkpoint_lsn, applied_lsn]` 区间，**只喂给 DBSP 恢复内部状态并丢弃输出 delta（静默重放）**，绝不重复写入 PG 目标表，也无需回溯 PG WAL。
+4. 若本地日志已被滚掉（返回 `Trimmed`）或 Checkpoint 目录损坏/缺失，Pool Worker 仅将该视图置为 `resyncing`，交回 Bootstrap Worker 自动冷启动自愈，同分片其他视图不受影响。
+
+</details>
+
+### 2.2 三段解耦位点不变量与滚动 GC
+
+```mermaid
+flowchart LR
+    Slot["PG 共享槽 (confirmed_flush_lsn)"]
+    Journal["本地分段日志 (flushed_lsn / trimmed_lsn)"]
+    View["单视图 (checkpoint_lsn <= applied_lsn)"]
+    Slot -->|"confirmed_flush <= flushed"| Journal
+    Journal -->|"保留 >= min(cp) 或按容量滚动"| View
+```
+
+- **PG ↔ 本地日志**：Decoder 只有在事务帧带 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`；Decoder 崩溃重启会自动截断半截尾帧并由 PG 重放去重。
+- **本地日志两轮 GC（Supervisor 每 ~150ms 触发，永不删活跃尾段）**：
+  - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
+  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_journal_mb` 时，按 FIFO 删最老段并原子更新 `trimmed_lsn`；慢视图下次读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
+- **单视图两阶段 Checkpoint**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP。即使目录提交失败，旧 CP 仍完好无损。
+
+---
+
+## 3. 代码分层与源码导航
+
+全仓按稳定度与变化原因拆分为 **3 个单向依赖 Crate**（禁止反向或跨层引用）：
+
+```mermaid
+flowchart TB
+    PGExt["crates/pgext (dogpaddle) — PG 18 适配与组合根 (唯一碰 pgrx / libpq)"]
+    Engine["crates/engine (dogpaddle-engine) — DBSP 编译与运行时 (只碰 core + dbsp)"]
+    Core["crates/core (dogpaddle-core) — 纯 Rust 内核 (零 PG / 零 DBSP)"]
+    PGExt --> Engine
+    Engine --> Core
+    PGExt --> Core
+```
+
+| 层级 | 目录 / 模块 | 单一职责 | `unsafe` 边界 |
+| --- | --- | --- | --- |
+| **`pgext`** | `kernel/` | GUC、`PgAtomic` 共享内存、SPI 事务封装、Latch、`libpq` 复制连接、`pg_sys::Query` 安全抽取 | **集中于此**（加 `_PG_init` 全局读与 4 个 BGW 入口属性） |
+| **`pgext`** | `frontend/` | 零 `unsafe` SQL 白名单校验、作用域分析与 `LogicalPlan` 降级 | 无 |
+| **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources`、防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
+| **`pgext`** | `journal/` | 本地分段日志磁盘适配器（CRC32 尾帧修复、段头 `Relation` 快照、`trimmed_lsn`、FIFO 滚动 GC） | 无 |
+| **`pgext`** | `sink/` | SPI 参数化目标表增量写回（实现 `DeltaSink`） | 无 |
+| **`pgext`** | `control/` | `FsStateStore` 与 Supervisor / Decoder / Pool / Bootstrap 四个 BGW 组合根 | 无 |
+| **`engine`** | `types.rs` | `#[repr(transparent)]` 零拷贝 `DBData` 桥接（无重复类型定义） | 无 |
+| **`engine`** | `compiler/` | 按算子拆分（`source` / `join` / `aggregate` / `setop`）及随机差分单测 | 无 |
+| **`engine`** | `runtime/` | 独立线程、`catch_unwind` panic 隔离、磁盘溢写与两阶段 Checkpoint | **仅 `signal.rs`**（`pthread_sigmask`） |
+| **`core`** | `types/` | `PgNumeric`、`PgType`（OID/DDL/解析唯一真相源）、`Value`、`Row`、`RowPatch` | 生产代码 **0 处** |
+| **`core`** | `plan/` + `eval/` | `LogicalPlan`、`Expr`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
+| **`core`** | `wire/` | `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
+| **`core`** | `ports/` | 依赖倒置 Trait（`ComputeEngine`, `WalClient`, `Journal*`, `PublicationAdmin`, `DeltaSink`, `Catalog*`, `StateStore`, `WorkerHost`, `SlotAdmin`） | 无 |
+| **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker.rs`, `supervisor.rs`） | 无 |
+
+---
+
+## 4. 不可妥协的正确性与安全不变量
 
 1. **线程与信号绝对隔离**：PG BGW 主线程独占全部 PG 内核 C API；DBSP 运行在创建前通过 `pthread_sigmask` 屏蔽全部信号的独立 Rust 线程中，入口 `catch_unwind` 拦截 panic。
 2. **事务外建槽**：`dogpaddle.create_streaming_table()` 只校验 SQL、建结果表并写目录提交；共享槽由 Decoder BGW 创建，冷启动一致点由一次性 Bootstrap Worker 使用短生命周期临时槽导出快照后立即删除。
-3. **原子落盘与三段解耦位点不变量**：
-   - 结果表 delta 写回与 `dogpaddle.views.applied_lsn` 更新必须在同一 PG 事务内提交；
-   - **PG ↔ 本地日志**：`slot.confirmed_flush_lsn <= journal.flushed_lsn`（Decoder 仅在帧带 CRC32 `fsync` 落盘后推进 PG 槽位）；
-   - **本地日志滚动保留**：正常按 `min(active 视图 checkpoint_lsn)` 清理旧段，超 `dogpaddle.max_journal_mb` 按 FIFO 滚动淘汰最老段，落后视图读到 `Trimmed` 后自动交回 Bootstrap Worker 冷启动自愈（零中心化驱逐）；
-   - **单视图内部**：`view.checkpoint_lsn <= view.applied_lsn`，两阶段 Checkpoint 轮换（写新 CP → PG 提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP），热恢复时直接从本地日志静默重放 `(checkpoint_lsn, applied_lsn]`。
-4. **Fail-Closed 白名单与双保险 DDL 熔断**：
-   - 不支持的 SQL、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、文本 `MIN`/`MAX` 及非 `C`/`POSIX` Collation 排序、非普通/非永久表、无主键且未开 `REPLICA IDENTITY FULL` 的源表一律拒绝；
-   - 源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid`，`pgoutput` `Relation` 消息逐列校验 schema drift，`TRUNCATE` 触发冷启动重同步。
+3. **原子落盘与位点单调**：目标表 delta 写回与 `dogpaddle.views.applied_lsn` 更新必须在同一 PG 事务内提交；严格维护第 2.2 节三段不变量。
+4. **Fail-Closed 白名单与双保险 DDL 熔断**：不支持的 SQL、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、文本 `MIN`/`MAX` 及非 `C`/`POSIX` Collation 排序、非普通/非永久表、无主键且未开 `REPLICA IDENTITY FULL` 的源表一律拒绝；源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid`，`pgoutput` `Relation` 消息逐列校验 schema drift，`TRUNCATE` 触发冷启动重同步。
 5. **防 OOM 与防撑爆磁盘**：全视图启用 DBSP 磁盘溢写与 `max_rss_bytes`；本地变更日志受 `dogpaddle.max_journal_mb` 滚动上限保护；共享 PG 槽保留 `dogpaddle.max_slot_lag_kb` 兜底熔断。
 
 ---
 
-## 3. 验证体系
+## 5. 验证体系
 
 - **纯 Rust 单元测试（`cargo test --workspace --exclude dogpaddle`）**：
   - `dogpaddle-core`：20 个单测（类型/数值/行序、`pgoutput` 与本地日志 CRC32 帧、三值逻辑、`LsnWatermark`、Decoder 去重批量刷盘、Bootstrap 临时槽清理、Pool Worker 多视图故障隔离/微批/静默重放/`Trimmed` 自愈、Supervisor 固定 Pool 与 Bootstrap 限流）。

@@ -41,35 +41,19 @@
 
 ```mermaid
 flowchart TB
-    subgraph PGExt["外层: crates/pgext (dogpaddle) — 唯一依赖 pgrx / pg_sys / libpq"]
-        direction LR
-        K["kernel/ (薄 unsafe 笼子: config, shmem, spi_tx, latch, repl, pg_ast)"]
-        F["frontend/ (零 unsafe SQL 校验与翻译)"]
-        C["catalog/ (dogpaddle.views, DDL 熔断, PublicationAdmin)"]
-        J["journal/ (分段日志, CRC32 恢复, FIFO GC)"]
-        S["sink/ (SPI DeltaSink)"]
-        CTL["control/ (Supervisor, Decoder, Pool, Bootstrap)"]
-    end
-
-    subgraph Engine["中层: crates/engine (dogpaddle-engine) — 仅依赖 core + dbsp"]
-        direction LR
-        EC["compiler/ (source, join, aggregate, setop)"]
-        ER["runtime/ (信号屏蔽, panic 隔离, Spill / Checkpoint)"]
-    end
-
-    subgraph Core["内核: crates/core (dogpaddle-core) — 零 PG / 零 DBSP"]
-        direction LR
-        CT["types/ (Value, PgNumeric, Row, RowPatch)"]
-        CP["plan/ + eval/ (LogicalPlan, 三值逻辑)"]
-        CW["wire/ (pgoutput, mapper, journal CRC32)"]
-        CO["ports/ (DIP Traits)"]
-        CPR["protocol/ (decoder, bootstrap, pool_worker, supervisor)"]
-    end
-
-    PGExt -->|"单向依赖"| Engine
-    Engine -->|"单向依赖"| Core
-    PGExt -->|"单向依赖"| Core
+    PGExt["crates/pgext (dogpaddle) — 唯一依赖 pgrx / pg_sys / libpq"]
+    Engine["crates/engine (dogpaddle-engine) — 仅依赖 core + dbsp"]
+    Core["crates/core (dogpaddle-core) — 零 PG / 零 DBSP"]
+    PGExt --> Engine
+    Engine --> Core
+    PGExt --> Core
 ```
+
+| 层级 | 模块组成 | 依赖红线 |
+| --- | --- | --- |
+| **`crates/pgext`** | `kernel/`（薄 `unsafe` 笼子）、`frontend/`（安全 SQL 翻译）、`catalog/`（目录/DDL 熔断/`PublicationAdmin`）、`journal/`（分段日志/CRC32/FIFO GC）、`sink/`（SPI `DeltaSink`）、`control/`（Supervisor/Decoder/Pool/Bootstrap） | 唯一允许依赖 `pgrx` / `pg_sys` / `libpq` |
+| **`crates/engine`** | `types.rs`（零拷贝桥接）、`compiler/`（`source`/`join`/`aggregate`/`setop`）、`runtime/`（信号屏蔽/panic 隔离/Spill/Checkpoint） | 仅依赖 `core` + `dbsp`，严禁依赖 `pgrx` |
+| **`crates/core`** | `types/`、`plan/`、`eval/`、`wire/`（`pgoutput`/映射/日志帧 CRC32）、`ports/`（DIP Traits）、`protocol/`（`decoder`/`bootstrap`/`pool_worker`/`supervisor`） | 零 PG、零 DBSP 依赖，纯 Rust 可测 |
 
 > **注**：上述 3-crate 正交架构已全面落地。任何新功能开发都必须严格保持单向依赖、模块内聚与零死代码，不得打破边界。
 

@@ -42,14 +42,17 @@ npx svg-term-cli --in docs/demo/demo.cast --out docs/demo/demo.svg --window --wi
 
 ```mermaid
 flowchart LR
-    PG["PG 18 WAL"] --> Slot["共享槽 + Publication"]
-    Slot --> Decoder["Decoder BGW (解码一次)"]
-    Decoder -->|"fsync 后立即 ACK"| Slot
-    Decoder --> Journal["本地分段日志 (FIFO 滚动)"]
-    Journal --> Pool["固定 K 个 Pool Workers (独立 DBSP + Checkpoint)"]
-    Pool --> Target["目标结果表 (原子写回)"]
-    Boot["Bootstrap Worker (按需短进程)"] -->|"临时槽快照 -> active"| Target
+    A["PG 源表 (WAL)"] --> B["Decoder (解码一次)"]
+    B --> C["本地日志 (滚动保存)"]
+    C --> D["固定 K 个 Worker (DBSP 算增量)"]
+    D --> E["结果表 (原子写回)"]
 ```
+
+1. **一条主线**：唯一的 `Decoder` 从共享复制槽读取一次 WAL、写入本地分段日志并立刻释放 PG `pg_wal`；固定 `K` 个常驻 `Pool Worker` 各自读日志，用 `DBSP` 算出增量并同事务写回结果表。
+2. **新视图冷启动**：由限流的一次性 `Bootstrap Worker` 用临时槽导出一致快照并落盘初始 Checkpoint，完成后立即删临时槽并退出，交回 `Pool Worker` 接管。
+3. **后台管家（Supervisor）**：负责拉起/看护上述进程、同步共享 Publication 与滚动清理过期本地日志。
+
+> 想逐层下钻查看冷启动时序、三段位点不变量、崩溃静默重放与三层代码导航，见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 ## SQL 使用示例
 
