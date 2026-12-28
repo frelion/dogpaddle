@@ -5,7 +5,9 @@
 //! incremental computation lives in `dogpaddle-engine` on isolated Rust
 //! threads.
 
+mod apply;
 mod bgw;
+mod catalog;
 mod repl;
 mod shmem;
 
@@ -55,15 +57,49 @@ fn dogpaddle_repl_ready() -> bool {
 /// Phase 0 diagnostic: connect via `libpq` (`replication=database`), execute
 /// `IDENTIFY_SYSTEM`, and create a temporary `pgoutput` logical slot with
 /// `SNAPSHOT 'export'`.
-///
-/// NOTE: Must be called outside any transaction that has already assigned an
-/// XID (otherwise PostgreSQL `CREATE_REPLICATION_SLOT` waits for the caller's
-/// own XID to finish).
 #[pg_extern]
 fn dogpaddle_probe_replication(conninfo: &str, slot_name: &str) -> String {
     match repl::probe_logical_slot(conninfo, slot_name) {
         Ok(report) => report,
         Err(err) => pgrx::error!("dogpaddle_probe_replication failed: {err}"),
+    }
+}
+
+/// Phase 1 MVP: create a hardcoded incremental materialized view joining
+/// `customers_table` `(id bigint PK, name text, tier text)` and
+/// `orders_table` `(id bigint PK, customer_id bigint, status text, amount numeric)`
+/// with `WHERE o.status = 'paid' GROUP BY c.id, c.name, c.tier`.
+///
+/// Returns the newly assigned `view_id`.
+#[pg_extern]
+fn dogpaddle_create_mvp_view(
+    view_name: &str,
+    customers_table: &str,
+    orders_table: &str,
+    target_table: &str,
+) -> i64 {
+    match catalog::create_mvp_view(view_name, customers_table, orders_table, target_table) {
+        Ok(id) => {
+            shmem::bump_catalog_epoch();
+            id
+        }
+        Err(err) => pgrx::error!("dogpaddle_create_mvp_view failed: {err}"),
+    }
+}
+
+/// Request asynchronous removal of a DogPaddle incremental materialized view
+/// (terminates its View BGW, drops its logical replication slot, publication,
+/// target table, and catalog entry).
+#[pg_extern]
+fn dogpaddle_drop_view(view_name: &str) -> bool {
+    match catalog::request_drop_view(view_name) {
+        Ok(found) => {
+            if found {
+                shmem::bump_catalog_epoch();
+            }
+            found
+        }
+        Err(err) => pgrx::error!("dogpaddle_drop_view failed: {err}"),
     }
 }
 
@@ -117,8 +153,9 @@ pub mod pg_test {
         vec![
             "shared_preload_libraries = 'dogpaddle'",
             "wal_level = logical",
-            "max_replication_slots = 4",
-            "max_wal_senders = 4",
+            "max_replication_slots = 8",
+            "max_wal_senders = 8",
+            "max_worker_processes = 12",
         ]
     }
 }

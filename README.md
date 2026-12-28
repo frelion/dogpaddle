@@ -22,6 +22,10 @@ cargo test -p dogpaddle-engine
 # 2. PG 18 扩展集成测试（含 shared_preload_libraries、BGW 启动、libpq 逻辑复制槽与导出快照）
 cargo pgrx test pg18
 
-# 3. 静态检查
+# 3. 真实 PG 18 端到端差分对账 + SIGTERM / kill -9 崩溃恢复测试
+cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
+python3 tests/phase1_e2e.py
+
+# 4. 静态检查
 cargo clippy --workspace --all-targets -- -D warnings
 ```

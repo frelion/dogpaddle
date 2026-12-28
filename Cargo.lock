@@ -1160,6 +1160,8 @@ dependencies = [
  "dogpaddle-engine",
  "pgrx",
  "pgrx-tests",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1168,9 +1170,17 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "dbsp",
+ "feldera-macros",
+ "feldera-size-of",
  "feldera-storage",
  "feldera-types",
  "libc",
+ "num-bigint",
+ "num-traits",
+ "rand 0.8.8",
+ "rkyv",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.26",
  "uuid",

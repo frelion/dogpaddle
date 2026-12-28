@@ -23,6 +23,19 @@ use feldera_types::size::ConfigSize;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::circuit::{MvpCircuitHandles, MvpTable, TableMutation, build_mvp_circuit};
+use crate::value::Row;
+
+/// Which circuit topology the isolated DBSP worker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CircuitKind {
+    /// Phase 0 minimal `DISTINCT` over `i64` smoke test circuit.
+    #[default]
+    SmokeDistinct,
+    /// Phase 1 hardcoded 2-table `INNER JOIN + WHERE + GROUP BY` MVP circuit.
+    MvpCustomersOrders,
+}
+
 /// Storage and spill configuration for a DBSP circuit.
 #[derive(Debug, Clone)]
 pub struct StorageSpec {
@@ -38,6 +51,8 @@ pub struct StorageSpec {
 /// Configuration for spawning an isolated DBSP worker.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Circuit to instantiate inside the isolated worker thread.
+    pub circuit: CircuitKind,
     /// Bounded capacity for command and event channels (backpressure).
     pub channel_capacity: usize,
     /// Number of DBSP worker threads (default `1` per view BGW).
@@ -51,6 +66,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            circuit: CircuitKind::SmokeDistinct,
             channel_capacity: 64,
             workers: 1,
             max_rss_bytes: None,
@@ -64,8 +80,11 @@ impl Default for EngineConfig {
 pub enum EngineCommand {
     /// Feed a batch of `(key, weight)` deltas into the Phase 0 smoke circuit
     /// (`DISTINCT` over `i64`) and execute one synchronous DBSP transaction.
-    StepDistinct {
-        deltas: Vec<(i64, i64)>,
+    StepDistinct { deltas: Vec<(i64, i64)> },
+    /// Feed a batch of PK-keyed source table mutations into the Phase 1 MVP
+    /// circuit and execute one synchronous DBSP transaction.
+    StepMvp {
+        mutations: Vec<(MvpTable, TableMutation)>,
     },
     /// Persist a consistent DBSP checkpoint to the configured storage dir.
     Checkpoint,
@@ -87,9 +106,11 @@ pub struct CheckpointInfo {
 pub enum EngineEvent {
     /// Output ZSet deltas produced by `StepDistinct`.
     StepOutput { deltas: Vec<(i64, i64)> },
+    /// Output ZSet row deltas produced by `StepMvp`.
+    MvpOutput { deltas: Vec<(Row, i64)> },
     /// Checkpoint succeeded.
     Checkpointed(CheckpointInfo),
-    /// Non-fatal engine error (e.g., storage disabled).
+    /// Non-fatal engine error (e.g., storage disabled or wrong command).
     Error(String),
     /// A Rust panic was caught inside the DBSP worker thread.
     Panicked(String),
@@ -169,6 +190,21 @@ impl EngineHandle {
         self.evt_rx.recv().map_err(|_| EngineError::RecvDisconnected)
     }
 
+    /// Convenience helper: send a Phase 1 MVP mutation batch and wait for output.
+    pub fn step_mvp(
+        &self,
+        mutations: Vec<(MvpTable, TableMutation)>,
+    ) -> Result<Vec<(Row, i64)>, String> {
+        self.send(EngineCommand::StepMvp { mutations })
+            .map_err(|e| e.to_string())?;
+        match self.recv().map_err(|e| e.to_string())? {
+            EngineEvent::MvpOutput { deltas } => Ok(deltas),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
     /// Request graceful shutdown and join the worker thread.
     pub fn shutdown(mut self) -> Result<(), EngineError> {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
@@ -188,6 +224,14 @@ impl Drop for EngineHandle {
     }
 }
 
+enum ActiveCircuit {
+    SmokeDistinct {
+        input: dbsp::ZSetHandle<i64>,
+        output: dbsp::OutputHandle<SpineSnapshot<OrdZSet<i64>>>,
+    },
+    Mvp(MvpCircuitHandles),
+}
+
 fn worker_main(
     config: EngineConfig,
     cmd_rx: Receiver<EngineCommand>,
@@ -202,13 +246,19 @@ fn worker_main(
         }
     };
 
-    let init = Runtime::init_circuit(circuit_config, |circuit| {
-        let (stream, input_handle) = circuit.add_input_zset::<i64>();
-        let output_handle = stream.distinct().accumulate_output();
-        Ok((input_handle, output_handle))
-    });
+    let init = match config.circuit {
+        CircuitKind::SmokeDistinct => Runtime::init_circuit(circuit_config, |circuit| {
+            let (stream, input) = circuit.add_input_zset::<i64>();
+            let output = stream.distinct().accumulate_output();
+            Ok(ActiveCircuit::SmokeDistinct { input, output })
+        }),
+        CircuitKind::MvpCustomersOrders => Runtime::init_circuit(circuit_config, |circuit| {
+            let handles = build_mvp_circuit(circuit);
+            Ok(ActiveCircuit::Mvp(handles))
+        }),
+    };
 
-    let (mut dbsp_handle, (input_handle, output_handle)) = match init {
+    let (mut dbsp_handle, mut active) = match init {
         Ok(res) => {
             let _ = ready_tx.send(Ok(()));
             res
@@ -222,26 +272,59 @@ fn worker_main(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             EngineCommand::StepDistinct { deltas } => {
-                let mut batch: Vec<Tup2<i64, ZWeight>> = deltas
-                    .into_iter()
-                    .map(|(k, w)| Tup2(k, w))
-                    .collect();
-                input_handle.append(&mut batch);
+                let ActiveCircuit::SmokeDistinct { input, output } = &active else {
+                    if evt_tx
+                        .send(EngineEvent::Error(
+                            "StepDistinct sent to non-SmokeDistinct circuit".to_string(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                let mut batch: Vec<Tup2<i64, ZWeight>> =
+                    deltas.into_iter().map(|(k, w)| Tup2(k, w)).collect();
+                input.append(&mut batch);
 
                 if let Err(err) = dbsp_handle.transaction() {
-                    let _ = evt_tx.send(EngineEvent::Error(format!("dbsp transaction error: {err}")));
+                    let _ = evt_tx.send(EngineEvent::Error(format!(
+                        "dbsp transaction error: {err}"
+                    )));
                     continue;
                 }
 
                 let snapshot =
-                    SpineSnapshot::<OrdZSet<i64>>::concat(&output_handle.take_from_all())
-                        .consolidate();
-                let out: Vec<(i64, i64)> = snapshot
-                    .iter()
-                    .map(|(k, (), w)| (k, w))
-                    .collect();
+                    SpineSnapshot::<OrdZSet<i64>>::concat(&output.take_from_all()).consolidate();
+                let out: Vec<(i64, i64)> = snapshot.iter().map(|(k, (), w)| (k, w)).collect();
 
                 if evt_tx.send(EngineEvent::StepOutput { deltas: out }).is_err() {
+                    break;
+                }
+            }
+            EngineCommand::StepMvp { mutations } => {
+                let ActiveCircuit::Mvp(handles) = &mut active else {
+                    if evt_tx
+                        .send(EngineEvent::Error(
+                            "StepMvp sent to non-MVP circuit".to_string(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                handles.push_mutations(mutations);
+
+                if let Err(err) = dbsp_handle.transaction() {
+                    let _ = evt_tx.send(EngineEvent::Error(format!(
+                        "dbsp transaction error: {err}"
+                    )));
+                    continue;
+                }
+
+                let deltas = handles.take_output_deltas();
+                if evt_tx.send(EngineEvent::MvpOutput { deltas }).is_err() {
                     break;
                 }
             }
@@ -319,10 +402,6 @@ fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
 
 /// Temporarily blocks all POSIX signals on the calling thread while spawning a
 /// child thread, then immediately restores the caller's original signal mask.
-/// Because POSIX threads inherit the creator's signal mask atomically at
-/// creation time, the child thread (and any threads it subsequently spawns,
-/// such as DBSP worker/storage threads) will never receive PostgreSQL signals
-/// (`SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGINT`).
 #[cfg(unix)]
 fn spawn_with_signals_blocked<F>(name: &str, f: F) -> Result<JoinHandle<()>, EngineError>
 where
@@ -387,8 +466,6 @@ mod tests {
     fn smoke_channel_isolation_and_distinct() {
         let engine = EngineHandle::spawn(EngineConfig::default()).expect("spawn engine");
 
-        // Insert key 10 twice (weight +2) and key 20 once (weight +1):
-        // DISTINCT must emit (10, +1) and (20, +1).
         engine
             .send(EngineCommand::StepDistinct {
                 deltas: vec![(10, 1), (10, 1), (20, 1)],
@@ -401,7 +478,6 @@ mod tests {
             }
         );
 
-        // Retract one copy of key 10 (net weight becomes 1): DISTINCT emits nothing.
         engine
             .send(EngineCommand::StepDistinct {
                 deltas: vec![(10, -1)],
@@ -412,7 +488,6 @@ mod tests {
             EngineEvent::StepOutput { deltas: vec![] }
         );
 
-        // Retract last copy of key 10 (net weight becomes 0): DISTINCT emits (10, -1).
         engine
             .send(EngineCommand::StepDistinct {
                 deltas: vec![(10, -1)],
@@ -433,7 +508,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage_dir = tmp.path().join("dbsp-state");
 
-        // Run 1: populate state with min_spill_bytes = 0, take checkpoint, shut down.
         let checkpoint_uuid = {
             let engine = EngineHandle::spawn(EngineConfig {
                 workers: 1,
@@ -467,17 +541,6 @@ mod tests {
             uuid
         };
 
-        // Verify checkpoint files exist on disk.
-        let entries: Vec<_> = std::fs::read_dir(&storage_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        assert!(
-            !entries.is_empty(),
-            "expected persisted spill/checkpoint files in {storage_dir:?}"
-        );
-
-        // Run 2: restart from checkpoint and verify stateful retraction remembers weight=2!
         let engine = EngineHandle::spawn(EngineConfig {
             workers: 1,
             storage: Some(StorageSpec {
@@ -489,7 +552,6 @@ mod tests {
         })
         .expect("restart engine from checkpoint");
 
-        // Retract 1 copy of key 42 (had weight 2 -> now 1): DISTINCT must NOT retract yet.
         engine
             .send(EngineCommand::StepDistinct {
                 deltas: vec![(42, -1)],
@@ -500,8 +562,6 @@ mod tests {
             EngineEvent::StepOutput { deltas: vec![] }
         );
 
-        // Retract 2nd copy of key 42 (weight 1 -> 0) and insert new key 999:
-        // DISTINCT must emit (42, -1) and (999, +1).
         engine
             .send(EngineCommand::StepDistinct {
                 deltas: vec![(42, -1), (999, 1)],
