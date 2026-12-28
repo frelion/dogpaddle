@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Daily Gate 1: SQL semantics, operator matrix, guards, DDL fuse, and lifecycle.
+
+Single PG18 cluster (1x initdb) replacing the steady-state coverage of legacy
+phase1/phase2/phase4 E2E scripts with zero redundant crashes or restarts.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+
+from harness import PgCluster
+
+PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55433"))
+
+SALES_SQL = """
+SELECT c.id AS customer_id,
+       c.name AS customer_name,
+       c.tier AS customer_tier,
+       COUNT(*) AS order_count,
+       SUM(o.amount) AS total_amount
+FROM public.customers c
+INNER JOIN public.orders o ON c.id = o.customer_id
+WHERE o.status = 'paid'
+GROUP BY c.id, c.name, c.tier
+"""
+
+JOIN3_SQL = """
+SELECT c.id AS customer_id,
+       COALESCE(c.name, 'anon') AS display_name,
+       o.id AS order_id,
+       o.amount AS amount,
+       r.reason AS refund_reason,
+       CASE WHEN r.refund_id IS NOT NULL THEN 'refunded' ELSE 'active' END AS state
+FROM public.customers c
+INNER JOIN public.orders o ON c.id = o.customer_id
+LEFT JOIN public.refunds r ON o.id = r.order_id
+WHERE o.status = 'paid' AND (o.amount IS NULL OR o.amount >= 0)
+"""
+
+GRP_SQL = """
+SELECT o.customer_id AS customer_id,
+       COUNT(*) AS cnt,
+       COUNT(o.amount) AS nn_cnt,
+       COUNT(DISTINCT o.amount) AS distinct_cnt,
+       SUM(o.amount) AS total_amt,
+       MIN(o.amount) AS min_amt,
+       MAX(o.amount) AS max_amt,
+       AVG(o.amount) AS avg_amt
+FROM public.orders o
+WHERE o.status = 'paid'
+GROUP BY o.customer_id
+"""
+
+GLOBAL_SQL = """
+SELECT COUNT(*) AS cnt,
+       COALESCE(SUM(amount), 0) AS total_amt,
+       MIN(amount) AS min_amt,
+       MAX(amount) AS max_amt,
+       AVG(amount) AS avg_amt
+FROM public.orders
+WHERE status = 'paid'
+"""
+
+UNION_SQL = """
+SELECT code, label FROM public.extra_a WHERE code >= 10
+UNION ALL
+SELECT code, label FROM public.extra_b
+"""
+
+DISTINCT_SQL = "SELECT DISTINCT code, label FROM public.extra_a"
+BAG_SQL = "SELECT tag, val FROM public.events_bag WHERE val > 0"
+AUDIT_SQL = "SELECT kind, SUM(score) AS total_score FROM public.audit GROUP BY kind"
+
+
+def test_fail_closed(c: PgCluster) -> None:
+    print("[1/6] Fail-closed SQL, type, and source table validation...")
+    c.sql(
+        """
+        CREATE TABLE public.customers (id BIGINT PRIMARY KEY, name TEXT, tier TEXT);
+        CREATE TABLE public.orders (id BIGINT PRIMARY KEY, customer_id BIGINT, status TEXT, amount NUMERIC);
+        CREATE TABLE public.refunds (refund_id BIGINT PRIMARY KEY, order_id BIGINT, reason TEXT);
+        CREATE TABLE public.float_metrics (id BIGINT PRIMARY KEY, score DOUBLE PRECISION);
+        CREATE UNLOGGED TABLE public.unlogged_t (id BIGINT PRIMARY KEY, v INT);
+        CREATE TABLE public.part_t (id BIGINT PRIMARY KEY, v INT) PARTITION BY RANGE (id);
+        CREATE TABLE public.events_no_full (tag TEXT, val INT);
+        CREATE TABLE public.events_bag (tag TEXT, val INT);
+        ALTER TABLE public.events_bag REPLICA IDENTITY FULL;
+        CREATE TABLE public.extra_a (id BIGINT PRIMARY KEY, code INT, label TEXT);
+        CREATE TABLE public.extra_b (id BIGINT PRIMARY KEY, code BIGINT, label TEXT);
+        """
+    )
+    bad_cases = [
+        ("volatile now()", "SELECT id, now() AS ts FROM customers"),
+        ("float SUM", "SELECT SUM(score) AS s FROM float_metrics"),
+        ("float AVG", "SELECT AVG(score) AS a FROM float_metrics"),
+        ("text MIN", "SELECT tier, MIN(name) AS m FROM customers GROUP BY tier"),
+        ("text MAX", "SELECT tier, MAX(name) AS m FROM customers GROUP BY tier"),
+        ("ORDER BY", "SELECT id, name FROM customers ORDER BY id"),
+        ("LIMIT", "SELECT id, name FROM customers LIMIT 5"),
+        ("RIGHT JOIN", "SELECT c.id, o.id AS oid FROM customers c RIGHT JOIN orders o ON c.id = o.customer_id"),
+        ("FULL JOIN", "SELECT c.id, o.id AS oid FROM customers c FULL JOIN orders o ON c.id = o.customer_id"),
+        ("CROSS JOIN", "SELECT c.id, o.id AS oid FROM customers c CROSS JOIN orders o"),
+        ("subquery", "SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders)"),
+        ("CTE", "WITH cte AS (SELECT id FROM customers) SELECT id FROM cte"),
+        ("UNLOGGED table", "SELECT id, v FROM unlogged_t"),
+        ("partitioned table", "SELECT id, v FROM part_t"),
+        ("non-PK without REPLICA IDENTITY FULL", "SELECT tag, val FROM events_no_full"),
+    ]
+    for label, sql in bad_cases:
+        err = c.sql(
+            f"SELECT dogpaddle.create_streaming_table('bad_st', $q${sql}$q$)",
+            expect_error=True,
+        )
+        assert "ERROR" in err, f"case {label} did not error cleanly: {err}"
+    print(f"  -> PASS ({len(bad_cases)} invalid cases rejected)")
+
+
+def test_join_toast_numeric_and_edge_cases(c: PgCluster) -> None:
+    print("[2/6] Cold-start TOAST/NUMERIC, UNIQUE NULLS NOT DISTINCT, and steady-state edge cases...")
+    big_toast = "TOAST_PREFIX_" + ("X" * 12000) + "_END"
+    c.sql(
+        f"""
+        INSERT INTO public.customers VALUES
+            (1, 'Alice', 'gold'),
+            (2, NULL, 'silver'),
+            (3, '{big_toast}', NULL),
+            (4, 'NoOrders', 'free');
+        INSERT INTO public.orders VALUES
+            (101, 1, 'paid', 1234567890123456789012345.000125),
+            (102, 1, 'paid', -1234567890123456789012345.000120),
+            (103, 1, 'pending', 999.99),
+            (104, 2, 'paid', NULL),
+            (105, 3, 'paid', 42.50),
+            (106, NULL, 'paid', 77.77),
+            (107, 999, 'paid', 88.88),
+            (108, 1, NULL, 10.00);
+        """
+    )
+    vid = int(c.sql(f"SELECT dogpaddle.create_streaming_table('sales_summary', $q${SALES_SQL}$q$)"))
+    assert vid >= 1
+    idx_def = c.sql(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'sales_summary'"
+    )
+    assert "UNIQUE INDEX" in idx_def and "NULLS NOT DISTINCT" in idx_def, idx_def
+
+    c.catchup("sales_summary")
+    c.assert_equal("sales_summary", SALES_SQL, "cold-start sales_summary", dump_on_fail=True)
+    assert int(c.sql("SELECT length(customer_name) FROM sales_summary WHERE customer_id = 3")) == len(big_toast)
+
+    # Unchanged TOAST patch ('u'), PK change, empty-group retraction, rollback & savepoint.
+    c.sql("UPDATE public.customers SET tier = 'platinum' WHERE id = 3;")
+    c.sql("UPDATE public.orders SET id = 205, amount = 57.50 WHERE id = 105;")
+    c.sql("DELETE FROM public.orders WHERE id = 104;")
+    c.sql(
+        """
+        BEGIN;
+        INSERT INTO public.orders VALUES (9991, 1, 'paid', 5000.00);
+        DELETE FROM public.customers WHERE id = 1;
+        ROLLBACK;
+        """
+    )
+    c.sql(
+        """
+        BEGIN;
+        INSERT INTO public.orders VALUES (109, 4, 'paid', 19.95);
+        SAVEPOINT sp1;
+        INSERT INTO public.orders VALUES (110, 4, 'paid', 9999.99);
+        ROLLBACK TO SAVEPOINT sp1;
+        COMMIT;
+        """
+    )
+    c.catchup("sales_summary")
+    c.assert_equal("sales_summary", SALES_SQL, "edge-cases sales_summary", dump_on_fail=True)
+    assert c.sql("SELECT length(customer_name), customer_tier FROM sales_summary WHERE customer_id = 3") == f"{len(big_toast)}|platinum"
+
+    # TRUNCATE auto-resync + resume incremental updates.
+    c.sql("TRUNCATE public.orders;")
+    c.sql("INSERT INTO public.orders VALUES (301, 1, 'paid', 10.25);")
+    c.catchup("sales_summary")
+    c.assert_equal("sales_summary", SALES_SQL, "post-TRUNCATE sales_summary", dump_on_fail=True)
+    print("  -> PASS (TOAST patch, PK update, empty-group, rollback/savepoint, TRUNCATE)")
+
+
+def test_full_operator_matrix_on_shared_pool(c: PgCluster) -> None:
+    print("[3/6] Full operator matrix (7 active views on 1 shared slot, 1 pub, 2 pool workers)...")
+    big_toast = "TOAST_P2_" + ("Z" * 12000) + "_TAIL"
+    c.sql(
+        f"""
+        UPDATE public.customers SET name = '{big_toast}', tier = 'vip' WHERE id = 3;
+        INSERT INTO public.customers VALUES (2, NULL, 'silver')
+            ON CONFLICT (id) DO UPDATE SET name = NULL, tier = 'silver';
+        TRUNCATE public.orders;
+        INSERT INTO public.orders VALUES
+            (10, 1, 'paid', 100.50),
+            (11, 1, 'pending', 50.00),
+            (12, 2, 'paid', NULL),
+            (13, 3, 'paid', 25.00),
+            (14, NULL, 'paid', 99.00),
+            (15, 1, 'paid', -5.00);
+        INSERT INTO public.refunds VALUES (100, 10, 'damaged'), (101, NULL, 'orphan');
+        INSERT INTO public.extra_a VALUES (1, 10, 'x'), (2, 10, 'x'), (3, 20, NULL);
+        INSERT INTO public.extra_b VALUES (1, 10, 'x'), (2, 30, 'y');
+        INSERT INTO public.events_bag VALUES ('hit', 10), ('hit', 10), ('hit', 10), (NULL, 5), ('drop', -1);
+        """
+    )
+
+    views = {
+        "st_join3": JOIN3_SQL,
+        "st_grp": GRP_SQL,
+        "st_global": GLOBAL_SQL,
+        "st_union": UNION_SQL,
+        "st_distinct": DISTINCT_SQL,
+        "st_bag": BAG_SQL,
+    }
+    for name, sql in views.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${sql}$q$)")
+    all_views = ["sales_summary", *views]
+    c.catchup(all_views)
+
+    assert c.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name") == "dogpaddle_slot_shared"
+    assert c.sql("SELECT pubname FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'") == "dogpaddle_pub_shared"
+    assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
+    for name, sql in views.items():
+        c.assert_equal(name, sql, f"cold-{name}")
+    c.assert_equal("sales_summary", SALES_SQL, "cold-sales_summary-recheck")
+
+    # 3-table join updates + unchanged TOAST
+    c.sql(
+        """
+        UPDATE public.customers SET tier = 'diamond' WHERE id = 3;
+        INSERT INTO public.refunds VALUES (102, 13, 'late_delivery');
+        DELETE FROM public.refunds WHERE refund_id = 100;
+        UPDATE public.orders SET status = 'paid' WHERE id = 11;
+        UPDATE public.orders SET amount = 15.00 WHERE id = 15;
+        """
+    )
+    c.catchup(["st_join3", "sales_summary"])
+    c.assert_equal("st_join3", JOIN3_SQL, "inc-st_join3")
+    assert int(c.sql("SELECT length(display_name) FROM st_join3 WHERE customer_id = 3")) == len(big_toast)
+
+    # Repeating AVG + MIN/MAX retraction + empty paid set default row
+    c.sql(
+        """
+        INSERT INTO public.orders VALUES
+            (20, 1, 'paid', 1), (21, 1, 'paid', 1), (22, 1, 'paid', 2),
+            (23, 2, 'paid', 0), (24, 2, 'paid', 0), (25, 2, 'paid', 2);
+        """
+    )
+    c.catchup(["st_grp", "st_global"])
+    c.assert_equal("st_grp", GRP_SQL, "grp-repeating-avg")
+    c.assert_equal("st_global", GLOBAL_SQL, "global-repeating-avg")
+
+    c.sql("DELETE FROM public.orders WHERE id IN (10, 20, 21);")
+    c.catchup(["st_grp", "st_global"])
+    c.assert_equal("st_grp", GRP_SQL, "grp-minmax-retract")
+    c.assert_equal("st_global", GLOBAL_SQL, "global-minmax-retract")
+
+    c.sql("UPDATE public.orders SET status = 'archived';")
+    c.catchup(["st_grp", "st_global"])
+    c.assert_equal("st_grp", GRP_SQL, "grp-empty")
+    c.assert_equal("st_global", GLOBAL_SQL, "global-empty-default")
+    assert int(c.sql("SELECT count(*) FROM st_global")) == 1
+
+    # UNION ALL + DISTINCT sequential duplicate deletions
+    for del_id in (1, 2):
+        c.sql(f"DELETE FROM public.extra_a WHERE id = {del_id};")
+        c.catchup(["st_union", "st_distinct"])
+        c.assert_equal("st_union", UNION_SQL, f"union-del-{del_id}")
+        c.assert_equal("st_distinct", DISTINCT_SQL, f"distinct-del-{del_id}")
+
+    # Non-PK bag source table single-copy UPDATE/DELETE
+    c.sql(
+        """
+        UPDATE public.events_bag SET val = 20
+        WHERE ctid = (SELECT ctid FROM public.events_bag WHERE tag = 'hit' AND val = 10 LIMIT 1);
+        DELETE FROM public.events_bag
+        WHERE ctid = (SELECT ctid FROM public.events_bag WHERE tag = 'hit' AND val = 10 LIMIT 1);
+        INSERT INTO public.events_bag VALUES (NULL, 5);
+        """
+    )
+    c.catchup("st_bag")
+    c.assert_equal("st_bag", BAG_SQL, "bag-dup-mut")
+    print("  -> PASS (3-table JOIN, GROUP BY/global, UNION ALL, DISTINCT, non-PK Bag on 2 pool workers)")
+
+
+def test_live_dynamic_add_and_random_dml(c: PgCluster) -> None:
+    print("[4/6] Dynamic view add (Decoder uninterrupted) + 50 randomized multi-statement txns...")
+    c.sql(
+        """
+        CREATE TABLE public.audit (id BIGINT PRIMARY KEY, kind TEXT, score INT);
+        INSERT INTO public.audit VALUES (1, 'login', 5), (2, 'pay', 9);
+        """
+    )
+    dec_before = c.backend_pid("dogpaddle decoder")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_audit', $q${AUDIT_SQL}$q$)")
+    c.catchup("st_audit")
+    c.sql("INSERT INTO public.audit VALUES (3, 'pay', 11);")
+    c.catchup("st_audit")
+    assert c.backend_pid("dogpaddle decoder") == dec_before, "Decoder restarted on dynamic add"
+    assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
+    c.assert_equal("st_audit", AUDIT_SQL, "st_audit-live")
+
+    c.sql("UPDATE public.orders SET status = 'paid' WHERE id IN (11, 12, 13, 15, 22, 23, 25);")
+    rng = random.Random(20261228)
+    statuses = ["NULL", "'paid'", "'pending'", "'refunded'"]
+    tiers = ["NULL", "'free'", "'gold'", "'vip'"]
+    amounts = [
+        "NULL", "0", "0.00", "1.5", "-1.50",
+        "99999999999999999999999999.123456", "-99999999999999999999999999.123450", "42.99",
+    ]
+    active_oids = [11, 12, 13, 14, 15, 22, 23, 24, 25]
+    next_oid = 1000
+    for _ in range(50):
+        stmts = ["BEGIN;"]
+        for _ in range(rng.randint(1, 5)):
+            op = rng.randint(0, 9)
+            if op <= 1:
+                cid = rng.randint(1, 10)
+                name = "NULL" if rng.random() < 0.2 else f"'cust_{cid}_{rng.randint(1, 4)}'"
+                stmts.append(
+                    f"INSERT INTO public.customers VALUES ({cid}, {name}, {rng.choice(tiers)}) "
+                    "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, tier = EXCLUDED.tier;"
+                )
+            elif op == 2:
+                stmts.append(f"UPDATE public.customers SET tier = {rng.choice(tiers)} WHERE id = {rng.randint(1, 10)};")
+            elif op == 3:
+                stmts.append(f"DELETE FROM public.customers WHERE id = {rng.randint(1, 10)};")
+            elif op <= 6:
+                oid = next_oid
+                next_oid += 1
+                active_oids.append(oid)
+                cid_sql = "NULL" if rng.random() < 0.15 else str(rng.randint(1, 12))
+                stmts.append(f"INSERT INTO public.orders VALUES ({oid}, {cid_sql}, {rng.choice(statuses)}, {rng.choice(amounts)});")
+            elif op <= 8 and active_oids:
+                oid = rng.choice(active_oids)
+                cid_sql = "NULL" if rng.random() < 0.15 else str(rng.randint(1, 12))
+                stmts.append(
+                    f"UPDATE public.orders SET customer_id = {cid_sql}, status = {rng.choice(statuses)}, "
+                    f"amount = {rng.choice(amounts)} WHERE id = {oid};"
+                )
+            elif active_oids:
+                oid = active_oids.pop(rng.randrange(len(active_oids)))
+                stmts.append(f"DELETE FROM public.orders WHERE id = {oid};")
+        stmts.append("ROLLBACK;" if rng.random() < 0.12 else "COMMIT;")
+        c.sql("\n".join(stmts))
+
+    active = {
+        "sales_summary": SALES_SQL,
+        "st_join3": JOIN3_SQL,
+        "st_grp": GRP_SQL,
+        "st_global": GLOBAL_SQL,
+        "st_union": UNION_SQL,
+        "st_distinct": DISTINCT_SQL,
+        "st_bag": BAG_SQL,
+        "st_audit": AUDIT_SQL,
+    }
+    c.catchup(list(active))
+    for name, sql in active.items():
+        c.assert_equal(name, sql, f"rand-{name}")
+    print("  -> PASS (Decoder PID stable; 50 randomized multi-stmt txns matched 100%)")
+
+
+def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
+    print("[5/6] Guard triggers, DDL invalidation fuse, refresh, and observability views...")
+    for bad_dml in (
+        "INSERT INTO public.st_bag VALUES ('hack', 1);",
+        "UPDATE public.st_bag SET val = 999;",
+        "DELETE FROM public.st_bag;",
+        "TRUNCATE public.st_bag;",
+    ):
+        err = c.sql(bad_dml, expect_error=True)
+        assert "cannot" in err, f"expected guard error for {bad_dml}: {err}"
+
+    log_off = c.log_offset()
+    c.sql("ALTER TABLE public.refunds DROP COLUMN reason;")
+    status, last_err = c.sql(
+        "SELECT status, COALESCE(last_error, '') FROM dogpaddle.views WHERE view_name = 'st_join3'"
+    ).split("|", 1)
+    assert status == "invalid" and "DDL" in last_err and "refunds" in last_err, (status, last_err)
+    c.wait_until(
+        lambda: "unmounted from pool worker" in c.log_since(log_off),
+        timeout=10.0,
+        err_msg="invalidated view was not unmounted from pool worker",
+    )
+    assert int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag'") == "active"
+
+    c.sql("SELECT dogpaddle.refresh_streaming_table('st_bag');")
+    c.catchup("st_bag")
+    c.assert_equal("st_bag", BAG_SQL, "st_bag-post-refresh")
+
+    sup_pid, active_cnt, invalid_cnt, wal_lsn = c.sql(
+        "SELECT supervisor_pid, active_views, invalid_views, current_wal_lsn FROM dogpaddle.status()"
+    ).split("|")
+    assert int(sup_pid) > 0 and int(active_cnt) == 7 and int(invalid_cnt) == 1 and wal_lsn
+    vs_cnt = int(
+        c.sql(
+            "SELECT count(*) FROM dogpaddle.view_status "
+            "WHERE status = 'active' AND wal_lag_bytes IS NOT NULL"
+        )
+    )
+    assert vs_cnt == 7, f"expected 7 active view_status rows, got {vs_cnt}"
+    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status all verified)")
+
+
+def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:
+    print("[6/6] Partial drop keeps shared pipeline; drop last cleans everything + fast stop...")
+    assert c.sql("SELECT dogpaddle.drop_streaming_table('st_audit')") == "t"
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'st_audit'")) == 0,
+        err_msg="st_audit was not dropped",
+    )
+    assert c.sql("SELECT slot_name FROM pg_replication_slots") == "dogpaddle_slot_shared"
+    assert c.sql("SELECT pubname FROM pg_publication WHERE pubname = 'dogpaddle_pub_shared'") == "dogpaddle_pub_shared"
+    assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
+
+    remaining = [
+        "sales_summary", "st_join3", "st_grp", "st_global", "st_union", "st_distinct", "st_bag",
+    ]
+    for v in remaining:
+        assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{v}')") == "t"
+
+    c.wait_until(
+        lambda: (
+            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
+        ),
+        err_msg="not all views/slots/pubs/pools cleaned after dropping last view",
+    )
+    assert c.sql("SELECT to_regclass('public.sales_summary') IS NULL") in ("t", "true")
+    assert not (c.storage / "journal").exists(), "journal dir not removed after last drop"
+    c.fast_stop()
+    print("  -> PASS (full cleanup + clean fast stop)")
+
+
+def main() -> None:
+    conf = "dogpaddle.worker_pool_size = 2\ndogpaddle.max_bootstrap_workers = 2\n"
+    with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
+        test_fail_closed(c)
+        test_join_toast_numeric_and_edge_cases(c)
+        test_full_operator_matrix_on_shared_pool(c)
+        test_live_dynamic_add_and_random_dml(c)
+        test_guards_ddl_fuse_refresh_and_observability(c)
+        test_drop_lifecycle_and_fast_stop(c)
+    print("\nALL E2E CORRECTNESS TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

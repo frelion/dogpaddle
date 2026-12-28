@@ -93,27 +93,25 @@ flowchart TB
 开发与测试统一使用本机用户态 PostgreSQL 18（`/home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config`）：
 
 ```bash
-# 0. 定量熵增门禁（依赖环 / 认知复杂度 / unsafe / 文档漂移 / 嵌套 / 克隆率棘轮）
+# 0. 定量熵增门禁（已内置 cargo clippy --workspace --all-targets -- -D clippy::cognitive_complexity -D warnings）
 python3 scripts/entropy.py check
 
-# 1. 静态检查（零警告红线）
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 2. 纯 Rust 单测（核心语义、协议、状态机、DBSP 差分与 Checkpoint）
+# 1. 纯 Rust 单测（核心语义、协议、状态机、DBSP 差分与 Checkpoint）
 cargo test --workspace --exclude dogpaddle
 
-# 3. PG 18 扩展集成测试
+# 2. PG 18 扩展集成测试
 cargo pgrx test pg18
 
-# 4. 重新安装非测试版扩展（重要：cargo pgrx test 会覆盖写入含 tests schema 的 sql，
+# 3. 重新安装非测试版扩展（重要：cargo pgrx test 会覆盖写入含 tests schema 的 sql，
 #    跑 E2E 前必须重新执行 install！）
 cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
 
-# 5. 真实 PostgreSQL 18 端到端差分对账、DDL 熔断、崩溃热恢复、WAL 熔断与共享槽/本地日志测试
-python3 tests/phase1_e2e.py
-python3 tests/phase2_e2e.py
-python3 tests/phase3_e2e.py
-python3 tests/phase4_e2e.py
+# 4. 正交 PG 18 端到端日常门禁（2 次 initdb，覆盖语义/DDL 熔断/热恢复/滚动 GC/WAL 熔断）
+python3 tests/e2e_correctness.py
+python3 tests/e2e_resilience.py
+
+# 5. 按需性能基线与极限边界（性能优化或 --release 验收时运行）
+python3 tests/e2e_bench.py
 ```
 
 ### 协作约定

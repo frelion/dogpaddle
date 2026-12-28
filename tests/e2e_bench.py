@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""On-demand performance baseline and extreme-boundary E2E suite (1x initdb).
+
+Combines legacy perf_e2e.py and boundary_e2e.py on a single PgCluster.
+Tune scale via DOGPADDLE_BIG_TX_ROWS (e.g. 500000 on --release) and DOGPADDLE_HOT_VIEWS.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+from harness import PgCluster
+
+PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55435"))
+BIG_TX_ROWS = int(os.environ.get("DOGPADDLE_BIG_TX_ROWS", "50000"))
+HOT_VIEWS = int(os.environ.get("DOGPADDLE_HOT_VIEWS", "20"))
+
+
+def bench_bootstrap_and_fanout(c: PgCluster) -> None:
+    print("[bench 1] 100k-row streaming cold-start join bootstrap + 10k fan-out UPDATE")
+    c.sql(
+        """
+        CREATE TABLE public.dim_region (region_id INT PRIMARY KEY, region_name TEXT NOT NULL);
+        INSERT INTO public.dim_region SELECT g, 'region_' || g FROM generate_series(1, 10) g;
+        CREATE TABLE public.fact_events (id BIGINT PRIMARY KEY, region_id INT NOT NULL, amount BIGINT NOT NULL);
+        INSERT INTO public.fact_events
+        SELECT g, ((g - 1) % 10) + 1, (g % 100)::bigint FROM generate_series(1, 100000) g;
+        """
+    )
+    join_sql = (
+        "SELECT f.id, r.region_name, f.amount "
+        "FROM public.fact_events f JOIN public.dim_region r ON f.region_id = r.region_id"
+    )
+    t0 = time.monotonic()
+    c.sql(f"SELECT dogpaddle.create_streaming_table('public.st_events', $q${join_sql}$q$)")
+    c.wait_active("st_events", timeout=90.0)
+    print(f"  -> bootstrap: {time.monotonic() - t0:.2f}s (0 diffs)")
+    assert c.sql("SELECT count(*) FROM public.st_events") == "100000"
+    c.assert_equal("public.st_events", join_sql, "100k_bootstrap_join")
+
+    t1 = time.monotonic()
+    c.sql("UPDATE public.dim_region SET region_name = 'region_1_updated' WHERE region_id = 1")
+    c.catchup("st_events", timeout=60.0)
+    print(f"  -> 10k fan-out UPDATE: {time.monotonic() - t1:.2f}s (0 diffs)")
+    c.assert_equal("public.st_events", join_sql, "10k_fanout_update")
+
+
+def bench_upsert_coalescing(c: PgCluster) -> None:
+    print("[bench 2] GROUP BY UNIQUE NULLS NOT DISTINCT + UPSERT (NULL key + 2k burst)")
+    c.sql(
+        """
+        CREATE TABLE public.sales (id BIGINT PRIMARY KEY, grp TEXT, val NUMERIC(12, 2) NOT NULL);
+        INSERT INTO public.sales VALUES (1, 'a', 10.00), (2, 'a', 20.00), (3, NULL, 5.50), (4, NULL, 4.50);
+        """
+    )
+    agg_sql = "SELECT grp, count(*) AS cnt, sum(val) AS total FROM public.sales GROUP BY grp"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('public.st_sales_agg', $q${agg_sql}$q$)")
+    c.wait_active("st_sales_agg", timeout=30.0)
+
+    c.sql(
+        """
+        INSERT INTO public.sales VALUES (5, 'a', 15.25), (6, NULL, 2.00), (7, 'temp', 99.00);
+        UPDATE public.sales SET val = 7.50 WHERE id = 3;
+        """
+    )
+    c.catchup("st_sales_agg", timeout=30.0)
+    c.assert_equal("public.st_sales_agg", agg_sql, "agg_upsert_with_null")
+
+    c.sql("DELETE FROM public.sales WHERE id IN (3, 4, 6, 7)")
+    c.catchup("st_sales_agg", timeout=30.0)
+    c.assert_equal("public.st_sales_agg", agg_sql, "agg_delete_null_group")
+
+    t0 = time.monotonic()
+    c.sql(
+        "INSERT INTO public.sales "
+        "SELECT g, 'g_' || (g % 50), (g % 100)::numeric(12,2) FROM generate_series(100, 2099) g"
+    )
+    c.catchup("st_sales_agg", timeout=30.0)
+    print(f"  -> 2k GROUP BY burst: {time.monotonic() - t0:.2f}s (0 diffs)")
+    c.assert_equal("public.st_sales_agg", agg_sql, "agg_burst_2k")
+
+
+def bench_huge_single_tx(c: PgCluster) -> None:
+    print(f"[bench 3] single transaction with {BIG_TX_ROWS} rows (join + group-by views)")
+    c.sql(
+        """
+        CREATE TABLE public.b_dim (k INT PRIMARY KEY, name TEXT NOT NULL);
+        INSERT INTO public.b_dim SELECT g, 'n' || g FROM generate_series(1, 100) g;
+        CREATE TABLE public.b_fact (id BIGINT PRIMARY KEY, k INT NOT NULL, v BIGINT NOT NULL);
+        """
+    )
+    join_sql = "SELECT f.id, d.name, f.v FROM public.b_fact f JOIN public.b_dim d ON f.k = d.k"
+    agg_sql = "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM public.b_fact GROUP BY k"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('b_join', $q${join_sql}$q$)")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('b_agg', $q${agg_sql}$q$)")
+    c.wait_active("b_join")
+    c.wait_active("b_agg")
+
+    t0 = time.monotonic()
+    c.sql(
+        f"INSERT INTO public.b_fact SELECT g, (g % 100) + 1, g % 1000 FROM generate_series(1, {BIG_TX_ROWS}) g"
+    )
+    c.catchup(["b_join", "b_agg"], timeout=600)
+    dt = time.monotonic() - t0
+    c.assert_equal("public.b_join", join_sql, "huge-tx join")
+    c.assert_equal("public.b_agg", agg_sql, "huge-tx agg")
+    peak = max(c.peak_rss_mb().values())
+    print(f"  -> {BIG_TX_ROWS} rows INSERT: {dt:.2f}s (0 diffs, peak worker RSS {peak:.0f} MB)")
+
+    t1 = time.monotonic()
+    c.sql("UPDATE public.b_fact SET v = v + 1, k = ((k + 1) % 100) + 1 WHERE id % 2 = 0")
+    c.sql("DELETE FROM public.b_fact WHERE id % 5 = 0")
+    c.catchup(["b_join", "b_agg"], timeout=600)
+    c.assert_equal("public.b_join", join_sql, "huge update/delete join")
+    c.assert_equal("public.b_agg", agg_sql, "huge update/delete agg")
+    print(f"  -> bulk UPDATE+DELETE: {time.monotonic() - t1:.2f}s (0 diffs)")
+
+
+def bench_hot_table_many_views(c: PgCluster) -> None:
+    print(f"[bench 4] {HOT_VIEWS} views over one hot table under mixed DML")
+    c.sql(
+        """
+        CREATE TABLE public.h_src (id BIGINT PRIMARY KEY, g INT NOT NULL, v BIGINT NOT NULL);
+        INSERT INTO public.h_src SELECT i, i % 50, i FROM generate_series(1, 20000) i;
+        """
+    )
+    refs: dict[str, str] = {}
+    for i in range(HOT_VIEWS):
+        q = (
+            f"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM public.h_src WHERE v >= {i * 100} GROUP BY g"
+            if i % 2 == 0
+            else f"SELECT id, v FROM public.h_src WHERE g = {i % 50}"
+        )
+        refs[f"hv_{i}"] = q
+        c.sql(f"SELECT dogpaddle.create_streaming_table('hv_{i}', $q${q}$q$)")
+    for name in refs:
+        c.wait_active(name)
+    for rnd in range(10):
+        c.sql(
+            f"INSERT INTO public.h_src SELECT 100000 + {rnd}*1000 + i, i % 50, i FROM generate_series(1,1000) i;"
+            f"UPDATE public.h_src SET v = v + 7, g = (g + 1) % 50 WHERE id % 13 = {rnd};"
+            f"DELETE FROM public.h_src WHERE id % 17 = {rnd % 17}"
+        )
+    c.catchup(list(refs), timeout=300)
+    for name, q in refs.items():
+        c.assert_equal(f"public.{name}", q, name)
+    print(f"  -> PASS ({HOT_VIEWS} views, 0 diffs)")
+
+
+def main() -> None:
+    conf = (
+        "dogpaddle.worker_pool_size = 2\n"
+        "dogpaddle.max_bootstrap_workers = 2\n"
+        "dogpaddle.checkpoint_interval_tx = 500\n"
+    )
+    with PgCluster("dogpaddle-bench-", PORT, conf) as c:
+        bench_bootstrap_and_fanout(c)
+        bench_upsert_coalescing(c)
+        bench_huge_single_tx(c)
+        bench_hot_table_many_views(c)
+    print("\nALL E2E BENCHMARK & BOUNDARY TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Daily Gate 2: Spill, two-phase checkpointing, crash recovery, rolling GC, and lag fuse.
+
+Single PG18 cluster (1x initdb, 1x kill -9) consolidating all resilience coverage
+from legacy phase3 and phase4 E2E scripts.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+
+from harness import PgCluster
+
+PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55434"))
+POOL_SIZE = 2
+
+SALES_SQL = """
+SELECT c.id AS customer_id,
+       c.tier,
+       COUNT(*) AS order_cnt,
+       COUNT(DISTINCT o.category) AS distinct_cats,
+       SUM(o.amount) AS total_amount,
+       MIN(o.amount) AS min_amount,
+       MAX(o.amount) AS max_amount,
+       AVG(o.amount) AS avg_amount
+FROM public.customers c
+INNER JOIN public.orders o ON o.customer_id = c.id
+WHERE o.status = 'paid'
+GROUP BY c.id, c.tier
+"""
+TIER_SQL = "SELECT tier, COUNT(*) AS cnt FROM public.customers GROUP BY tier"
+
+BASE_OVERRIDES = {
+    "dogpaddle.min_spill_bytes": "0",
+    "dogpaddle.max_rss_mb": "256",
+    "dogpaddle.checkpoint_interval_tx": "5",
+    "dogpaddle.checkpoint_interval_sec": "60",
+    "dogpaddle.journal_segment_mb": "1",
+    "dogpaddle.max_journal_mb": "64",
+    "dogpaddle.max_slot_lag_kb": "1048576",
+}
+
+
+def _lsn_cmp(c: PgCluster, lhs: str, op: str, rhs: str) -> bool:
+    return c.sql(f"SELECT ('{lhs}'::pg_lsn {op} '{rhs}'::pg_lsn)::text") in ("t", "true")
+
+
+def _ensure_uncheckpointed_gap(c: PgCluster, view_name: str, extra_txs: list[str]) -> tuple[str, str]:
+    _, _, applied, cp_lsn, _ = c.view_checkpoint_info(view_name)
+    if not applied or not cp_lsn or _lsn_cmp(c, applied, "<=", cp_lsn):
+        for stmt in extra_txs:
+            c.sql(stmt)
+        c.catchup(view_name)
+        _, _, applied, cp_lsn, _ = c.view_checkpoint_info(view_name)
+    assert _lsn_cmp(c, applied, ">", cp_lsn), f"expected {applied} > {cp_lsn} for {view_name}"
+    return applied, cp_lsn
+
+
+def test_spill_and_initial_checkpoint(c: PgCluster) -> tuple[int, int]:
+    print("[1/7] Disk spill, max_rss_mb, and initial checkpoint persistence...")
+    c.sql(
+        """
+        CREATE TABLE public.customers (id BIGINT PRIMARY KEY, tier TEXT NOT NULL, bio TEXT NOT NULL);
+        CREATE TABLE public.orders (
+            id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, status TEXT NOT NULL,
+            category TEXT NOT NULL, amount NUMERIC(38, 6) NOT NULL, payload TEXT NOT NULL
+        );
+        INSERT INTO public.customers VALUES
+            (1, 'gold', repeat('A', 12000)),
+            (2, 'silver', repeat('B', 12000)),
+            (3, 'bronze', 'short');
+        INSERT INTO public.orders VALUES
+            (101, 1, 'paid', 'books', 123456789012345678901234.123456, repeat('X', 12000)),
+            (102, 1, 'paid', 'music', 100.500000, 'm1'),
+            (103, 1, 'pending', 'books', 999.000000, 'p1'),
+            (104, 2, 'paid', 'books', 50.250000, repeat('Y', 12000));
+        """
+    )
+    c.sql(f"SELECT dogpaddle.create_streaming_table('sales_summary', $q${SALES_SQL}$q$)")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('cust_tier_cnt', $q${TIER_SQL}$q$)")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t1-sales")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t1-tier")
+
+    sales_id, status, _, cp_lsn0, cp_uuid0 = c.view_checkpoint_info("sales_summary")
+    tier_id, _, _, _, _ = c.view_checkpoint_info("cust_tier_cnt")
+    assert sales_id % POOL_SIZE != tier_id % POOL_SIZE, "views should land on distinct shards"
+    assert status == "active" and cp_uuid0 and cp_lsn0
+    view_dir = c.storage / f"view_{sales_id}"
+    assert view_dir.is_dir() and any(view_dir.rglob("*")), f"expected spill/cp files in {view_dir}"
+    print(f"  -> PASS (sales_id={sales_id} shard={sales_id % POOL_SIZE}, tier_id={tier_id} shard={tier_id % POOL_SIZE})")
+    return sales_id, tier_id
+
+
+def test_checkpoint_rotation_and_sigterm_warm_resume(c: PgCluster, sales_shard: int) -> None:
+    print("[2/7] Periodic checkpoint rotation + SIGTERM warm resume with silent replay...")
+    _, _, _, cp_lsn0, cp_uuid0 = c.view_checkpoint_info("sales_summary")
+    for stmt in (
+        "INSERT INTO public.orders VALUES (105, 2, 'paid', 'games', 75.000000, 'g1');",
+        "INSERT INTO public.orders VALUES (106, 3, 'paid', 'books', 10.000000, 'b1');",
+        "UPDATE public.orders SET amount = 110.500000 WHERE id = 102;",
+        "UPDATE public.customers SET tier = 'platinum' WHERE id = 1;",
+        "INSERT INTO public.orders VALUES (107, 1, 'paid', 'games', 25.000000, 'g2');",
+    ):
+        c.sql(stmt)
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t2-5tx")
+
+    c.wait_until(
+        lambda: c.view_checkpoint_info("sales_summary")[4] != cp_uuid0,
+        timeout=5.0,
+        err_msg="expected periodic checkpoint rotation after 5 txns",
+    )
+    _, _, _, cp_lsn1, _ = c.view_checkpoint_info("sales_summary")
+    assert _lsn_cmp(c, cp_lsn1, ">", cp_lsn0), f"checkpoint_lsn did not advance ({cp_lsn0} -> {cp_lsn1})"
+
+    # Create uncheckpointed gap (2 < checkpoint_interval_tx=5) and verify slot decoupling.
+    c.sql("INSERT INTO public.orders VALUES (108, 2, 'paid', 'music', 33.333333, 'm2');")
+    c.sql("DELETE FROM public.orders WHERE id = 106;")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    _, cp_lsn2 = _ensure_uncheckpointed_gap(c, "sales_summary", [])
+    slot_cf = c.sql(
+        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'"
+    )
+    assert slot_cf and _lsn_cmp(c, slot_cf, ">=", cp_lsn2)
+
+    off = c.log_offset()
+    os.kill(c.find_latest_pool_pid(sales_shard), signal.SIGTERM)
+    c.sql("INSERT INTO public.orders VALUES (109, 3, 'paid', 'music', 88.880000, 'm3');")
+    c.sql("UPDATE public.orders SET status = 'paid' WHERE id = 103;")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t2-after-sigterm")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t2-tier-after-sigterm")
+
+    new_log = c.log_since(off)
+    assert "resumed from checkpoint" in new_log and "silent-replayed tx" in new_log, new_log
+    assert "created slot" not in new_log, new_log
+    print("  -> PASS (checkpoint rotated, slot decoupled, warm resume + silent replay verified)")
+
+
+def test_hard_sigkill_crash_recovery(c: PgCluster) -> None:
+    print("[3/7] Hard crash recovery (single kill -9 on shared Decoder BGW)...")
+    _ensure_uncheckpointed_gap(
+        c,
+        "sales_summary",
+        [
+            "INSERT INTO public.orders VALUES (110, 1, 'paid', 'tools', 12.500000, 't1');",
+            "UPDATE public.orders SET amount = 60.000000 WHERE id = 104;",
+        ],
+    )
+    off = c.log_offset()
+    os.kill(c.backend_pid("dogpaddle decoder"), signal.SIGKILL)
+    c.wait_ready()
+
+    c.sql("INSERT INTO public.orders VALUES (112, 3, 'paid', 'tools', 44.000000, 't3');")
+    c.sql("DELETE FROM public.orders WHERE id = 109;")
+    c.sql("UPDATE public.customers SET tier = 'diamond' WHERE id = 2;")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t3-sales-sigkill")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t3-tier-sigkill")
+
+    new_log = c.log_since(off)
+    assert "resumed from checkpoint" in new_log and "silent-replayed tx" in new_log, new_log
+    assert "created slot" not in new_log, new_log
+    print("  -> PASS (Decoder + both Pool Workers recovered via warm checkpoint, 0 diffs)")
+
+
+def test_missing_checkpoint_dir_self_heal(c: PgCluster, sales_id: int) -> None:
+    print("[4/7] Self-healing cold-start fallback when checkpoint dir is deleted...")
+    view_dir = c.storage / f"view_{sales_id}"
+    shutil.rmtree(view_dir)
+    off = c.log_offset()
+    os.kill(c.find_latest_pool_pid(sales_id % POOL_SIZE), signal.SIGTERM)
+    c.sql("INSERT INTO public.orders VALUES (113, 1, 'paid', 'books', 7.250000, 'b2');")
+    c.catchup("sales_summary")
+    c.assert_equal("sales_summary", SALES_SQL, "t4-missing-cp")
+    new_log = c.log_since(off)
+    assert "warm checkpoint resume unavailable" in new_log, new_log
+    assert "falling back to cold-start snapshot resync" in new_log, new_log
+    assert view_dir.is_dir()
+    print("  -> PASS (missing checkpoint auto-resynced cleanly, 0 diffs)")
+
+
+def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) -> None:
+    print("[5/7] Rolling local journal trim (max_journal_mb=1) + shard auto-resync...")
+    c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_journal_mb": "1"})
+    stopped_pid = c.find_latest_pool_pid(tier_shard)
+    off = c.log_offset()
+    os.kill(stopped_pid, signal.SIGSTOP)
+    try:
+        for i in range(30):
+            c.sql(f"INSERT INTO public.orders VALUES ({200 + i}, 1, 'pending', 'bulk', 1.000000, repeat('X', 90000));")
+        c.sql("INSERT INTO public.customers VALUES (99, 'trimmed', 'short');")
+        c.catchup("sales_summary")
+        c.assert_equal("sales_summary", SALES_SQL, "t5-unpaused-shard")
+
+        trimmed_file = c.storage / "journal" / "trimmed_lsn"
+        c.wait_until(
+            trimmed_file.exists,
+            timeout=10.0,
+            err_msg="rolling journal GC did not write trimmed_lsn",
+        )
+    finally:
+        os.kill(stopped_pid, signal.SIGCONT)
+
+    c.catchup("cust_tier_cnt")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t5-resynced-shard")
+    c.assert_equal("sales_summary", SALES_SQL, "t5-sales-final")
+    assert "auto-resyncing via cold-start snapshot" in c.log_since(off)
+    print("  -> PASS (unpaused shard unaffected; lagged shard auto-resynced to 0 diffs)")
+
+
+def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
+    print("[6/7] WAL replication slot lag circuit breaker (SIGHUP reload)...")
+    c.reload_gucs(
+        {
+            **BASE_OVERRIDES,
+            "dogpaddle.checkpoint_interval_tx": "10000",
+            "dogpaddle.checkpoint_interval_sec": "3600",
+            "dogpaddle.max_slot_lag_kb": "64",
+        }
+    )
+    dec_pid = c.backend_pid("dogpaddle decoder")
+    os.kill(dec_pid, signal.SIGSTOP)
+    resumed = False
+    try:
+        for i in range(12):
+            oid = 500 + i
+            c.sql(
+                f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, "
+                f"(SELECT string_agg(md5(g::text || '{oid}'), '') FROM generate_series(1, 400) g));"
+            )
+
+        def fuse_tripped() -> bool:
+            nonlocal resumed
+            status, last_err = c.sql(
+                "SELECT status, COALESCE(last_error, '') FROM dogpaddle.views WHERE view_name = 'sales_summary'"
+            ).split("|", 1)
+            if not resumed and status == "error":
+                try:
+                    os.kill(dec_pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+                resumed = True
+            slot_cnt = int(
+                c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")
+            )
+            return status == "error" and slot_cnt == 0 and "max_slot_lag_kb" in last_err and "circuit breaker" in last_err
+
+        c.wait_until(fuse_tripped, timeout=20.0, interval=0.1, err_msg="WAL lag circuit breaker did not trip")
+    finally:
+        if not resumed:
+            try:
+                os.kill(dec_pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+
+    assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
+    c.reload_gucs(BASE_OVERRIDES)
+    c.sql("SELECT dogpaddle.refresh_streaming_table('sales_summary');")
+    c.sql("SELECT dogpaddle.refresh_streaming_table('cust_tier_cnt');")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t6-recovered-sales")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t6-recovered-tier")
+    print("  -> PASS (lag fuse tripped, slot dropped, pools stopped, refresh recovered)")
+
+
+def test_cleanup_and_fast_stop(c: PgCluster, sales_id: int) -> None:
+    print("[7/7] Drop cleanup (storage dirs, journal, slot, pub, pools) + fast stop...")
+    c.sql("SELECT dogpaddle.drop_streaming_table('sales_summary');")
+    c.sql("SELECT dogpaddle.drop_streaming_table('cust_tier_cnt');")
+    c.wait_until(
+        lambda: (
+            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
+        ),
+        err_msg="cleanup timed out after dropping views",
+    )
+    assert not (c.storage / f"view_{sales_id}").exists()
+    assert not (c.storage / "journal").exists()
+    assert c.sql("SELECT to_regclass('public.sales_summary') IS NULL") in ("t", "true")
+    c.fast_stop()
+    print("  -> PASS (all storage/metadata cleaned + clean fast stop)")
+
+
+def main() -> None:
+    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.max_bootstrap_workers = 2\n"
+    with PgCluster("dogpaddle-resilience-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
+        sales_id, tier_id = test_spill_and_initial_checkpoint(c)
+        test_checkpoint_rotation_and_sigterm_warm_resume(c, sales_id % POOL_SIZE)
+        test_hard_sigkill_crash_recovery(c)
+        test_missing_checkpoint_dir_self_heal(c, sales_id)
+        test_rolling_journal_trim_and_shard_resync(c, tier_id % POOL_SIZE)
+        test_wal_slot_lag_circuit_breaker(c)
+        test_cleanup_and_fast_stop(c, sales_id)
+    print("\nALL E2E RESILIENCE TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

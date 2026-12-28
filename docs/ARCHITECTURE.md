@@ -122,9 +122,10 @@ flowchart TB
 ## 5. 验证体系
 
 - **纯 Rust 单元测试（`cargo test --workspace --exclude dogpaddle`）**：
-  - `dogpaddle-core`：20 个单测（类型/数值/行序、`pgoutput` 与本地日志 CRC32 帧、三值逻辑、`LsnWatermark`、Decoder 去重批量刷盘、Bootstrap 临时槽清理、Pool Worker 多视图故障隔离/微批/静默重放/`Trimmed` 自愈、Supervisor 固定 Pool 与 Bootstrap 限流）。
+  - `dogpaddle-core`：26 个单测（类型/数值/行序、`pgoutput` 与查表 CRC32 日志 `DPJC`/`DPJF` 帧、三值逻辑、`LsnWatermark`、Decoder 去重与大事务分块/截断、Bootstrap 临时槽清理、Pool Worker 多视图故障隔离/空批次节流/静默重放/`Trimmed` 自愈、Supervisor 固定 Pool 与 Bootstrap 限流）。
   - `dogpaddle-engine`：5 个单测（400 步随机差分动态 `INNER JOIN + GROUP BY`、250 步 `LEFT JOIN` + `NULL` 键、全局聚合/Bag、`panic` 隔离、动态计划溢写/Checkpoint/静默重放）。
-- **PG 18 扩展集成测试（`cargo pgrx test pg18`）**：版本、Supervisor BGW 启动、`create_streaming_table` Fail-Closed 校验。
-- **真实 PG 18.7 端到端测试（`tests/phase{1,2,3,4}_e2e.py`）**：
-  - Phase 1–3：TOAST/高精度 `NUMERIC`/回滚/`TRUNCATE`/120 随机事务、15 类拒绝/3 表 JOIN/空表聚合/Bag 重复/DDL 熔断/并发、`SIGTERM` 与 `kill -9` 热恢复/删目录自愈/WAL 积压熔断；
-  - Phase 4：**6 个并发视图跑在恒定 2 个 Pool Worker 进程上**、共享单槽单 Publication、运行中动态加视图零中断、Decoder `kill -9` 崩溃恢复、暂停单个 Pool Worker 触发 `max_journal_mb=1` 滚动淘汰与跨分片自动冷启动自愈、删视图与全清验证。
+- **PG 18 扩展集成测试（`cargo pgrx test pg18`）**：7 个测试（版本、Supervisor BGW 启动、`create_streaming_table` Fail-Closed 校验、Journal GC 规划与 `trimmed_lsn`-first 顺序、分块 `DPJC` 不可见/合并/崩溃截断）。
+- **正交 PG 18 端到端套件（统一复用 `tests/harness.py` 的 `PgCluster`，由 `entropy.py` 硬门禁约束）**：
+  - `tests/e2e_correctness.py`（日常门禁 1，1 次 `initdb`）：15 类 Fail-Closed、TOAST/高精度 `NUMERIC`/`UNIQUE NULLS NOT DISTINCT`/PK 变更/回滚/`TRUNCATE`、3 表 JOIN + 聚合/`DISTINCT`/`UNION ALL`/非 PK Bag、动态加视图不中断 Decoder、50 随机事务、防直写 Guard、DDL 熔断、`status()`/`view_status`、Drop 清理与 `fast stop`。
+  - `tests/e2e_resilience.py`（日常门禁 2，1 次 `initdb`）：Spill/初始 CP、CP 轮换与 `SIGTERM` 热恢复静默重放、单次 `kill -9` 共享 Decoder 全库崩溃恢复、删 CP 目录自愈、`max_journal_mb=1` 滚动淘汰跨分片自愈、`max_slot_lag_kb` 熔断与恢复。
+  - `tests/e2e_bench.py`（按需性能/极限边界，1 次 `initdb`）：10 万行流式冷启动、万行 fan-out UPDATE、GROUP BY UPSERT 2k 突发、5 万/50 万行单事务（峰值 RSS）、20 视图热点表混写。

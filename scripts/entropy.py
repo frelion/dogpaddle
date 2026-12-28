@@ -377,6 +377,22 @@ def git_diagnostics(edge_pairs: set[tuple[str, str]]) -> dict:
     }
 
 
+def audit_test_harness(py_files: list[Path]) -> tuple[int, list[str]]:
+    """Enforce that only tests/harness.py manages PG clusters (initdb/pg_ctl)."""
+    bad: list[str] = []
+    pat = re.compile(r"""["'](?:initdb|pg_ctl)["']""")
+    for p in py_files:
+        if p.name == "harness.py":
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if pat.search(line):
+                bad.append(f"{rel(p)}:{lineno}: direct initdb/pg_ctl outside harness.py")
+    return len(bad), bad[:10]
+
+
 def collect(skip_clippy: bool) -> dict:
     rs_files = sorted(CRATES_DIR.rglob("*.rs"))
     py_files = sorted(TESTS_DIR.glob("*.py"))
@@ -386,6 +402,7 @@ def collect(skip_clippy: bool) -> dict:
     trait_cnt, zero_test_cnt, zero_test_details = audit_traits(rs_files)
     hyg = audit_nesting_and_hygiene(rs_files)
     doc_drift, doc_details = audit_docs()
+    harness_bad, harness_details = audit_test_harness(py_files)
     if skip_clippy:
         cog_cnt, cog_details = 0, ["skipped (--skip-clippy)"]
     else:
@@ -398,6 +415,7 @@ def collect(skip_clippy: bool) -> dict:
         "doc_drift": doc_drift,
         "nested_result": hyg["nested_result"],
         "zero_test_single_impl_traits": zero_test_cnt,
+        "test_harness_violations": harness_bad,
         "propagation_cost_pct": dep["propagation_cost_pct"],
         "rust_clone_pct": rust_clone_pct,
         "py_clone_pct": py_clone_pct,
@@ -412,6 +430,7 @@ def collect(skip_clippy: bool) -> dict:
         "doc_drift": doc_details,
         "nested_result": hyg["nested_result_details"],
         "zero_test_single_impl_traits": zero_test_details,
+        "test_harness_violations": harness_details,
         "rust_top_clones": rust_top_clones,
         "py_top_clones": py_top_clones,
         "top_nesting": hyg["top_nesting"],
@@ -428,7 +447,14 @@ def load_baseline() -> dict | None:
 
 def evaluate(data: dict, base: dict | None, skip_clippy: bool) -> tuple[list[str], list[str]]:
     m, d = data["metrics"], data["details"]
-    hard_keys = ["cycles", "unsafe_violations", "doc_drift", "nested_result", "zero_test_single_impl_traits"]
+    hard_keys = [
+        "cycles",
+        "unsafe_violations",
+        "doc_drift",
+        "nested_result",
+        "zero_test_single_impl_traits",
+        "test_harness_violations",
+    ]
     if not skip_clippy:
         hard_keys.insert(1, "cognitive_complexity")
     hard_fails = [k for k in hard_keys if m[k] != 0]
@@ -440,7 +466,15 @@ def print_ledger(data: dict, base: dict | None, skip_clippy: bool, show_diag: bo
     m, d = data["metrics"], data["details"]
     hard_fails, ratc_fails = evaluate(data, base, skip_clippy)
     print("=== DogPaddle Entropy Gate ===")
-    for k in ("cycles", "cognitive_complexity", "unsafe_violations", "doc_drift", "nested_result", "zero_test_single_impl_traits"):
+    for k in (
+        "cycles",
+        "cognitive_complexity",
+        "unsafe_violations",
+        "doc_drift",
+        "nested_result",
+        "zero_test_single_impl_traits",
+        "test_harness_violations",
+    ):
         status = "SKIP" if (k == "cognitive_complexity" and skip_clippy) else ("PASS" if m[k] == 0 else "FAIL")
         extra = f" -> {'; '.join(d[k][:3])}" if status == "FAIL" and d[k] else ""
         print(f"[HARD] {k:28s}: {m[k]:6}  (limit: 0)    {status}{extra}")

@@ -1,10 +1,17 @@
-"""Shared PostgreSQL 18 E2E harness for DogPaddle test suites (Single Source of Truth)."""
+"""Shared PostgreSQL 18 E2E harness for DogPaddle test suites (Single Source of Truth).
+
+Only this module may invoke `initdb` or `pg_ctl` (enforced by `scripts/entropy.py`).
+"""
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 PG_BIN = Path(os.environ.get("PG_BIN", "/home/antigravity/.pgrx/18.7/pgrx-install/bin"))
@@ -85,7 +92,9 @@ def wait_for_active(sock_dir: str, port: int, view_name: str, timeout: float = 6
         if last:
             status, applied_lsn, last_err = last.split("|", 2)
             if status in ("error", "invalid"):
-                raise AssertionError(f"streaming table '{view_name}' entered status={status}: {last_err}")
+                raise AssertionError(
+                    f"streaming table '{view_name}' entered status={status}: {last_err}"
+                )
             if status == "active" and applied_lsn:
                 return
         time.sleep(0.05)
@@ -126,7 +135,9 @@ def wait_for_catchup(
                 continue
             status, applied_lsn, last_err, caught_up = row.split("|", 3)
             if status in ("error", "invalid"):
-                raise AssertionError(f"streaming table '{name}' entered status={status}: {last_err}")
+                raise AssertionError(
+                    f"streaming table '{name}' entered status={status}: {last_err}"
+                )
             if status == "active" and caught_up in ("t", "true"):
                 applied[name] = applied_lsn
             else:
@@ -164,7 +175,9 @@ def assert_multiset_equal(
             mv_dump = psql(sock_dir, port, f"SELECT row_to_json(t)::text FROM {target_table} t")
             ref_dump = psql(sock_dir, port, f"SELECT row_to_json(t)::text FROM ({ref_sql}) t")
             extra = f"\nMV:\n{mv_dump}\nREF:\n{ref_dump}"
-        raise AssertionError(f"[{label}] MULTISET MISMATCH on {target_table}!\nDIFFS:\n{diffs}{extra}")
+        raise AssertionError(
+            f"[{label}] MULTISET MISMATCH on {target_table}!\nDIFFS:\n{diffs}{extra}"
+        )
 
 
 def get_backend_pid(sock_dir: str, port: int, backend_type: str, timeout: float = 15.0) -> int:
@@ -182,14 +195,15 @@ def get_backend_pid(sock_dir: str, port: int, backend_type: str, timeout: float 
 
 
 class PgCluster:
-    """Throw-away PG18 cluster with dogpaddle preloaded (context manager).
+    """Throw-away PG18 cluster with dogpaddle preloaded (context manager)."""
 
-    Single source of truth for cluster bootstrap: tests only add extra GUCs.
-    """
-
-    def __init__(self, prefix: str, port: int, extra_conf: str = "") -> None:
-        import tempfile
-
+    def __init__(
+        self,
+        prefix: str,
+        port: int,
+        extra_conf: str = "",
+        init_overrides: dict[str, str] | None = None,
+    ) -> None:
         self.port = port
         self.tmp = Path(tempfile.mkdtemp(prefix=prefix))
         self.data = self.tmp / "data"
@@ -197,45 +211,138 @@ class PgCluster:
         self.log = self.tmp / "pg.log"
         self.storage = self.tmp / "dp_state"
         self.extra_conf = extra_conf
+        self.init_overrides = init_overrides or {}
+        self._override_path = self.data / "dogpaddle_override.conf"
         self._started = False
 
-    def __enter__(self) -> "PgCluster":
+    def _write_overrides(self, overrides: dict[str, str]) -> None:
+        with self._override_path.open("w", encoding="utf-8") as f:
+            for k, v in overrides.items():
+                f.write(f"{k} = {v}\n")
+
+    def __enter__(self) -> PgCluster:
         Path(self.sock).mkdir(parents=True, exist_ok=True)
-        run([str(PG_BIN / "initdb"), "-D", str(self.data), "--auth=trust", "--encoding=UTF8", "--locale=C"])
+        run(
+            [
+                str(PG_BIN / "initdb"),
+                "-D",
+                str(self.data),
+                "--auth=trust",
+                "--encoding=UTF8",
+                "--locale=C",
+            ]
+        )
+        self._write_overrides(self.init_overrides)
         with (self.data / "postgresql.conf").open("a", encoding="utf-8") as f:
             f.write(
-                f"listen_addresses = ''\nunix_socket_directories = '{self.sock}'\nport = {self.port}\n"
-                "wal_level = logical\nmax_replication_slots = 10\nmax_wal_senders = 10\n"
-                "max_worker_processes = 16\nshared_preload_libraries = 'dogpaddle'\n"
-                f"dogpaddle.database = '{DBNAME}'\ndogpaddle.storage_dir = '{self.storage}'\n"
+                f"listen_addresses = ''\n"
+                f"unix_socket_directories = '{self.sock}'\n"
+                f"port = {self.port}\n"
+                "wal_level = logical\n"
+                "max_replication_slots = 16\n"
+                "max_wal_senders = 16\n"
+                "max_worker_processes = 20\n"
+                "log_min_messages = log\n"
+                "shared_preload_libraries = 'dogpaddle'\n"
+                f"dogpaddle.database = '{DBNAME}'\n"
+                f"dogpaddle.storage_dir = '{self.storage}'\n"
+                "include = 'dogpaddle_override.conf'\n"
                 f"{self.extra_conf}\n"
             )
         run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-l", str(self.log), "-w", "start"])
         self._started = True
-        wait_for_pg(self.sock, self.port)
+        self.wait_ready()
         self.sql("CREATE EXTENSION dogpaddle")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        import shutil
-
+        if exc_type is not None and self.log.exists():
+            lines = self.log.read_text(encoding="utf-8", errors="replace").splitlines()
+            print("\n=== FAILURE: last 80 lines of PG server.log ===", file=sys.stderr)
+            print("\n".join(lines[-80:]), file=sys.stderr)
         if self._started:
             run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-m", "immediate", "stop"], check=False)
-        if exc_type is not None and self.log.exists():
-            print(self.log.read_text(encoding="utf-8", errors="replace")[-4000:])
+            self._started = False
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def sql(self, sql: str, **kw) -> str:
         return psql(self.sock, self.port, sql, **kw)
 
+    def wait_ready(self, timeout: float = 25.0) -> None:
+        wait_for_pg(self.sock, self.port, timeout=timeout)
+
     def wait_active(self, view: str, timeout: float = 120.0) -> None:
         wait_for_active(self.sock, self.port, view, timeout=timeout)
 
-    def catchup(self, views: list[str], timeout: float = 120.0) -> dict[str, str]:
-        return wait_for_catchup(self.sock, self.port, views, timeout=timeout)
+    def catchup(
+        self, views: str | list[str], *, target_lsn: str | None = None, timeout: float = 120.0
+    ) -> dict[str, str]:
+        return wait_for_catchup(
+            self.sock, self.port, views, target_lsn=target_lsn, timeout=timeout
+        )
 
-    def assert_equal(self, target: str, ref_sql: str, label: str) -> None:
-        assert_multiset_equal(self.sock, self.port, target, ref_sql, label, dump_on_fail=False)
+    def assert_equal(
+        self, target: str, ref_sql: str, label: str, *, dump_on_fail: bool = False
+    ) -> None:
+        assert_multiset_equal(
+            self.sock, self.port, target, ref_sql, label, dump_on_fail=dump_on_fail
+        )
+
+    def backend_pid(self, backend_type: str, timeout: float = 15.0) -> int:
+        return get_backend_pid(self.sock, self.port, backend_type, timeout=timeout)
+
+    def find_latest_pool_pid(self, shard_id: int) -> int:
+        needle = f"pool worker shard={shard_id}/"
+        for line in reversed(self.log.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if needle in line and " started (pid=" in line:
+                return int(line.split("pid=")[1].split(",")[0])
+        raise RuntimeError(f"could not find PID for pool worker shard={shard_id}")
+
+    def reload_gucs(self, overrides: dict[str, str]) -> None:
+        self._write_overrides(overrides)
+        self.sql("SELECT pg_reload_conf()")
+        time.sleep(0.25)
+
+    def log_offset(self) -> int:
+        return self.log.stat().st_size if self.log.exists() else 0
+
+    def log_since(self, offset: int) -> str:
+        if not self.log.exists():
+            return ""
+        return self.log.read_text(encoding="utf-8", errors="replace")[offset:]
+
+    def wait_until(
+        self,
+        predicate: Callable[[], bool],
+        *,
+        timeout: float = 15.0,
+        interval: float = 0.05,
+        err_msg: str = "condition timed out",
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(interval)
+        raise AssertionError(err_msg)
+
+    def view_checkpoint_info(self, view_name: str) -> tuple[int, str, str, str, str]:
+        row = self.sql(
+            f"SELECT view_id, status, COALESCE(applied_lsn::text, ''), "
+            f"COALESCE(checkpoint_lsn::text, ''), COALESCE(checkpoint_uuid, '') "
+            f"FROM dogpaddle.views WHERE view_name = '{view_name}'"
+        )
+        vid, status, applied, cp_lsn, cp_uuid = row.split("|", 4)
+        return int(vid), status, applied, cp_lsn, cp_uuid
+
+    def fast_stop(self, *, expect_clean_supervisor: bool = True) -> None:
+        run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-m", "fast", "-w", "stop"])
+        self._started = False
+        if expect_clean_supervisor:
+            log_text = self.log.read_text(encoding="utf-8", errors="replace")
+            assert "dogpaddle: supervisor BGW exited cleanly" in log_text, (
+                "supervisor did not log clean exit"
+            )
 
     def peak_rss_mb(self) -> dict[str, float]:
         """VmHWM (MB) of every postmaster child, keyed by `pid:cmdline`."""
@@ -250,7 +357,13 @@ class PgCluster:
                 if ppid != pm:
                     continue
                 hwm = next((l for l in stat.splitlines() if l.startswith("VmHWM:")), None)
-                cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+                cmd = (
+                    (p / "cmdline")
+                    .read_bytes()
+                    .replace(b"\0", b" ")
+                    .decode(errors="replace")
+                    .strip()
+                )
                 if hwm:
                     out[f"{p.name}:{cmd[:40]}"] = int(hwm.split()[1]) / 1024
             except (OSError, StopIteration, ValueError):
