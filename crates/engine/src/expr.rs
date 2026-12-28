@@ -496,5 +496,11 @@ mod tests {
             .pg_div(&PgNumeric::from_i64(2), 0)
             .unwrap();
         assert_eq!(q3.to_pg_string(), "1.5");
+
+        // Large 30-digit NUMERIC: PG 18 select_div_scale produces rscale = max(16 - 5*4, 6, 0) = 6,
+        // rounding .2246912 -> .224691 (not 16 decimal places!).
+        let huge = PgNumeric::parse("123456789012345678902381.123456").unwrap();
+        let q4 = huge.pg_div(&PgNumeric::from_i64(5), 0).unwrap();
+        assert_eq!(q4.to_pg_string(), "24691357802469135780476.224691");
     }
 }

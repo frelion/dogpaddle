@@ -387,7 +387,8 @@ pub fn decode_plan_dml(
 }
 
 /// Atomically replace the target streaming table contents with the initial
-/// cold-start snapshot output AND record `status = 'active', applied_lsn = consistent_point`
+/// cold-start snapshot output AND record `status = 'active'`,
+/// `applied_lsn = consistent_point`, and optional initial checkpoint metadata
 /// in the exact same PostgreSQL SPI transaction.
 pub fn apply_plan_initial_tx(
     view_id: i64,
@@ -396,9 +397,11 @@ pub fn apply_plan_initial_tx(
     output_columns: &[ColumnSpec],
     deltas: &[(Row, i64)],
     consistent_point: u64,
+    checkpoint_uuid: Option<&str>,
 ) -> Result<(), String> {
     let target_q = quote_qualified(target_schema, target_table);
     let lsn_str = format_lsn(consistent_point);
+    let cp_lsn_str = checkpoint_uuid.map(|_| lsn_str.as_str());
     let insert_sql = build_insert_sql(&target_q, output_columns);
 
     let outcome: Result<Result<(), String>, spi::Error> = Spi::connect_mut(|client| {
@@ -416,11 +419,18 @@ pub fn apply_plan_initial_tx(
         }
         client.update(
             "UPDATE dogpaddle.views
-             SET status = 'active', applied_lsn = $1::pg_lsn, last_error = NULL, updated_at = now()
-             WHERE view_id = $2",
+             SET status = 'active',
+                 applied_lsn = $1::pg_lsn,
+                 checkpoint_lsn = $2::pg_lsn,
+                 checkpoint_uuid = $3,
+                 last_error = NULL,
+                 updated_at = now()
+             WHERE view_id = $4",
             None,
             &[
                 DatumWithOid::from(lsn_str.as_str()),
+                DatumWithOid::from(cp_lsn_str),
+                DatumWithOid::from(checkpoint_uuid),
                 DatumWithOid::from(view_id),
             ],
         )?;

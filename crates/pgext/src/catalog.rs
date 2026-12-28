@@ -146,8 +146,9 @@ pub struct ViewRecord {
     pub publication_name: String,
     pub plan: LogicalPlan,
     pub status: String,
-    #[allow(dead_code)]
     pub applied_lsn: Option<String>,
+    pub checkpoint_lsn: Option<String>,
+    pub checkpoint_uuid: Option<String>,
 }
 
 /// Lightweight view scheduling entry read by Supervisor BGW.
@@ -355,7 +356,11 @@ pub fn request_refresh_view(view_name_raw: &str) -> Result<bool, String> {
     let updated: bool = Spi::connect_mut(|client| {
         let rows = client.update(
             "UPDATE dogpaddle.views
-             SET status = 'refresh_requested', last_error = NULL, updated_at = now()
+             SET status = 'refresh_requested',
+                 checkpoint_lsn = NULL,
+                 checkpoint_uuid = NULL,
+                 last_error = NULL,
+                 updated_at = now()
              WHERE view_name = $1 AND status NOT IN ('dropping', 'invalid')",
             None,
             &[DatumWithOid::from(view_name.as_str())],
@@ -417,7 +422,8 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
     let raw = Spi::connect(|client| {
         let mut rows = client.select(
             "SELECT view_id, view_name, target_schema, target_table, slot_name,
-                    publication_name, definition_json::text, status, applied_lsn::text
+                    publication_name, definition_json::text, status,
+                    applied_lsn::text, checkpoint_lsn::text, checkpoint_uuid
              FROM dogpaddle.views
              WHERE view_id = $1",
             Some(1),
@@ -436,6 +442,8 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
             row.get::<String>(7)?.unwrap(),
             row.get::<String>(8)?.unwrap(),
             row.get::<String>(9)?,
+            row.get::<String>(10)?,
+            row.get::<String>(11)?,
         )))
     })
     .map_err(|e| format!("failed to load view {view_id}: {e}"))?;
@@ -450,6 +458,8 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         def_str,
         status,
         applied_lsn,
+        checkpoint_lsn,
+        checkpoint_uuid,
     )) = raw
     else {
         return Ok(None);
@@ -468,6 +478,8 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         plan,
         status,
         applied_lsn,
+        checkpoint_lsn,
+        checkpoint_uuid,
     }))
 }
 
@@ -490,6 +502,84 @@ pub fn set_view_status(
             ],
         )?;
         Ok(())
+    })
+}
+
+/// Transition a view into `resyncing` and clear any previous checkpoint pointer
+/// so a subsequent restart will perform a clean cold-start snapshot.
+pub fn clear_view_checkpoint_for_resync(view_id: i64) -> Result<(), spi::Error> {
+    Spi::connect_mut(|client| {
+        client.update(
+            "UPDATE dogpaddle.views
+             SET status = 'resyncing',
+                 checkpoint_lsn = NULL,
+                 checkpoint_uuid = NULL,
+                 last_error = NULL,
+                 updated_at = now()
+             WHERE view_id = $1",
+            None,
+            &[DatumWithOid::from(view_id)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Persist a newly created DBSP checkpoint pointer in `dogpaddle.views`.
+pub fn update_view_checkpoint(
+    view_id: i64,
+    checkpoint_lsn: &str,
+    checkpoint_uuid: &str,
+) -> Result<(), spi::Error> {
+    Spi::connect_mut(|client| {
+        client.update(
+            "UPDATE dogpaddle.views
+             SET checkpoint_lsn = $1::pg_lsn,
+                 checkpoint_uuid = $2,
+                 updated_at = now()
+             WHERE view_id = $3",
+            None,
+            &[
+                DatumWithOid::from(checkpoint_lsn),
+                DatumWithOid::from(checkpoint_uuid),
+                DatumWithOid::from(view_id),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Query a logical replication slot's `confirmed_flush_lsn` (if the slot exists).
+pub fn query_slot_confirmed_flush(slot_name: &str) -> Result<Option<String>, spi::Error> {
+    Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT confirmed_flush_lsn::text
+             FROM pg_replication_slots
+             WHERE slot_name = $1 AND slot_type = 'logical'",
+            Some(1),
+            &[DatumWithOid::from(slot_name)],
+        )?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        row.get::<String>(1)
+    })
+}
+
+/// Query how many bytes of WAL a logical replication slot is retaining relative
+/// to `pg_current_wal_lsn()` (using `COALESCE(restart_lsn, confirmed_flush_lsn)`).
+pub fn query_slot_lag_bytes(slot_name: &str) -> Result<Option<i64>, spi::Error> {
+    Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), COALESCE(restart_lsn, confirmed_flush_lsn))::bigint
+             FROM pg_replication_slots
+             WHERE slot_name = $1 AND slot_type = 'logical'",
+            Some(1),
+            &[DatumWithOid::from(slot_name)],
+        )?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        row.get::<i64>(1)
     })
 }
 

@@ -28,4 +28,5 @@ pub use runtime::{
     CheckpointInfo, CircuitKind, EngineCommand, EngineConfig, EngineError, EngineEvent,
     EngineHandle, StorageSpec,
 };
+pub use uuid::Uuid;
 pub use value::{PgNumeric, PgType, Row, RowPatch, Value, ValueError};

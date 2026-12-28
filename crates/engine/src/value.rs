@@ -400,8 +400,10 @@ impl PgNumeric {
         }
 
         // Match PG 18 `select_div_scale` from src/backend/utils/adt/numeric.c
+        // and src/include/utils/numeric.h (`NUMERIC_MIN_DISPLAY_SCALE = 0`,
+        // `NUMERIC_MIN_SIG_DIGITS = 16`).
         const NUMERIC_MIN_SIG_DIGITS: i32 = 16;
-        const NUMERIC_MIN_DISPLAY_SCALE: i32 = 16;
+        const NUMERIC_MIN_DISPLAY_SCALE: i32 = 0;
         const DEC_DIGITS: i32 = 4;
 
         let (weight1, first1) = self.pg_base10000_head();

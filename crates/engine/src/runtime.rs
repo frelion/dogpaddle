@@ -97,6 +97,12 @@ pub enum EngineCommand {
     },
     /// Persist a consistent DBSP checkpoint to the configured storage dir.
     Checkpoint,
+    /// Garbage-collect all checkpoints except `keep` after PG catalog has
+    /// durably committed `keep` as the active checkpoint UUID.
+    GcCheckpoints { keep: Uuid },
+    /// Persist a consistent DBSP checkpoint and garbage-collect older
+    /// checkpoints on disk so storage usage stays bounded.
+    CheckpointAndGc,
     /// Trigger a deliberate panic inside the DBSP thread (tests only).
     #[cfg(test)]
     SimulatePanic,
@@ -121,6 +127,8 @@ pub enum EngineEvent {
     PlanOutput { deltas: Vec<(Row, i64)> },
     /// Checkpoint succeeded.
     Checkpointed(CheckpointInfo),
+    /// Checkpoint garbage collection finished.
+    GcComplete,
     /// Non-fatal engine error (e.g., storage disabled or wrong command).
     Error(String),
     /// A Rust panic was caught inside the DBSP worker thread.
@@ -225,6 +233,43 @@ impl EngineHandle {
             .map_err(|e| e.to_string())?;
         match self.recv().map_err(|e| e.to_string())? {
             EngineEvent::PlanOutput { deltas } => Ok(deltas),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
+    /// Persist a consistent DBSP checkpoint to disk without deleting older
+    /// checkpoints yet (allows PG catalog commit before GC).
+    pub fn checkpoint(&self) -> Result<CheckpointInfo, String> {
+        self.send(EngineCommand::Checkpoint)
+            .map_err(|e| e.to_string())?;
+        match self.recv().map_err(|e| e.to_string())? {
+            EngineEvent::Checkpointed(info) => Ok(info),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
+    /// Garbage-collect superseded DBSP checkpoints on disk, retaining `keep`.
+    pub fn gc_checkpoints(&self, keep: Uuid) -> Result<(), String> {
+        self.send(EngineCommand::GcCheckpoints { keep })
+            .map_err(|e| e.to_string())?;
+        match self.recv().map_err(|e| e.to_string())? {
+            EngineEvent::GcComplete => Ok(()),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
+    /// Persist a consistent DBSP checkpoint and garbage-collect older checkpoints.
+    pub fn checkpoint_and_gc(&self) -> Result<CheckpointInfo, String> {
+        self.send(EngineCommand::CheckpointAndGc)
+            .map_err(|e| e.to_string())?;
+        match self.recv().map_err(|e| e.to_string())? {
+            EngineEvent::Checkpointed(info) => Ok(info),
             EngineEvent::Error(e) => Err(e),
             EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
             other => Err(format!("unexpected engine event: {other:?}")),
@@ -393,6 +438,49 @@ fn worker_main(
             }
             EngineCommand::Checkpoint => match dbsp_handle.checkpoint().run() {
                 Ok(meta) => {
+                    if evt_tx
+                        .send(EngineEvent::Checkpointed(CheckpointInfo {
+                            uuid: meta.uuid,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if evt_tx
+                        .send(EngineEvent::Error(format!("dbsp checkpoint error: {err}")))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            },
+            EngineCommand::GcCheckpoints { keep } => {
+                let retain = std::collections::HashSet::from([keep]);
+                match dbsp_handle.gc_checkpoint(retain, false) {
+                    Ok(_) => {
+                        if evt_tx.send(EngineEvent::GcComplete).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if evt_tx
+                            .send(EngineEvent::Error(format!(
+                                "dbsp checkpoint GC error: {err}"
+                            )))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            EngineCommand::CheckpointAndGc => match dbsp_handle.checkpoint().run() {
+                Ok(meta) => {
+                    let keep = std::collections::HashSet::from([meta.uuid]);
+                    // Best-effort GC of superseded checkpoints; keep the new checkpoint intact.
+                    let _ = dbsp_handle.gc_checkpoint(keep, false);
                     if evt_tx
                         .send(EngineEvent::Checkpointed(CheckpointInfo {
                             uuid: meta.uuid,
@@ -653,5 +741,217 @@ mod tests {
             }
             other => panic!("expected Panicked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dynamic_plan_spill_checkpoint_and_silent_replay_restore() {
+        use crate::plan::{AggFunc, AggSpec, ColumnSpec, Expr, PlanNode, SourceTableSpec};
+        use crate::value::{PgNumeric, PgType, Value};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_dir = tmp.path().join("dynamic-plan-state");
+
+        // SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM items GROUP BY grp
+        let plan = LogicalPlan {
+            sources: vec![SourceTableSpec {
+                source_id: 0,
+                relid: 1,
+                schema: "public".into(),
+                table: "items".into(),
+                columns: vec![
+                    ColumnSpec {
+                        name: "id".into(),
+                        pg_type: PgType::Int8,
+                    },
+                    ColumnSpec {
+                        name: "grp".into(),
+                        pg_type: PgType::Text,
+                    },
+                    ColumnSpec {
+                        name: "val".into(),
+                        pg_type: PgType::Numeric,
+                    },
+                ],
+                pk_col_indices: Some(vec![0]),
+            }],
+            output_columns: vec![
+                ColumnSpec {
+                    name: "grp".into(),
+                    pg_type: PgType::Text,
+                },
+                ColumnSpec {
+                    name: "cnt".into(),
+                    pg_type: PgType::Int8,
+                },
+                ColumnSpec {
+                    name: "sum_v".into(),
+                    pg_type: PgType::Numeric,
+                },
+                ColumnSpec {
+                    name: "min_v".into(),
+                    pg_type: PgType::Numeric,
+                },
+                ColumnSpec {
+                    name: "max_v".into(),
+                    pg_type: PgType::Numeric,
+                },
+            ],
+            root: PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                group_by: vec![Expr::Column(1)],
+                aggs: vec![
+                    AggSpec {
+                        func: AggFunc::CountStar,
+                        arg: None,
+                        input_type: None,
+                        output_type: PgType::Int8,
+                        distinct: false,
+                    },
+                    AggSpec {
+                        func: AggFunc::Sum,
+                        arg: Some(Expr::Column(2)),
+                        input_type: Some(PgType::Numeric),
+                        output_type: PgType::Numeric,
+                        distinct: false,
+                    },
+                    AggSpec {
+                        func: AggFunc::Min,
+                        arg: Some(Expr::Column(2)),
+                        input_type: Some(PgType::Numeric),
+                        output_type: PgType::Numeric,
+                        distinct: false,
+                    },
+                    AggSpec {
+                        func: AggFunc::Max,
+                        arg: Some(Expr::Column(2)),
+                        input_type: Some(PgType::Numeric),
+                        output_type: PgType::Numeric,
+                        distinct: false,
+                    },
+                ],
+                output_exprs: vec![
+                    Expr::Column(0),
+                    Expr::Column(1),
+                    Expr::Column(2),
+                    Expr::Column(3),
+                    Expr::Column(4),
+                ],
+            },
+        };
+
+        let apply = |mv: &mut BTreeMap<Row, i64>, deltas: Vec<(Row, i64)>| {
+            for (r, w) in deltas {
+                let e = mv.entry(r.clone()).or_insert(0);
+                *e += w;
+                if *e == 0 {
+                    mv.remove(&r);
+                }
+                assert!(*mv.get(&r).unwrap_or(&0) >= 0);
+            }
+        };
+
+        let batch1 = vec![
+            (
+                0,
+                SourceMutation::MapInsert {
+                    pk: Row::new(vec![Value::Int64(1)]),
+                    row: Row::new(vec![
+                        Value::Int64(1),
+                        Value::Text("a".into()),
+                        Value::Numeric(PgNumeric::parse("10.50").unwrap()),
+                    ]),
+                },
+            ),
+            (
+                0,
+                SourceMutation::MapInsert {
+                    pk: Row::new(vec![Value::Int64(2)]),
+                    row: Row::new(vec![
+                        Value::Int64(2),
+                        Value::Text("a".into()),
+                        Value::Numeric(PgNumeric::parse("20.00").unwrap()),
+                    ]),
+                },
+            ),
+        ];
+
+        // Batch 2 happens AFTER cp1 is taken and BEFORE crash (applied to PG, not checkpointed).
+        let batch2 = vec![(
+            0,
+            SourceMutation::MapInsert {
+                pk: Row::new(vec![Value::Int64(3)]),
+                row: Row::new(vec![
+                    Value::Int64(3),
+                    Value::Text("a".into()),
+                    Value::Numeric(PgNumeric::parse("5.25").unwrap()),
+                ]),
+            },
+        )];
+
+        let mut pg_target = BTreeMap::new();
+
+        // Run 1: apply batch1 -> checkpoint cp1 -> apply batch2 -> simulate crash.
+        let cp1_uuid = {
+            let engine = EngineHandle::spawn(EngineConfig {
+                circuit: CircuitKind::DynamicPlan(Box::new(plan.clone())),
+                workers: 1,
+                max_rss_bytes: Some(256 * 1024 * 1024),
+                storage: Some(StorageSpec {
+                    dir: storage_dir.clone(),
+                    min_spill_bytes: 0,
+                    init_checkpoint: None,
+                }),
+                ..EngineConfig::default()
+            })
+            .expect("spawn run 1");
+
+            apply(&mut pg_target, engine.step_plan(batch1).unwrap());
+            let cp1 = engine.checkpoint_and_gc().unwrap();
+            apply(&mut pg_target, engine.step_plan(batch2.clone()).unwrap());
+            engine.shutdown().unwrap();
+            cp1.uuid
+        };
+
+        // Run 2: warm resume from cp1 -> silently replay batch2 -> apply batch3 (delete id=2)!
+        let engine = EngineHandle::spawn(EngineConfig {
+            circuit: CircuitKind::DynamicPlan(Box::new(plan)),
+            workers: 1,
+            max_rss_bytes: Some(256 * 1024 * 1024),
+            storage: Some(StorageSpec {
+                dir: storage_dir.clone(),
+                min_spill_bytes: 0,
+                init_checkpoint: Some(cp1_uuid),
+            }),
+            ..EngineConfig::default()
+        })
+        .expect("spawn run 2 from checkpoint");
+
+        // Silent replay of batch2: update DBSP state, DO NOT apply to pg_target!
+        let _discarded = engine.step_plan(batch2).unwrap();
+
+        // Normal steady-state batch3: delete id=2 (value 20.00). Remaining: {10.50, 5.25}.
+        let batch3 = vec![(
+            0,
+            SourceMutation::MapDelete {
+                pk: Row::new(vec![Value::Int64(2)]),
+            },
+        )];
+        apply(&mut pg_target, engine.step_plan(batch3).unwrap());
+
+        let cp2 = engine.checkpoint_and_gc().unwrap();
+        assert_ne!(cp1_uuid, cp2.uuid);
+        engine.shutdown().unwrap();
+
+        // Verify pg_target matches {id=1 (10.50), id=3 (5.25)} => cnt=2, sum=15.75, min=5.25, max=10.50.
+        assert_eq!(
+            pg_target.keys().cloned().collect::<Vec<_>>(),
+            vec![Row::new(vec![
+                Value::Text("a".into()),
+                Value::Int64(2),
+                Value::Numeric(PgNumeric::parse("15.75").unwrap()),
+                Value::Numeric(PgNumeric::parse("5.25").unwrap()),
+                Value::Numeric(PgNumeric::parse("10.5").unwrap()),
+            ])]
+        );
     }
 }
