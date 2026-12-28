@@ -9,16 +9,16 @@ use std::time::Duration;
 
 use dogpaddle_core::ports::SupervisorCatalog;
 use dogpaddle_core::protocol::{DecoderObserver, DecoderOutcome, run_decoder_session};
-use pgrx::bgworkers::{BackgroundWorker, SignalWakeFlags};
+use pgrx::bgworkers::BackgroundWorker;
 use pgrx::prelude::*;
 
 use crate::catalog::PgCatalogRepo;
 use crate::journal::FsJournalWriter;
-use crate::kernel::config::{configured_database, configured_journal_segment_bytes};
+use crate::kernel::config::configured_journal_segment_bytes;
 use crate::kernel::latch::process_sighup_if_received;
 use crate::kernel::repl::LibpqWalFactory;
-use crate::kernel::spi_tx::query_local_conninfos;
 
+use super::init_bgw_worker;
 use super::storage::FsStateStore;
 
 struct PgDecoderObserver;
@@ -55,20 +55,8 @@ impl DecoderObserver for PgDecoderObserver {
 #[pg_guard]
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn dogpaddle_decoder_main(_arg: pg_sys::Datum) {
-    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
-
-    let dbname = configured_database();
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
-
-    let pid = std::process::id() as i32;
-    pgrx::log!("dogpaddle: decoder BGW started (pid={pid}, database={dbname})");
-
-    let conn_infos = match query_local_conninfos(&dbname) {
-        Ok(info) => info,
-        Err(err) => {
-            pgrx::warning!("dogpaddle[decoder]: failed to query local PG settings: {err}");
-            return;
-        }
+    let Some((_dbname, conn_infos)) = init_bgw_worker("decoder BGW") else {
+        return;
     };
 
     if conn_infos.wal_level != "logical" {

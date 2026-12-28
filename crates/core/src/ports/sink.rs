@@ -3,17 +3,14 @@
 use uuid::Uuid;
 
 use crate::ports::ViewRecord;
-use crate::protocol::Lsn;
-use crate::types::Row;
+use crate::types::{Lsn, Row};
 
-/// Chunk writer scoped to the single atomic cold-start target-table transaction.
-pub trait InitialLoadWriter {
-    fn apply_chunk(&mut self, deltas: &[(Row, i64)]) -> Result<(), String>;
-}
+/// Chunk writer callback scoped to the single atomic cold-start target-table transaction.
+pub type ChunkSink<'a> = dyn FnMut(&[(Row, i64)]) -> Result<(), String> + 'a;
 
 /// Callback invoked inside the single atomic cold-start transaction to stream chunks.
 pub type InitialLoadPopulate<'a> =
-    dyn FnMut(&mut dyn InitialLoadWriter) -> Result<Option<Uuid>, String> + 'a;
+    dyn FnMut(&mut ChunkSink<'_>) -> Result<Option<Uuid>, String> + 'a;
 
 /// Atomic sink that writes streaming table deltas and advances `applied_lsn`
 /// in the exact same PostgreSQL transaction.

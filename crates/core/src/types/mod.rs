@@ -1,9 +1,11 @@
 //! Core dynamic SQL data model (zero PG, zero DBSP dependencies).
 
+mod lsn;
 mod numeric;
 mod pg_type;
 mod value;
 
+pub use lsn::{Lsn, LsnWatermark};
 pub use numeric::{ArchivedPgNumeric, PgNumeric};
 pub use pg_type::{PgType, ValueError};
 pub use value::{

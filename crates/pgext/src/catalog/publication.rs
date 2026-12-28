@@ -9,7 +9,7 @@ use pgrx::prelude::*;
 use crate::kernel::spi_tx::run_bgw_tx_fallible;
 
 use super::repo::PgCatalogRepo;
-use super::schema::{quote_ident, quote_qualified};
+use crate::kernel::{quote_ident, quote_qualified};
 
 impl PublicationAdmin for PgCatalogRepo {
     fn ensure_shared_publication(

@@ -93,6 +93,9 @@ flowchart TB
 开发与测试统一使用本机用户态 PostgreSQL 18（`/home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config`）：
 
 ```bash
+# 0. 定量熵增门禁（依赖环 / 认知复杂度 / unsafe / 文档漂移 / 嵌套 / 克隆率棘轮）
+python3 scripts/entropy.py check
+
 # 1. 静态检查（零警告红线）
 cargo clippy --workspace --all-targets -- -D warnings
 

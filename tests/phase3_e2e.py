@@ -19,11 +19,17 @@ import tempfile
 import time
 from pathlib import Path
 
-PG_BIN = Path(
-    os.environ.get("PG_BIN", "/home/antigravity/.pgrx/18.7/pgrx-install/bin")
+from harness import (
+    PG_BIN,
+    assert_multiset_equal as _assert_multiset_equal,
+    get_backend_pid,
+    psql as _psql,
+    run,
+    wait_for_catchup as _wait_for_catchup,
+    wait_for_pg as _wait_for_pg,
 )
+
 PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55435"))
-DBNAME = "postgres"
 
 REF_SQL = """
 SELECT c.id AS customer_id,
@@ -41,122 +47,24 @@ GROUP BY c.id, c.tier
 """
 
 
-def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, text=True, capture_output=True)
-
-
 def psql(sock_dir: str, sql: str, *, expect_error: bool = False) -> str:
-    cmd = [
-        str(PG_BIN / "psql"),
-        "-h",
-        sock_dir,
-        "-p",
-        str(PORT),
-        "-d",
-        DBNAME,
-        "-X",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-At",
-        "-F",
-        "|",
-        "-c",
-        sql,
-    ]
-    proc = subprocess.run(cmd, text=True, capture_output=True)
-    if expect_error:
-        if proc.returncode == 0:
-            raise AssertionError(
-                f"expected SQL error, but succeeded!\nSQL: {sql}\nOUT: {proc.stdout}"
-            )
-        return proc.stderr
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"psql failed (rc={proc.returncode}):\nSQL: {sql}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
-        )
-    return proc.stdout.strip()
+    return _psql(sock_dir, PORT, sql, expect_error=expect_error)
 
 
 def wait_for_pg(sock_dir: str, timeout: float = 25.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        proc = subprocess.run(
-            [str(PG_BIN / "pg_isready"), "-h", sock_dir, "-p", str(PORT), "-d", DBNAME],
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            try:
-                if psql(sock_dir, "SELECT 1") == "1":
-                    return
-            except RuntimeError:
-                pass
-        time.sleep(0.1)
-    raise TimeoutError("PostgreSQL did not become ready in time")
+    _wait_for_pg(sock_dir, PORT, timeout=timeout)
 
 
-def wait_for_catchup(
-    sock_dir: str, view_name: str, timeout: float = 25.0
-) -> None:
-    target_lsn = psql(
-        sock_dir,
-        "SELECT pg_logical_emit_message(true, 'dogpaddle_barrier', '')::text",
-    )
-    deadline = time.monotonic() + timeout
-    last_row = ""
-    while time.monotonic() < deadline:
-        row = psql(
-            sock_dir,
-            f"SELECT status, COALESCE(applied_lsn::text, ''), COALESCE(last_error, ''), "
-            f"(applied_lsn IS NOT NULL AND applied_lsn >= '{target_lsn}'::pg_lsn)::text "
-            f"FROM dogpaddle.views WHERE view_name = '{view_name}'",
-        )
-        last_row = row
-        if row:
-            status, _lsn, last_err, caught_up = row.split("|", 3)
-            if status in ("error", "invalid"):
-                raise AssertionError(
-                    f"streaming table '{view_name}' entered status={status}: {last_err}"
-                )
-            if status == "active" and caught_up in ("t", "true"):
-                return
-        time.sleep(0.05)
-    raise TimeoutError(
-        f"streaming table '{view_name}' did not catch up to {target_lsn} (last={last_row})"
-    )
+def wait_for_catchup(sock_dir: str, view_name: str, timeout: float = 25.0) -> None:
+    _wait_for_catchup(sock_dir, PORT, view_name, timeout=timeout)
 
 
 def assert_multiset_equal(sock_dir: str, target_table: str, ref_sql: str, label: str) -> None:
-    diff_sql = f"""
-    WITH mv AS (SELECT * FROM {target_table}),
-         ref AS ({ref_sql}),
-         extra AS (SELECT * FROM mv EXCEPT ALL SELECT * FROM ref),
-         missing AS (SELECT * FROM ref EXCEPT ALL SELECT * FROM mv)
-    SELECT 'EXTRA', row_to_json(extra)::text FROM extra
-    UNION ALL
-    SELECT 'MISSING', row_to_json(missing)::text FROM missing;
-    """
-    diffs = psql(sock_dir, diff_sql)
-    if diffs:
-        mv_dump = psql(sock_dir, f"SELECT row_to_json(t)::text FROM {target_table} t")
-        ref_dump = psql(sock_dir, f"SELECT row_to_json(t)::text FROM ({ref_sql}) t")
-        raise AssertionError(
-            f"[{label}] MULTISET MISMATCH on {target_table}!\n"
-            f"DIFFS:\n{diffs}\nMV:\n{mv_dump}\nREF:\n{ref_dump}"
-        )
+    _assert_multiset_equal(sock_dir, PORT, target_table, ref_sql, label)
 
 
 def get_view_worker_pid(sock_dir: str, timeout: float = 10.0) -> int:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        pid_str = psql(
-            sock_dir,
-            "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker' LIMIT 1",
-        )
-        if pid_str:
-            return int(pid_str)
-        time.sleep(0.05)
-    raise TimeoutError("no dogpaddle pool worker found in pg_stat_activity")
+    return get_backend_pid(sock_dir, PORT, "dogpaddle pool worker", timeout=timeout)
 
 
 def get_view_checkpoint_info(sock_dir: str, view_name: str) -> tuple[int, str, str, str, str]:
@@ -550,24 +458,25 @@ include = 'dogpaddle_test.conf'
             time.sleep(0.05)
 
         assert not view_dir.exists(), f"storage directory {view_dir} was not cleaned up on drop"
-        assert (
-            int(
+        cleanup_deadline = time.monotonic() + 5.0
+        while time.monotonic() < cleanup_deadline:
+            slot_cnt = int(
                 psql(
                     sock_dir,
                     "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'",
                 )
             )
-            == 0
-        )
-        assert (
-            int(
+            pub_cnt = int(
                 psql(
                     sock_dir,
                     "SELECT count(*) FROM pg_publication WHERE pubname = 'dogpaddle_pub_shared'",
                 )
             )
-            == 0
-        )
+            if slot_cnt == 0 and pub_cnt == 0:
+                break
+            time.sleep(0.05)
+        assert slot_cnt == 0, f"shared slot still exists after drop: {slot_cnt}"
+        assert pub_cnt == 0, f"shared publication still exists after drop: {pub_cnt}"
         assert psql(sock_dir, "SELECT to_regclass('public.sales_summary') IS NULL") in ("t", "true")
 
         run([str(PG_BIN / "pg_ctl"), "-D", str(pgdata), "-m", "fast", "-w", "stop"])

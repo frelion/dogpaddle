@@ -3,7 +3,7 @@
 use uuid::Uuid;
 
 use crate::plan::LogicalPlan;
-use crate::protocol::Lsn;
+use crate::types::Lsn;
 
 /// Explicit lifecycle state of a DogPaddle streaming table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

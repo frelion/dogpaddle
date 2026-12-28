@@ -8,4 +8,4 @@ pub use repo::{
     PgCatalogRepo, create_streaming_table, load_view_record, request_drop_view,
     request_refresh_view,
 };
-pub use schema::{quote_ident, quote_qualified};
+pub use crate::kernel::{quote_ident, quote_qualified};

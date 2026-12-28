@@ -1,0 +1,14 @@
+{
+  "cycles": 0,
+  "cognitive_complexity": 0,
+  "unsafe_violations": 0,
+  "doc_drift": 0,
+  "nested_result": 0,
+  "zero_test_single_impl_traits": 0,
+  "propagation_cost_pct": 25.76,
+  "rust_clone_pct": 12.71,
+  "py_clone_pct": 14.79,
+  "pub_trait_count": 19,
+  "max_nesting_depth": 5,
+  "unexplained_swallow": 33
+}

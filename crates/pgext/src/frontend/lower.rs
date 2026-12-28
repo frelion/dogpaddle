@@ -150,6 +150,46 @@ impl LowerCtx {
         Ok((node, top_cols))
     }
 
+    fn align_union_branch(
+        branch_plan: PlanNode,
+        branch_cols: &[ColumnSpec],
+        expected: &[ColumnSpec],
+    ) -> Result<PlanNode, String> {
+        if branch_cols.len() != expected.len() {
+            return Err(format!(
+                "UNION branch column count mismatch: expected {}, got {}",
+                expected.len(),
+                branch_cols.len()
+            ));
+        }
+        let needs_cast = branch_cols
+            .iter()
+            .zip(expected)
+            .any(|(b, e)| b.pg_type != e.pg_type);
+        if !needs_cast {
+            return Ok(branch_plan);
+        }
+        let exprs = branch_cols
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .map(|(i, (b, e))| {
+                if b.pg_type == e.pg_type {
+                    Expr::Column(i)
+                } else {
+                    Expr::Cast {
+                        expr: Box::new(Expr::Column(i)),
+                        target: e.pg_type,
+                    }
+                }
+            })
+            .collect();
+        Ok(PlanNode::Project {
+            input: Box::new(branch_plan),
+            exprs,
+        })
+    }
+
     fn lower_setop_node(
         &mut self,
         node: &PgSetOp,
@@ -158,40 +198,7 @@ impl LowerCtx {
         match node {
             PgSetOp::Leaf(subq) => {
                 let (branch_plan, branch_cols) = self.lower_query(subq)?;
-                if branch_cols.len() != expected.len() {
-                    return Err(format!(
-                        "UNION branch column count mismatch: expected {}, got {}",
-                        expected.len(),
-                        branch_cols.len()
-                    ));
-                }
-                if branch_cols
-                    .iter()
-                    .zip(expected)
-                    .any(|(b, e)| b.pg_type != e.pg_type)
-                {
-                    let exprs = branch_cols
-                        .iter()
-                        .zip(expected)
-                        .enumerate()
-                        .map(|(i, (b, e))| {
-                            if b.pg_type == e.pg_type {
-                                Expr::Column(i)
-                            } else {
-                                Expr::Cast {
-                                    expr: Box::new(Expr::Column(i)),
-                                    target: e.pg_type,
-                                }
-                            }
-                        })
-                        .collect();
-                    Ok(PlanNode::Project {
-                        input: Box::new(branch_plan),
-                        exprs,
-                    })
-                } else {
-                    Ok(branch_plan)
-                }
+                Self::align_union_branch(branch_plan, &branch_cols, expected)
             }
             PgSetOp::Union { all, left, right } => {
                 let l = self.lower_setop_node(left, expected)?;

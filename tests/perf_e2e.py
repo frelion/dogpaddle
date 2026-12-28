@@ -18,132 +18,38 @@ import tempfile
 import time
 from pathlib import Path
 
-PG_BIN = Path(
-    os.environ.get("PG_BIN", "/home/antigravity/.pgrx/18.7/pgrx-install/bin")
+from harness import (
+    DBNAME,
+    PG_BIN,
+    assert_multiset_equal,
+    psql as _psql,
+    run,
+    wait_for_active as _wait_for_active,
+    wait_for_catchup as _wait_for_catchup,
+    wait_for_pg as _wait_for_pg,
 )
+
 PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55437"))
-DBNAME = "postgres"
-
-
-def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, text=True, capture_output=True)
 
 
 def psql(sock_dir: str, sql: str) -> str:
-    cmd = [
-        str(PG_BIN / "psql"),
-        "-h",
-        sock_dir,
-        "-p",
-        str(PORT),
-        "-d",
-        DBNAME,
-        "-X",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-At",
-        "-F",
-        "|",
-        "-c",
-        sql,
-    ]
-    proc = subprocess.run(cmd, text=True, capture_output=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"psql failed (rc={proc.returncode}):\nSQL: {sql}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
-        )
-    return proc.stdout.strip()
+    return _psql(sock_dir, PORT, sql)
 
 
 def wait_for_pg(sock_dir: str, timeout: float = 25.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        proc = subprocess.run(
-            [str(PG_BIN / "pg_isready"), "-h", sock_dir, "-p", str(PORT), "-d", DBNAME],
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            try:
-                if psql(sock_dir, "SELECT 1") == "1":
-                    return
-            except RuntimeError:
-                pass
-        time.sleep(0.1)
-    raise TimeoutError("PostgreSQL did not become ready in time")
+    _wait_for_pg(sock_dir, PORT, timeout=timeout)
 
 
 def wait_for_active(sock_dir: str, view_name: str, timeout: float = 60.0) -> None:
-    deadline = time.monotonic() + timeout
-    last = ""
-    while time.monotonic() < deadline:
-        last = psql(
-            sock_dir,
-            f"SELECT status, COALESCE(applied_lsn::text, ''), COALESCE(last_error, '') "
-            f"FROM dogpaddle.views WHERE view_name = '{view_name}'",
-        )
-        parts = last.split("|")
-        if parts[0] == "active" and parts[1]:
-            return
-        if parts[0] in ("error", "invalid"):
-            raise RuntimeError(f"view {view_name} entered failed state: {last}")
-        time.sleep(0.1)
-    raise TimeoutError(f"view {view_name} did not become active in time: {last}")
+    _wait_for_active(sock_dir, PORT, view_name, timeout=timeout)
 
 
 def wait_for_catchup(sock_dir: str, view_names: list[str], timeout: float = 60.0) -> None:
-    target_lsn = psql(
-        sock_dir,
-        "SELECT pg_logical_emit_message(true, 'dogpaddle_perf_barrier', '')::text",
-    )
-    deadline = time.monotonic() + timeout
-    last_states: dict[str, str] = {}
-    while time.monotonic() < deadline:
-        all_ok = True
-        for name in view_names:
-            row = psql(
-                sock_dir,
-                f"SELECT status, COALESCE(applied_lsn::text, ''), COALESCE(last_error, ''), "
-                f"(applied_lsn IS NOT NULL AND applied_lsn >= '{target_lsn}'::pg_lsn)::text "
-                f"FROM dogpaddle.views WHERE view_name = '{name}'",
-            )
-            last_states[name] = row
-            parts = row.split("|")
-            if parts[0] in ("error", "invalid"):
-                raise RuntimeError(f"view {name} entered failed state: {row}")
-            if parts[0] != "active" or parts[3] not in ("t", "true"):
-                all_ok = False
-        if all_ok:
-            return
-        time.sleep(0.05)
-    raise TimeoutError(f"timed out waiting for catchup to {target_lsn}: {last_states}")
+    _wait_for_catchup(sock_dir, PORT, view_names, timeout=timeout)
 
 
 def assert_multiset_eq(sock_dir: str, target_table: str, expected_sql: str, label: str) -> None:
-    diff = psql(
-        sock_dir,
-        f"""
-        WITH lhs AS (
-            SELECT *, count(*) OVER (PARTITION BY t.*) AS _dp_mult FROM {target_table} t
-        ),
-        rhs AS (
-            SELECT *, count(*) OVER (PARTITION BY q.*) AS _dp_mult FROM ({expected_sql}) q
-        ),
-        d1 AS (SELECT * FROM lhs EXCEPT ALL SELECT * FROM rhs),
-        d2 AS (SELECT * FROM rhs EXCEPT ALL SELECT * FROM lhs)
-        SELECT (SELECT count(*) FROM d1) + (SELECT count(*) FROM d2)
-        """,
-    )
-    if diff != "0":
-        sample = psql(
-            sock_dir,
-            f"""
-            (SELECT 'EXTRA', t::text FROM (SELECT * FROM {target_table} EXCEPT ALL ({expected_sql})) t LIMIT 5)
-            UNION ALL
-            (SELECT 'MISS', q::text FROM (({expected_sql}) EXCEPT ALL SELECT * FROM {target_table}) q LIMIT 5)
-            """,
-        )
-        raise AssertionError(f"[{label}] multiset mismatch (diff={diff}):\n{sample}")
+    assert_multiset_equal(sock_dir, PORT, target_table, expected_sql, label, dump_on_fail=False)
 
 
 def main() -> None:

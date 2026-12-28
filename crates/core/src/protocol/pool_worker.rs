@@ -322,6 +322,31 @@ where
     })
 }
 
+enum TxDecodeOutcome {
+    Mutations(Vec<(usize, SourceMutation)>),
+    NeedsResync,
+    Invalidated(String),
+}
+
+fn decode_tx_payloads(
+    payloads: &[Vec<u8>],
+    relations: &mut HashMap<u32, MappedSourceRelation>,
+    plan: &crate::plan::LogicalPlan,
+) -> Result<TxDecodeOutcome, String> {
+    let mut muts = Vec::new();
+    for raw in payloads {
+        let msg = decode_pgoutput(raw)
+            .map_err(|e| format!("journal payload decode error: {e}"))?;
+        match decode_plan_dml(msg, relations, plan)? {
+            DecodedPlanDml::Mutations(ms) => muts.extend(ms),
+            DecodedPlanDml::NeedsResync => return Ok(TxDecodeOutcome::NeedsResync),
+            DecodedPlanDml::SchemaDrift(reason) => return Ok(TxDecodeOutcome::Invalidated(reason)),
+            DecodedPlanDml::Ignore => {}
+        }
+    }
+    Ok(TxDecodeOutcome::Mutations(muts))
+}
+
 fn step_mounted_view<E, R, K, D, O>(
     mv: &mut MountedView<E, R>,
     catalog: &K,
@@ -337,111 +362,13 @@ where
     O: SessionObserver,
 {
     let max_batch = cfg.max_batch_txs.max(1);
-    match mv.reader.read_after(mv.cursor_lsn, max_batch)? {
+    let (header_rels, txs) = match mv.reader.read_after(mv.cursor_lsn, max_batch)? {
         JournalRead::Trimmed { earliest_lsn } => {
             observer.log(&format!(
                 "dogpaddle[view={}]: local journal trimmed past cursor {} (earliest={earliest_lsn}); auto-resyncing via cold-start snapshot",
                 mv.view.view_name, mv.cursor_lsn
             ));
-            Ok(StepResult::NeedsResync)
-        }
-        JournalRead::Batch {
-            relations: header_rels,
-            txs,
-        } => {
-            for raw_rel in header_rels {
-                let msg = decode_pgoutput(&raw_rel)
-                    .map_err(|e| format!("journal relation decode error: {e}"))?;
-                if let DecodedPlanDml::SchemaDrift(reason) =
-                    decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)?
-                {
-                    return Ok(StepResult::Invalidated(reason));
-                }
-            }
-
-            let mut live_mutations: Vec<(usize, SourceMutation)> = Vec::new();
-            let mut live_last_lsn: Option<Lsn> = None;
-            let mut live_mut_txs: u64 = 0;
-
-            for tx in txs {
-                let end = tx.commit_lsn;
-                if end <= mv.cursor_lsn {
-                    continue;
-                }
-                let relevant = tx.rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid));
-
-                if end <= mv.watermark.applied() {
-                    if relevant {
-                        let mut tx_muts = Vec::new();
-                        for raw in &tx.payloads {
-                            let msg = decode_pgoutput(raw)
-                                .map_err(|e| format!("journal payload decode error: {e}"))?;
-                            match decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)? {
-                                DecodedPlanDml::Mutations(ms) => tx_muts.extend(ms),
-                                DecodedPlanDml::NeedsResync => return Ok(StepResult::NeedsResync),
-                                DecodedPlanDml::SchemaDrift(reason) => {
-                                    return Ok(StepResult::Invalidated(reason));
-                                }
-                                DecodedPlanDml::Ignore => {}
-                            }
-                        }
-                        if !tx_muts.is_empty() {
-                            let _discarded = mv.engine.step(tx_muts)?;
-                        }
-                    }
-                    mv.cursor_lsn = end;
-                    observer.log(&format!(
-                        "dogpaddle[view={}]: silent-replayed tx at LSN {end} (applied_lsn={})",
-                        mv.view.view_name,
-                        mv.watermark.applied()
-                    ));
-                    continue;
-                }
-
-                if relevant {
-                    let mut tx_had_muts = false;
-                    for raw in &tx.payloads {
-                        let msg = decode_pgoutput(raw)
-                            .map_err(|e| format!("journal payload decode error: {e}"))?;
-                        match decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)? {
-                            DecodedPlanDml::Mutations(ms) => {
-                                if !ms.is_empty() {
-                                    tx_had_muts = true;
-                                    live_mutations.extend(ms);
-                                }
-                            }
-                            DecodedPlanDml::NeedsResync => return Ok(StepResult::NeedsResync),
-                            DecodedPlanDml::SchemaDrift(reason) => {
-                                return Ok(StepResult::Invalidated(reason));
-                            }
-                            DecodedPlanDml::Ignore => {}
-                        }
-                    }
-                    if tx_had_muts {
-                        live_mut_txs += 1;
-                    }
-                }
-                live_last_lsn = Some(end);
-            }
-
-            if let Some(batch_end) = live_last_lsn {
-                let deltas = if !live_mutations.is_empty() {
-                    mv.engine.step(live_mutations)?
-                } else {
-                    Vec::new()
-                };
-                sink.apply_deltas_tx(&mv.view, &deltas, batch_end)?;
-
-                mv.watermark.advance_applied(batch_end);
-                mv.cursor_lsn = batch_end;
-                mv.tx_since_checkpoint += live_mut_txs;
-
-                if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg)
-                {
-                    persist_checkpoint_and_gc(mv, catalog, observer)?;
-                }
-            }
-            Ok(StepResult::Progressed)
+            return Ok(StepResult::NeedsResync);
         }
         JournalRead::Empty => {
             if mv.watermark.has_uncheckpointed()
@@ -450,9 +377,76 @@ where
             {
                 persist_checkpoint_and_gc(mv, catalog, observer)?;
             }
-            Ok(StepResult::Idle)
+            return Ok(StepResult::Idle);
+        }
+        JournalRead::Batch { relations, txs } => (relations, txs),
+    };
+
+    for raw_rel in header_rels {
+        let msg = decode_pgoutput(&raw_rel)
+            .map_err(|e| format!("journal relation decode error: {e}"))?;
+        if let DecodedPlanDml::SchemaDrift(reason) =
+            decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)?
+        {
+            return Ok(StepResult::Invalidated(reason));
         }
     }
+
+    let mut live_mutations: Vec<(usize, SourceMutation)> = Vec::new();
+    let mut live_last_lsn: Option<Lsn> = None;
+    let mut live_mut_txs: u64 = 0;
+
+    for tx in txs {
+        let end = tx.commit_lsn;
+        if end <= mv.cursor_lsn {
+            continue;
+        }
+        let relevant = tx.rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid));
+        let tx_muts = if relevant {
+            match decode_tx_payloads(&tx.payloads, &mut mv.relations, &mv.view.plan)? {
+                TxDecodeOutcome::Mutations(ms) => ms,
+                TxDecodeOutcome::NeedsResync => return Ok(StepResult::NeedsResync),
+                TxDecodeOutcome::Invalidated(reason) => return Ok(StepResult::Invalidated(reason)),
+            }
+        } else {
+            Vec::new()
+        };
+
+        if end <= mv.watermark.applied() {
+            if !tx_muts.is_empty() {
+                let _discarded = mv.engine.step(tx_muts)?;
+            }
+            mv.cursor_lsn = end;
+            observer.log(&format!(
+                "dogpaddle[view={}]: silent-replayed tx at LSN {end} (applied_lsn={})",
+                mv.view.view_name,
+                mv.watermark.applied()
+            ));
+            continue;
+        }
+
+        if !tx_muts.is_empty() {
+            live_mut_txs += 1;
+            live_mutations.extend(tx_muts);
+        }
+        live_last_lsn = Some(end);
+    }
+
+    if let Some(batch_end) = live_last_lsn {
+        let deltas = if live_mutations.is_empty() {
+            Vec::new()
+        } else {
+            mv.engine.step(live_mutations)?
+        };
+        sink.apply_deltas_tx(&mv.view, &deltas, batch_end)?;
+        mv.watermark.advance_applied(batch_end);
+        mv.cursor_lsn = batch_end;
+        mv.tx_since_checkpoint += live_mut_txs;
+        if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg) {
+            persist_checkpoint_and_gc(mv, catalog, observer)?;
+        }
+    }
+    Ok(StepResult::Progressed)
 }
 
 fn should_checkpoint(

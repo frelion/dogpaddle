@@ -100,6 +100,42 @@ impl DecoderTx {
     }
 }
 
+fn process_xlog_payload(
+    payload: Vec<u8>,
+    tx: &mut DecoderTx,
+    active_relations: &mut BTreeMap<u32, Vec<u8>>,
+    pending_batch: &mut Vec<JournalTxRecord>,
+    flushed_lsn: Lsn,
+) -> Result<bool, String> {
+    let hdr = peek_pgoutput_header(&payload)
+        .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
+    match hdr {
+        PgOutputHeader::Begin => tx.begin(),
+        PgOutputHeader::Commit { end_lsn } => {
+            let rec = tx.finish(Lsn(end_lsn));
+            if rec.commit_lsn <= flushed_lsn {
+                return Ok(false);
+            }
+            if let Some(last) = pending_batch.last()
+                && rec.commit_lsn <= last.commit_lsn
+            {
+                return Ok(false);
+            }
+            pending_batch.push(rec);
+            // Bound per-fsync batch size so readers see updates promptly.
+            return Ok(pending_batch.len() >= 128);
+        }
+        PgOutputHeader::Relation { rel_id } => {
+            active_relations.insert(rel_id, payload.clone());
+            tx.push(None, payload);
+        }
+        PgOutputHeader::Dml { rel_id } => tx.push(Some(rel_id), payload),
+        PgOutputHeader::Truncate { ref rel_ids } => tx.push_rel_ids(rel_ids, payload),
+        PgOutputHeader::Ignore => {}
+    }
+    Ok(false)
+}
+
 /// Run one Decoder session until shutdown or replication stream disconnect.
 pub fn run_decoder_session<W, J, O>(
     wal_factory: &W,
@@ -157,37 +193,14 @@ where
                     }
                 }
                 WalEvent::XLogData(payload) => {
-                    let hdr = peek_pgoutput_header(&payload)
-                        .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
-                    match hdr {
-                        PgOutputHeader::Begin => tx.begin(),
-                        PgOutputHeader::Commit { end_lsn } => {
-                            let rec = tx.finish(Lsn(end_lsn));
-                            if rec.commit_lsn <= journal.flushed_lsn() {
-                                continue;
-                            }
-                            if let Some(last) = pending_batch.last()
-                                && rec.commit_lsn <= last.commit_lsn
-                            {
-                                continue;
-                            }
-                            pending_batch.push(rec);
-                            // Bound per-fsync batch size so readers see updates promptly.
-                            if pending_batch.len() >= 128 {
-                                break;
-                            }
-                        }
-                        PgOutputHeader::Relation { rel_id } => {
-                            active_relations.insert(rel_id, payload.clone());
-                            tx.push(None, payload);
-                        }
-                        PgOutputHeader::Dml { rel_id } => {
-                            tx.push(Some(rel_id), payload);
-                        }
-                        PgOutputHeader::Truncate { ref rel_ids } => {
-                            tx.push_rel_ids(rel_ids, payload);
-                        }
-                        PgOutputHeader::Ignore => {}
+                    if process_xlog_payload(
+                        payload,
+                        &mut tx,
+                        &mut active_relations,
+                        &mut pending_batch,
+                        journal.flushed_lsn(),
+                    )? {
+                        break;
                     }
                 }
             }

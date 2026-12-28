@@ -11,7 +11,7 @@
 
 use thiserror::Error;
 
-use crate::protocol::Lsn;
+use crate::types::Lsn;
 
 /// Segment header magic (`"DPJS"`).
 pub const SEGMENT_MAGIC: [u8; 4] = *b"DPJS";

@@ -13,7 +13,8 @@ use pgrx::prelude::*;
 use crate::frontend::compile_sql_to_plan;
 use crate::kernel::spi_tx::run_bgw_tx_fallible;
 
-use super::schema::{normalize_view_lookup, parse_qualified_name, quote_ident, quote_qualified};
+use super::schema::{normalize_view_lookup, parse_qualified_name};
+use crate::kernel::{quote_ident, quote_qualified};
 
 /// Create a DBSP-backed streaming table from a supported SQL `SELECT` query.
 ///

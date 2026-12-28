@@ -13,7 +13,7 @@ use dogpaddle_core::protocol::Lsn;
 use dogpaddle_core::types::{Row, Value};
 
 use super::latch::wait_latch_or_socket;
-use crate::catalog::{quote_ident, quote_qualified};
+use crate::kernel::{quote_ident, quote_qualified};
 
 #[repr(C)]
 struct PGconn {
@@ -343,6 +343,40 @@ pub struct LibpqSnapshotScanner {
     pub sql_conninfo: String,
 }
 
+fn decode_snapshot_row(
+    src: &dogpaddle_core::plan::SourceTableSpec,
+    res: &PgRes,
+    row_idx: i32,
+) -> Result<SourceMutation, String> {
+    let mut vals = Vec::with_capacity(src.columns.len());
+    for (col_idx, col) in src.columns.iter().enumerate() {
+        let val = match res.get_str(row_idx, col_idx as i32) {
+            Some(s) => col.pg_type.parse_text(&s).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
+        vals.push(val);
+    }
+    let row = Row::new(vals);
+    let Some(pk_indices) = &src.pk_col_indices else {
+        return Ok(SourceMutation::BagDelta { row, weight: 1 });
+    };
+    let mut pk_vals = Vec::with_capacity(pk_indices.len());
+    for &pi in pk_indices {
+        let v = row.get(pi).clone();
+        if v.is_null() {
+            return Err(format!(
+                "PK column '{}' on {}.{} unexpectedly NULL",
+                src.columns[pi].name, src.schema, src.table
+            ));
+        }
+        pk_vals.push(v);
+    }
+    Ok(SourceMutation::MapInsert {
+        pk: Row::new(pk_vals),
+        row,
+    })
+}
+
 impl SnapshotScanner for LibpqSnapshotScanner {
     fn scan_snapshot_chunks(
         &self,
@@ -386,37 +420,7 @@ impl SnapshotScanner for LibpqSnapshotScanner {
                 }
                 let mut mutations = Vec::with_capacity(n as usize);
                 for row_idx in 0..n {
-                    let mut vals = Vec::with_capacity(src.columns.len());
-                    for (col_idx, col) in src.columns.iter().enumerate() {
-                        let val = match res.get_str(row_idx, col_idx as i32) {
-                            Some(s) => col.pg_type.parse_text(&s).map_err(|e| e.to_string())?,
-                            None => Value::Null,
-                        };
-                        vals.push(val);
-                    }
-                    let row = Row::new(vals);
-                    if let Some(pk_indices) = &src.pk_col_indices {
-                        let mut pk_vals = Vec::with_capacity(pk_indices.len());
-                        for &pi in pk_indices {
-                            let v = row.get(pi).clone();
-                            if v.is_null() {
-                                return Err(format!(
-                                    "PK column '{}' on {}.{} unexpectedly NULL",
-                                    src.columns[pi].name, src.schema, src.table
-                                ));
-                            }
-                            pk_vals.push(v);
-                        }
-                        mutations.push((
-                            src.source_id,
-                            SourceMutation::MapInsert {
-                                pk: Row::new(pk_vals),
-                                row,
-                            },
-                        ));
-                    } else {
-                        mutations.push((src.source_id, SourceMutation::BagDelta { row, weight: 1 }));
-                    }
+                    mutations.push((src.source_id, decode_snapshot_row(src, &res, row_idx)?));
                 }
                 on_chunk(mutations)?;
             }

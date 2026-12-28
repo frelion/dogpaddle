@@ -126,25 +126,6 @@ CREATE EVENT TRIGGER dogpaddle_sql_drop_trigger
     bootstrap
 );
 
-/// Safely double-quote a PostgreSQL identifier.
-pub fn quote_ident(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len() + 2);
-    out.push('"');
-    for ch in ident.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-/// Format `"schema"."table"`.
-pub fn quote_qualified(schema: &str, table: &str) -> String {
-    format!("{}.{}", quote_ident(schema), quote_ident(table))
-}
-
 /// Split `"schema.table"` or `"table"` (defaulting schema to `"public"`).
 pub fn parse_qualified_name(raw: &str) -> Result<(String, String), String> {
     let trimmed = raw.trim();

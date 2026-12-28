@@ -13,9 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dogpaddle_core::plan::ColumnSpec;
-use dogpaddle_core::ports::{
-    DeltaSink, InitialLoadPopulate, InitialLoadWriter, ViewRecord, ViewStatus,
-};
+use dogpaddle_core::ports::{DeltaSink, InitialLoadPopulate, ViewRecord, ViewStatus};
 use dogpaddle_core::protocol::Lsn;
 use dogpaddle_core::types::{PgType, Row, Value};
 use pgrx::datum::DatumWithOid;
@@ -23,25 +21,12 @@ use pgrx::prelude::*;
 
 use crate::catalog::{quote_ident, quote_qualified};
 use crate::kernel::shmem;
-use crate::kernel::spi_tx::run_bgw_tx_fallible;
+use crate::kernel::spi_tx::run_bgw_spi_mut;
 
 const SINK_BATCH_SIZE: usize = 2000;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpiDeltaSink;
-
-struct SpiInitialWriter<'a, 'b> {
-    client: &'a mut spi::SpiClient<'b>,
-    target_q: &'a str,
-    cols: &'a [ColumnSpec],
-    key_cols: Option<&'a [usize]>,
-}
-
-impl InitialLoadWriter for SpiInitialWriter<'_, '_> {
-    fn apply_chunk(&mut self, deltas: &[(Row, i64)]) -> Result<(), String> {
-        apply_deltas_with_client(self.client, self.target_q, self.cols, self.key_cols, deltas)
-    }
-}
 
 impl DeltaSink for SpiDeltaSink {
     fn run_initial_tx(
@@ -54,28 +39,25 @@ impl DeltaSink for SpiDeltaSink {
         let cols = &view.plan.output_columns;
         let key_cols = view.plan.unique_key_columns();
         let lsn_str = consistent_point.to_string();
+        let ctx = format!("failed to commit initial snapshot for view {}", view.view_id);
 
-        let res = run_bgw_tx_fallible(|| {
-            let outcome: Result<Result<(), String>, spi::Error> = Spi::connect_mut(|client| {
-                client.update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])?;
-                client.update(&format!("DELETE FROM {target_q}"), None, &[])?;
+        let res = run_bgw_spi_mut(&ctx, |client| {
+            client
+                .update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            client
+                .update(&format!("DELETE FROM {target_q}"), None, &[])
+                .map_err(|e| format!("{ctx}: {e}"))?;
 
-                let checkpoint_uuid = {
-                    let mut writer = SpiInitialWriter {
-                        client,
-                        target_q: &target_q,
-                        cols,
-                        key_cols: key_cols.as_deref(),
-                    };
-                    match populate(&mut writer) {
-                        Ok(cp) => cp,
-                        Err(msg) => return Ok(Err(msg)),
-                    }
-                };
+            let mut write_chunk = |deltas: &[(Row, i64)]| {
+                apply_deltas_with_client(client, &target_q, cols, key_cols.as_deref(), deltas)
+            };
+            let checkpoint_uuid = populate(&mut write_chunk)?;
 
-                let cp_uuid_str = checkpoint_uuid.map(|u| u.to_string());
-                let cp_lsn_str = cp_uuid_str.as_ref().map(|_| lsn_str.as_str());
-                client.update(
+            let cp_uuid_str = checkpoint_uuid.map(|u| u.to_string());
+            let cp_lsn_str = cp_uuid_str.as_ref().map(|_| lsn_str.as_str());
+            client
+                .update(
                     "UPDATE dogpaddle.views
                      SET status = $1,
                          applied_lsn = $2::pg_lsn,
@@ -92,17 +74,9 @@ impl DeltaSink for SpiDeltaSink {
                         DatumWithOid::from(cp_uuid_str.as_deref()),
                         DatumWithOid::from(view.view_id),
                     ],
-                )?;
-                Ok(Ok(()))
-            });
-            match outcome {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(msg)) => Err(msg),
-                Err(e) => Err(format!(
-                    "failed to commit initial snapshot for view {}: {e}",
-                    view.view_id
-                )),
-            }
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            Ok(())
         });
         if res.is_ok() {
             shmem::bump_catalog_epoch();
@@ -120,20 +94,18 @@ impl DeltaSink for SpiDeltaSink {
         let cols = &view.plan.output_columns;
         let key_cols = view.plan.unique_key_columns();
         let lsn_str = end_lsn.to_string();
+        let ctx = format!(
+            "failed to apply incremental deltas at LSN {lsn_str} for view {}",
+            view.view_id
+        );
 
-        run_bgw_tx_fallible(|| {
-            let outcome: Result<Result<(), String>, spi::Error> = Spi::connect_mut(|client| {
-                client.update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])?;
-                if let Err(msg) = apply_deltas_with_client(
-                    client,
-                    &target_q,
-                    cols,
-                    key_cols.as_deref(),
-                    deltas,
-                ) {
-                    return Ok(Err(msg));
-                }
-                client.update(
+        run_bgw_spi_mut(&ctx, |client| {
+            client
+                .update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            apply_deltas_with_client(client, &target_q, cols, key_cols.as_deref(), deltas)?;
+            client
+                .update(
                     "UPDATE dogpaddle.views
                      SET applied_lsn = $1::pg_lsn, updated_at = now()
                      WHERE view_id = $2",
@@ -142,17 +114,9 @@ impl DeltaSink for SpiDeltaSink {
                         DatumWithOid::from(lsn_str.as_str()),
                         DatumWithOid::from(view.view_id),
                     ],
-                )?;
-                Ok(Ok(()))
-            });
-            match outcome {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(msg)) => Err(msg),
-                Err(e) => Err(format!(
-                    "failed to apply incremental deltas at LSN {lsn_str} for view {}: {e}",
-                    view.view_id
-                )),
-            }
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            Ok(())
         })
     }
 }

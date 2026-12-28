@@ -245,14 +245,6 @@ struct FakeSink {
     trace: Rc<RefCell<Trace>>,
 }
 
-struct FakeInitialWriter;
-
-impl crate::ports::InitialLoadWriter for FakeInitialWriter {
-    fn apply_chunk(&mut self, _deltas: &[(Row, i64)]) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 impl DeltaSink for FakeSink {
     fn run_initial_tx(
         &self,
@@ -260,8 +252,8 @@ impl DeltaSink for FakeSink {
         lsn: Lsn,
         populate: &mut crate::ports::InitialLoadPopulate<'_>,
     ) -> Result<(), String> {
-        let mut writer = FakeInitialWriter;
-        let _cp = populate(&mut writer)?;
+        let mut write_chunk = |_deltas: &[(Row, i64)]| Ok(());
+        let _cp = populate(&mut write_chunk)?;
         self.trace.borrow_mut().sink_initial.push((view.view_id, lsn));
         Ok(())
     }

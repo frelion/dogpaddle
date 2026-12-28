@@ -53,6 +53,23 @@ where
     }
 }
 
+/// Execute a fallible mutable SPI block inside a BGW transaction, flattening
+/// `spi::Error` and logical errors into a single `Result<T, String>`.
+pub fn run_bgw_spi_mut<T, F>(context: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut spi::SpiClient<'_>) -> Result<T, String>,
+{
+    run_bgw_tx_fallible(|| {
+        let mut inner: Option<Result<T, String>> = None;
+        Spi::connect_mut(|client| {
+            inner = Some(f(client));
+            Ok::<_, spi::Error>(())
+        })
+        .map_err(|e| format!("{context}: {e}"))?;
+        inner.unwrap_or_else(|| Err(format!("{context}: SPI callback did not execute")))
+    })
+}
+
 pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
     let (wal_level, data_directory, port, sock_dirs, user) = run_bgw_tx_fallible(|| {
         let wal_level: String = Spi::get_one("SHOW wal_level")

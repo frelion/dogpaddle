@@ -1,6 +1,6 @@
 //! Ports for the local segmented Change Journal and shared Publication management.
 
-use crate::protocol::Lsn;
+use crate::types::Lsn;
 use crate::wire::JournalTxRecord;
 
 /// Shared logical replication slot name (one per database).

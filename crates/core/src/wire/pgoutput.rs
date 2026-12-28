@@ -184,6 +184,25 @@ pub fn peek_pgoutput_header(bytes: &[u8]) -> Result<PgOutputHeader, PgOutputErro
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn decode_update_tuples(
+    r: &mut Reader<'_>,
+) -> Result<(Option<(OldTupleKind, Vec<TupleField>)>, Vec<TupleField>), PgOutputError> {
+    let next_tag = r.read_u8("update.tuple_tag")?;
+    let kind = match next_tag {
+        b'N' => return Ok((None, r.read_tuple_data()?)),
+        b'K' => OldTupleKind::Key,
+        b'O' => OldTupleKind::Full,
+        other => return Err(PgOutputError::UnexpectedTag(other, "update")),
+    };
+    let old = r.read_tuple_data()?;
+    let new_tag = r.read_u8("update.new_tag")?;
+    if new_tag != b'N' {
+        return Err(PgOutputError::UnexpectedTag(new_tag, "update.new"));
+    }
+    Ok((Some((kind, old)), r.read_tuple_data()?))
+}
+
 /// Decode a single `pgoutput` v1 message from an XLogData payload slice.
 pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
     let mut r = Reader::new(bytes);
@@ -245,24 +264,7 @@ pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
         }
         b'U' => {
             let rel_id = r.read_u32("update.rel_id")?;
-            let next_tag = r.read_u8("update.tuple_tag")?;
-            let (old_tuple, new_tuple) = match next_tag {
-                b'K' | b'O' => {
-                    let kind = if next_tag == b'K' {
-                        OldTupleKind::Key
-                    } else {
-                        OldTupleKind::Full
-                    };
-                    let old = r.read_tuple_data()?;
-                    let new_tag = r.read_u8("update.new_tag")?;
-                    if new_tag != b'N' {
-                        return Err(PgOutputError::UnexpectedTag(new_tag, "update.new"));
-                    }
-                    (Some((kind, old)), r.read_tuple_data()?)
-                }
-                b'N' => (None, r.read_tuple_data()?),
-                other => return Err(PgOutputError::UnexpectedTag(other, "update")),
-            };
+            let (old_tuple, new_tuple) = decode_update_tuples(&mut r)?;
             PgOutputMessage::Update {
                 rel_id,
                 old_tuple,

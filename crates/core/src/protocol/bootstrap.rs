@@ -89,7 +89,7 @@ where
 
     let load_res = deps
         .sink
-        .run_initial_tx(view, slot.consistent_point, &mut |writer| {
+        .run_initial_tx(view, slot.consistent_point, &mut |write_chunk| {
             let mut any_chunk = false;
             let scan_res = deps.scanner.scan_snapshot_chunks(
                 &slot.snapshot_name,
@@ -100,7 +100,7 @@ where
                     let deltas = engine.step(chunk)?;
                     total_deltas += deltas.len();
                     if !deltas.is_empty() {
-                        writer.apply_chunk(&deltas)?;
+                        write_chunk(&deltas)?;
                     }
                     Ok(())
                 },
@@ -119,7 +119,7 @@ where
                 let deltas = engine.step(Vec::new())?;
                 total_deltas += deltas.len();
                 if !deltas.is_empty() {
-                    writer.apply_chunk(&deltas)?;
+                    write_chunk(&deltas)?;
                 }
             }
             let cp = engine.checkpoint()?;

@@ -159,6 +159,38 @@ pub enum DecodedPlanDml {
     Ignore,
 }
 
+fn decode_pk_update(
+    mapped: &MappedSourceRelation,
+    pk_indices: &[usize],
+    old_tuple: Option<(OldTupleKind, Vec<TupleField>)>,
+    new_patch: RowPatch,
+) -> Result<DecodedPlanDml, String> {
+    let new_pk = MappedSourceRelation::extract_pk_from_patch(&new_patch, pk_indices)?;
+    if let Some((_kind, old_fields)) = old_tuple {
+        let old_pk = mapped.parse_pk_from_tuple(&old_fields, pk_indices)?;
+        if old_pk != new_pk {
+            let Some(full_row) = new_patch.into_full_row() else {
+                return Ok(DecodedPlanDml::NeedsResync);
+            };
+            return Ok(DecodedPlanDml::Mutations(vec![(
+                mapped.source_id,
+                SourceMutation::MapReplaceKey {
+                    old_pk,
+                    new_pk,
+                    row: full_row,
+                },
+            )]));
+        }
+    }
+    Ok(DecodedPlanDml::Mutations(vec![(
+        mapped.source_id,
+        SourceMutation::MapUpdate {
+            pk: new_pk,
+            patch: new_patch,
+        },
+    )]))
+}
+
 /// Translate one decoded `pgoutput` message into [`DecodedPlanDml`].
 pub fn decode_plan_dml(
     msg: PgOutputMessage,
@@ -202,30 +234,7 @@ pub fn decode_plan_dml(
             let new_patch = mapped.parse_patch(&new_tuple)?;
 
             if let Some(pk_indices) = &mapped.pk_col_indices {
-                let new_pk = MappedSourceRelation::extract_pk_from_patch(&new_patch, pk_indices)?;
-                if let Some((_kind, old_fields)) = old_tuple {
-                    let old_pk = mapped.parse_pk_from_tuple(&old_fields, pk_indices)?;
-                    if old_pk != new_pk {
-                        let Some(full_row) = new_patch.into_full_row() else {
-                            return Ok(DecodedPlanDml::NeedsResync);
-                        };
-                        return Ok(DecodedPlanDml::Mutations(vec![(
-                            mapped.source_id,
-                            SourceMutation::MapReplaceKey {
-                                old_pk,
-                                new_pk,
-                                row: full_row,
-                            },
-                        )]));
-                    }
-                }
-                Ok(DecodedPlanDml::Mutations(vec![(
-                    mapped.source_id,
-                    SourceMutation::MapUpdate {
-                        pk: new_pk,
-                        patch: new_patch,
-                    },
-                )]))
+                decode_pk_update(mapped, pk_indices, old_tuple, new_patch)
             } else {
                 let Some((OldTupleKind::Full, old_fields)) = old_tuple else {
                     return Ok(DecodedPlanDml::SchemaDrift(

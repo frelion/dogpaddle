@@ -1,7 +1,7 @@
 //! WAL streaming and consistent snapshot scanning ports.
 
 use crate::plan::{LogicalPlan, SourceMutation};
-use crate::protocol::Lsn;
+use crate::types::Lsn;
 
 /// Result of creating a logical replication slot with an exported snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]

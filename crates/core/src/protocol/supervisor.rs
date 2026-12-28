@@ -44,6 +44,236 @@ where
     pub max_bootstrap_workers: usize,
 }
 
+struct RunnableSummary {
+    union_tables: BTreeSet<(String, String)>,
+    runnable_count: usize,
+    min_checkpoint_lsn: Option<Lsn>,
+    any_uninitialized: bool,
+}
+
+fn collect_runnable_summary(entries: &[crate::ports::ViewScheduleEntry]) -> RunnableSummary {
+    let mut summary = RunnableSummary {
+        union_tables: BTreeSet::new(),
+        runnable_count: 0,
+        min_checkpoint_lsn: None,
+        any_uninitialized: false,
+    };
+    for entry in entries {
+        if !entry.status.is_runnable() && entry.status != ViewStatus::RefreshRequested {
+            continue;
+        }
+        summary.runnable_count += 1;
+        summary.union_tables.extend(entry.source_tables.iter().cloned());
+        if entry.status != ViewStatus::Active {
+            summary.any_uninitialized = true;
+            continue;
+        }
+        match (summary.min_checkpoint_lsn, entry.checkpoint_lsn) {
+            (Some(cur), Some(cp)) => summary.min_checkpoint_lsn = Some(cur.min(cp)),
+            (None, Some(cp)) => summary.min_checkpoint_lsn = Some(cp),
+            (_, None) => summary.any_uninitialized = true,
+        }
+    }
+    summary
+}
+
+fn reconcile_shared_pipeline<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    entries: &[crate::ports::ViewScheduleEntry],
+    union_tables: BTreeSet<(String, String)>,
+) -> bool
+where
+    C: SupervisorCatalog,
+    H: WorkerHost,
+    A: SlotAdmin,
+    P: PublicationAdmin,
+    J: JournalAdmin,
+    S: StateStore,
+    O: SupervisorObserver,
+{
+    let tables_vec: Vec<(String, String)> = union_tables.into_iter().collect();
+    if let Err(err) = deps
+        .publications
+        .ensure_shared_publication(SHARED_PUBLICATION_NAME, &tables_vec)
+    {
+        deps.observer.warn(&format!(
+            "dogpaddle: failed to sync shared publication '{SHARED_PUBLICATION_NAME}': {err}"
+        ));
+    }
+
+    if let Some(limit_bytes) = deps.max_slot_lag_bytes
+        && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(SHARED_SLOT_NAME)
+        && lag_bytes > limit_bytes
+    {
+        trip_slot_lag_fuse(deps, entries, lag_bytes, limit_bytes);
+        return true;
+    }
+
+    if !deps.workers.is_decoder_running() {
+        deps.workers.spawn_decoder();
+    }
+    for shard_id in 0..deps.pool_size.max(1) {
+        if !deps.workers.is_pool_worker_running(shard_id) {
+            deps.workers.spawn_pool_worker(shard_id);
+        }
+    }
+    false
+}
+
+fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    entries: &[crate::ports::ViewScheduleEntry],
+    lag_bytes: i64,
+    limit_bytes: i64,
+) where
+    C: SupervisorCatalog,
+    H: WorkerHost,
+    A: SlotAdmin,
+    P: PublicationAdmin,
+    J: JournalAdmin,
+    S: StateStore,
+    O: SupervisorObserver,
+{
+    let reason = format!(
+        "WAL replication slot '{SHARED_SLOT_NAME}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_slot_lag_kb ({} KiB); circuit breaker tripped and shared slot dropped",
+        limit_bytes / 1024
+    );
+    deps.observer.warn(&format!("dogpaddle: {reason}"));
+    // Update catalog status BEFORE blocking on worker/decoder termination.
+    for entry in entries.iter().filter(|e| e.status.is_runnable()) {
+        let _ = deps
+            .catalog
+            .set_view_status(entry.view_id, ViewStatus::Error, Some(&reason));
+    }
+    deps.workers.terminate_decoder();
+    deps.workers.terminate_all_pool_workers();
+    for entry in entries {
+        if deps.workers.is_bootstrap_running(entry.view_id) {
+            deps.workers.terminate_bootstrap(entry.view_id);
+        }
+    }
+    if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
+        deps.observer.warn(&format!(
+            "dogpaddle: failed to drop lagging shared slot '{SHARED_SLOT_NAME}': {err}"
+        ));
+    }
+}
+
+/// Reconcile a single view's one-shot bootstrap/drop lifecycle. Returns `true` if the view remains.
+fn reconcile_view_entry<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    entry: &crate::ports::ViewScheduleEntry,
+    slot_fuse_tripped: bool,
+    bootstrap_cap: usize,
+) -> bool
+where
+    C: SupervisorCatalog,
+    H: WorkerHost,
+    A: SlotAdmin,
+    P: PublicationAdmin,
+    J: JournalAdmin,
+    S: StateStore,
+    O: SupervisorObserver,
+{
+    match entry.status {
+        ViewStatus::Dropping => {
+            deps.workers.terminate_bootstrap(entry.view_id);
+            deps.state_store.remove_dir(entry.view_id);
+            match deps.catalog.finalize_drop_view_sql(entry) {
+                Ok(()) => {
+                    deps.observer
+                        .log(&format!("dogpaddle: dropped streaming table '{}'", entry.view_name));
+                    false
+                }
+                Err(err) => {
+                    deps.observer.warn(&format!(
+                        "dogpaddle: failed to finalize drop for view '{}': {err}",
+                        entry.view_name
+                    ));
+                    true
+                }
+            }
+        }
+        ViewStatus::RefreshRequested => {
+            if !slot_fuse_tripped {
+                deps.workers.terminate_bootstrap(entry.view_id);
+                deps.state_store.remove_dir(entry.view_id);
+                let _ = deps.catalog.clear_checkpoint_for_resync(entry.view_id);
+                if deps.workers.running_bootstrap_count() < bootstrap_cap {
+                    deps.workers.spawn_bootstrap(entry);
+                }
+            }
+            true
+        }
+        ViewStatus::Initializing | ViewStatus::Resyncing => {
+            if !slot_fuse_tripped
+                && !deps.workers.is_bootstrap_running(entry.view_id)
+                && deps.workers.running_bootstrap_count() < bootstrap_cap
+            {
+                deps.workers.spawn_bootstrap(entry);
+            }
+            true
+        }
+        ViewStatus::Active => true,
+        ViewStatus::Invalid | ViewStatus::Error => {
+            if deps.workers.is_bootstrap_running(entry.view_id) {
+                deps.observer.log(&format!(
+                    "dogpaddle: stopping bootstrap worker for {} streaming table '{}'",
+                    entry.status.as_str(),
+                    entry.view_name
+                ));
+                deps.workers.terminate_bootstrap(entry.view_id);
+            }
+            if entry.status == ViewStatus::Invalid {
+                deps.state_store.remove_dir(entry.view_id);
+            }
+            true
+        }
+    }
+}
+
+fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    summary: &RunnableSummary,
+    remaining_after_drops: usize,
+    slot_fuse_tripped: bool,
+) where
+    C: SupervisorCatalog,
+    H: WorkerHost,
+    A: SlotAdmin,
+    P: PublicationAdmin,
+    J: JournalAdmin,
+    S: StateStore,
+    O: SupervisorObserver,
+{
+    if summary.runnable_count == 0 {
+        deps.workers.terminate_all_pool_workers();
+        if deps.workers.is_decoder_running() {
+            deps.workers.terminate_decoder();
+        }
+        if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
+            let _ = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME);
+        }
+        if remaining_after_drops == 0 {
+            let _ = deps
+                .publications
+                .drop_shared_publication(SHARED_PUBLICATION_NAME);
+            let _ = deps.journal.remove_all();
+        }
+        return;
+    }
+    if slot_fuse_tripped {
+        return;
+    }
+    let retain_lsn = (!summary.any_uninitialized)
+        .then_some(summary.min_checkpoint_lsn)
+        .flatten();
+    if let Err(err) = deps.journal.gc_segments(retain_lsn, deps.max_journal_bytes) {
+        deps.observer
+            .warn(&format!("dogpaddle: journal GC warning: {err}"));
+    }
+}
+
 /// Run a single deterministic Supervisor reconciliation pass.
 pub fn reconcile_once<C, H, A, P, J, S, O>(deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>)
 where
@@ -69,185 +299,18 @@ where
         deps.workers.terminate_bootstrap(stale_id);
     }
 
-    // Step 1: Collect source-table union and minimum checkpoint LSN across runnable views.
-    let mut union_tables: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut runnable_count = 0usize;
-    let mut min_checkpoint_lsn: Option<Lsn> = None;
-    let mut any_uninitialized = false;
+    let mut summary = collect_runnable_summary(&entries);
+    let union_tables = std::mem::take(&mut summary.union_tables);
+    let slot_fuse_tripped = summary.runnable_count > 0
+        && reconcile_shared_pipeline(deps, &entries, union_tables);
 
-    for entry in &entries {
-        if entry.status.is_runnable() || entry.status == ViewStatus::RefreshRequested {
-            runnable_count += 1;
-            for t in &entry.source_tables {
-                union_tables.insert(t.clone());
-            }
-            if entry.status == ViewStatus::Active {
-                if let Some(cp) = entry.checkpoint_lsn {
-                    min_checkpoint_lsn = Some(match min_checkpoint_lsn {
-                        Some(cur) => cur.min(cp),
-                        None => cp,
-                    });
-                } else {
-                    any_uninitialized = true;
-                }
-            } else {
-                any_uninitialized = true;
-            }
-        }
-    }
-
-    // Step 2: Sync shared publication, check PG slot lag safety net, and keep
-    // Decoder + fixed Pool Workers alive while any view is runnable.
-    let mut slot_fuse_tripped = false;
-    if runnable_count > 0 {
-        let tables_vec: Vec<(String, String)> = union_tables.into_iter().collect();
-        if let Err(err) = deps
-            .publications
-            .ensure_shared_publication(SHARED_PUBLICATION_NAME, &tables_vec)
-        {
-            deps.observer.warn(&format!(
-                "dogpaddle: failed to sync shared publication '{SHARED_PUBLICATION_NAME}': {err}"
-            ));
-        }
-
-        if let Some(limit_bytes) = deps.max_slot_lag_bytes
-            && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(SHARED_SLOT_NAME)
-            && lag_bytes > limit_bytes
-        {
-            slot_fuse_tripped = true;
-            let reason = format!(
-                "WAL replication slot '{SHARED_SLOT_NAME}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_slot_lag_kb ({} KiB); circuit breaker tripped and shared slot dropped",
-                limit_bytes / 1024
-            );
-            deps.observer.warn(&format!("dogpaddle: {reason}"));
-            // Update catalog status BEFORE blocking on worker/decoder termination.
-            for entry in &entries {
-                if entry.status.is_runnable() {
-                    let _ = deps
-                        .catalog
-                        .set_view_status(entry.view_id, ViewStatus::Error, Some(&reason));
-                }
-            }
-            deps.workers.terminate_decoder();
-            deps.workers.terminate_all_pool_workers();
-            for entry in &entries {
-                if deps.workers.is_bootstrap_running(entry.view_id) {
-                    deps.workers.terminate_bootstrap(entry.view_id);
-                }
-            }
-            if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
-                deps.observer.warn(&format!(
-                    "dogpaddle: failed to drop lagging shared slot '{SHARED_SLOT_NAME}': {err}"
-                ));
-            }
-        } else {
-            if !deps.workers.is_decoder_running() {
-                deps.workers.spawn_decoder();
-            }
-            for shard_id in 0..deps.pool_size.max(1) {
-                if !deps.workers.is_pool_worker_running(shard_id) {
-                    deps.workers.spawn_pool_worker(shard_id);
-                }
-            }
-        }
-    }
-
-    // Step 3: Reconcile per-view one-shot Bootstrap Workers, drops, and cleanup.
-    let mut remaining_after_drops = 0usize;
     let bootstrap_cap = deps.max_bootstrap_workers.max(1);
-    for entry in &entries {
-        match entry.status {
-            ViewStatus::Dropping => {
-                deps.workers.terminate_bootstrap(entry.view_id);
-                deps.state_store.remove_dir(entry.view_id);
-                match deps.catalog.finalize_drop_view_sql(entry) {
-                    Ok(()) => deps
-                        .observer
-                        .log(&format!("dogpaddle: dropped streaming table '{}'", entry.view_name)),
-                    Err(err) => {
-                        remaining_after_drops += 1;
-                        deps.observer.warn(&format!(
-                            "dogpaddle: failed to finalize drop for view '{}': {err}",
-                            entry.view_name
-                        ));
-                    }
-                }
-            }
-            ViewStatus::RefreshRequested => {
-                remaining_after_drops += 1;
-                if slot_fuse_tripped {
-                    continue;
-                }
-                deps.workers.terminate_bootstrap(entry.view_id);
-                deps.state_store.remove_dir(entry.view_id);
-                let _ = deps.catalog.clear_checkpoint_for_resync(entry.view_id);
-                if deps.workers.running_bootstrap_count() < bootstrap_cap {
-                    deps.workers.spawn_bootstrap(entry);
-                }
-            }
-            ViewStatus::Initializing | ViewStatus::Resyncing => {
-                remaining_after_drops += 1;
-                if slot_fuse_tripped {
-                    continue;
-                }
-                if !deps.workers.is_bootstrap_running(entry.view_id)
-                    && deps.workers.running_bootstrap_count() < bootstrap_cap
-                {
-                    deps.workers.spawn_bootstrap(entry);
-                }
-            }
-            ViewStatus::Active => {
-                remaining_after_drops += 1;
-                // Handled automatically by its shard's resident Pool Worker.
-            }
-            ViewStatus::Invalid | ViewStatus::Error => {
-                remaining_after_drops += 1;
-                if deps.workers.is_bootstrap_running(entry.view_id) {
-                    deps.observer.log(&format!(
-                        "dogpaddle: stopping bootstrap worker for {} streaming table '{}'",
-                        entry.status.as_str(),
-                        entry.view_name
-                    ));
-                    deps.workers.terminate_bootstrap(entry.view_id);
-                }
-                if entry.status == ViewStatus::Invalid {
-                    deps.state_store.remove_dir(entry.view_id);
-                }
-            }
-        }
-    }
+    let remaining_after_drops = entries
+        .iter()
+        .filter(|entry| reconcile_view_entry(deps, entry, slot_fuse_tripped, bootstrap_cap))
+        .count();
 
-    // Step 4: Clean up shared resources when no runnable views remain, or run rolling GC.
-    if runnable_count == 0 {
-        deps.workers.terminate_all_pool_workers();
-        if deps.workers.is_decoder_running() {
-            deps.workers.terminate_decoder();
-        }
-        if remaining_after_drops == 0 {
-            if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
-                let _ = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME);
-            }
-            let _ = deps
-                .publications
-                .drop_shared_publication(SHARED_PUBLICATION_NAME);
-            let _ = deps.journal.remove_all();
-        } else if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
-            let _ = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME);
-        }
-    } else if !slot_fuse_tripped {
-        let retain_lsn = if any_uninitialized {
-            None
-        } else {
-            min_checkpoint_lsn
-        };
-        if let Err(err) = deps
-            .journal
-            .gc_segments(retain_lsn, deps.max_journal_bytes)
-        {
-            deps.observer
-                .warn(&format!("dogpaddle: journal GC warning: {err}"));
-        }
-    }
+    reconcile_idle_or_gc(deps, &summary, remaining_after_drops, slot_fuse_tripped);
 }
 
 #[cfg(test)]

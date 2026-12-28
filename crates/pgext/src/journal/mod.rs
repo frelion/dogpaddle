@@ -102,6 +102,44 @@ pub struct FsJournalWriter {
 }
 
 impl FsJournalWriter {
+    fn recover_tail_segment(
+        path: &Path,
+        flushed_lsn: &mut Lsn,
+    ) -> Result<Option<(File, u64)>, String> {
+        let data = fs::read(path)
+            .map_err(|e| format!("failed to read tail segment '{}': {e}", path.display()))?;
+        let Ok((hdr, mut pos)) = SegmentHeader::decode(&data) else {
+            // Unreadable/empty tail header from crash during rotation: remove it.
+            let _ = fs::remove_file(path);
+            return Ok(None);
+        };
+        *flushed_lsn = (*flushed_lsn).max(hdr.first_lsn);
+        while let Ok((rec, consumed)) = JournalTxRecord::decode(&data[pos..]) {
+            *flushed_lsn = (*flushed_lsn).max(rec.commit_lsn);
+            pos += consumed;
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("failed to reopen '{}': {e}", path.display()))?;
+        if (pos as u64) < (data.len() as u64) {
+            pgrx::log!(
+                "dogpaddle[journal]: truncating torn tail of '{}' from {} to {} bytes",
+                path.display(),
+                data.len(),
+                pos
+            );
+            f.set_len(pos as u64)
+                .map_err(|e| format!("failed to truncate tail segment: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to fsync truncated segment: {e}"))?;
+        }
+        f.seek(SeekFrom::End(0))
+            .map_err(|e| format!("failed to seek tail segment: {e}"))?;
+        Ok(Some((f, pos as u64)))
+    }
+
     /// Open or create the journal directory and recover the tail segment by
     /// validating CRC32 frames and truncating any torn trailing write.
     pub fn open(dir: PathBuf, segment_bytes: u64) -> Result<Self, String> {
@@ -109,52 +147,13 @@ impl FsJournalWriter {
             .map_err(|e| format!("failed to create journal dir '{}': {e}", dir.display()))?;
         let segs = list_segments(&dir)?;
         let mut flushed_lsn = read_trimmed_lsn(&dir);
-        let mut current_file = None;
-        let mut current_size = 0u64;
-
-        if let Some(last) = segs.last() {
-            let data = fs::read(&last.path)
-                .map_err(|e| format!("failed to read tail segment '{}': {e}", last.path.display()))?;
-            match SegmentHeader::decode(&data) {
-                Ok((hdr, mut pos)) => {
-                    flushed_lsn = flushed_lsn.max(hdr.first_lsn);
-                    while pos < data.len() {
-                        match JournalTxRecord::decode(&data[pos..]) {
-                            Ok((rec, consumed)) => {
-                                flushed_lsn = flushed_lsn.max(rec.commit_lsn);
-                                pos += consumed;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let mut f = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&last.path)
-                        .map_err(|e| format!("failed to reopen '{}': {e}", last.path.display()))?;
-                    if (pos as u64) < (data.len() as u64) {
-                        pgrx::log!(
-                            "dogpaddle[journal]: truncating torn tail of '{}' from {} to {} bytes",
-                            last.path.display(),
-                            data.len(),
-                            pos
-                        );
-                        f.set_len(pos as u64)
-                            .map_err(|e| format!("failed to truncate tail segment: {e}"))?;
-                        f.sync_all()
-                            .map_err(|e| format!("failed to fsync truncated segment: {e}"))?;
-                    }
-                    f.seek(SeekFrom::End(0))
-                        .map_err(|e| format!("failed to seek tail segment: {e}"))?;
-                    current_file = Some(f);
-                    current_size = pos as u64;
-                }
-                Err(_) => {
-                    // Unreadable/empty tail header from crash during rotation: remove it.
-                    let _ = fs::remove_file(&last.path);
-                }
-            }
-        }
+        let (current_file, current_size) = match segs.last() {
+            Some(last) => match Self::recover_tail_segment(&last.path, &mut flushed_lsn)? {
+                Some((f, sz)) => (Some(f), sz),
+                None => (None, 0),
+            },
+            None => (None, 0),
+        };
 
         shmem::set_journal_flushed_lsn(flushed_lsn.0);
         Ok(Self {
@@ -266,24 +265,16 @@ impl FsJournalReader {
     ) -> usize {
         let mut pos = start_pos;
         while pos < data.len() && txs.len() < max_txs {
-            match JournalTxRecord::decode(&data[pos..]) {
-                Ok((rec, consumed)) => {
-                    pos += consumed;
-                    if rec.commit_lsn > after_lsn {
-                        txs.push(rec);
-                    } else {
-                        for raw in rec.payloads {
-                            if raw.first() == Some(&b'R') {
-                                relations.push(raw);
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Decoder may be mid-write at EOF; stop at last valid frame.
-                    break;
-                }
+            let Ok((rec, consumed)) = JournalTxRecord::decode(&data[pos..]) else {
+                // Decoder may be mid-write at EOF; stop at last valid frame.
+                break;
+            };
+            pos += consumed;
+            if rec.commit_lsn > after_lsn {
+                txs.push(rec);
+                continue;
             }
+            relations.extend(rec.payloads.into_iter().filter(|raw| raw.first() == Some(&b'R')));
         }
         pos
     }

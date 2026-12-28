@@ -11,6 +11,9 @@ pub mod pg_ast;
 pub mod repl;
 pub mod shmem;
 pub mod spi_tx;
+mod sql_ident;
+
+pub use sql_ident::{quote_ident, quote_qualified};
 
 use pgrx::prelude::*;
 

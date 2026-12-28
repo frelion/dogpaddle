@@ -15,11 +15,16 @@ import tempfile
 import time
 from pathlib import Path
 
-PG_BIN = Path(
-    os.environ.get("PG_BIN", "/home/antigravity/.pgrx/18.7/pgrx-install/bin")
+from harness import (
+    DBNAME,
+    PG_BIN,
+    psql as _psql,
+    run,
+    wait_for_catchup as _wait_for_catchup,
+    wait_for_pg as _wait_for_pg,
 )
+
 PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55433"))
-DBNAME = "postgres"
 
 REFERENCE_SQL = """
 SELECT
@@ -36,88 +41,16 @@ GROUP BY c.id, c.name, c.tier
 """
 
 
-def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, text=True, capture_output=True)
-
-
 def psql(sock_dir: str, sql: str, *, expect_error: bool = False) -> str:
-    cmd = [
-        str(PG_BIN / "psql"),
-        "-h",
-        sock_dir,
-        "-p",
-        str(PORT),
-        "-d",
-        DBNAME,
-        "-X",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-At",
-        "-F",
-        "|",
-        "-c",
-        sql,
-    ]
-    proc = subprocess.run(cmd, text=True, capture_output=True)
-    if expect_error:
-        if proc.returncode == 0:
-            raise AssertionError(
-                f"expected SQL error, but succeeded!\nSQL: {sql}\nOUT: {proc.stdout}"
-            )
-        return proc.stderr
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"psql failed (rc={proc.returncode}):\nSQL: {sql}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
-        )
-    return proc.stdout.strip()
+    return _psql(sock_dir, PORT, sql, expect_error=expect_error)
 
 
 def wait_for_pg(sock_dir: str, timeout: float = 20.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        proc = subprocess.run(
-            [str(PG_BIN / "pg_isready"), "-h", sock_dir, "-p", str(PORT), "-d", DBNAME],
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            try:
-                if psql(sock_dir, "SELECT 1") == "1":
-                    return
-            except RuntimeError:
-                pass
-        time.sleep(0.1)
-    raise TimeoutError("PostgreSQL did not become ready in time")
+    _wait_for_pg(sock_dir, PORT, timeout=timeout)
 
 
 def wait_for_catchup(sock_dir: str, view_name: str, target_lsn: str | None = None, timeout: float = 20.0) -> str:
-    if target_lsn is None:
-        target_lsn = psql(
-            sock_dir,
-            "SELECT pg_logical_emit_message(true, 'dogpaddle_barrier', '')::text",
-        )
-    deadline = time.monotonic() + timeout
-    last_state = ""
-    while time.monotonic() < deadline:
-        row = psql(
-            sock_dir,
-            f"SELECT status, COALESCE(applied_lsn::text, ''), COALESCE(last_error, ''), "
-            f"(applied_lsn IS NOT NULL AND applied_lsn >= '{target_lsn}'::pg_lsn)::text "
-            f"FROM dogpaddle.views WHERE view_name = '{view_name}'",
-        )
-        last_state = row
-        if row:
-            status, applied_lsn, last_error, caught_up = row.split("|", 3)
-            if status in ("error", "invalid"):
-                raise AssertionError(
-                    f"view '{view_name}' entered status={status}: {last_error}"
-                )
-            if status == "active" and caught_up in ("t", "true"):
-                return applied_lsn
-        time.sleep(0.05)
-    raise TimeoutError(
-        f"view '{view_name}' did not catch up to {target_lsn} (last={last_state})"
-    )
+    return _wait_for_catchup(sock_dir, PORT, view_name, target_lsn=target_lsn, timeout=timeout)[view_name]
 
 
 def assert_exact_multiset_match(sock_dir: str, label: str) -> None:
