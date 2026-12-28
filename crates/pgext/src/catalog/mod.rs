@@ -1,7 +1,6 @@
-//! Extension metadata catalog (`dogpaddle.views`, `dogpaddle.view_sources`),
-//! direct-write protection triggers, Event Trigger DDL invalidation fuse, and
-//! repository implementations for `dogpaddle-core` ports.
+//! Catalog schema, shared publication sync, DDL guards, Event Trigger fuse, and SPI repository.
 
+mod publication;
 mod repo;
 mod schema;
 

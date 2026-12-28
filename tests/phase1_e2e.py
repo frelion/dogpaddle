@@ -487,7 +487,7 @@ log_min_messages = log
         slot_cnt = int(
             psql(
                 sock_dir,
-                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_sales_summary'",
+                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'",
             )
         )
         assert slot_cnt == 0, f"expected slot dropped, found {slot_cnt}"

@@ -10,8 +10,6 @@ CREATE TABLE IF NOT EXISTS dogpaddle.views (
     view_name        TEXT NOT NULL UNIQUE,
     target_schema    TEXT NOT NULL,
     target_table     TEXT NOT NULL,
-    slot_name        TEXT NOT NULL,
-    publication_name TEXT NOT NULL,
     query_sql        TEXT NOT NULL,
     definition_json  JSONB NOT NULL,
     status           TEXT NOT NULL,

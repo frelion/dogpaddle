@@ -1,4 +1,4 @@
-//! Minimal PostgreSQL shared memory state (Phase 0 probe flags removed).
+//! PostgreSQL shared memory atomics for supervisor PID, catalog epoch, and journal watermark.
 
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 

@@ -55,8 +55,6 @@ pub struct ViewRecord {
     pub view_name: String,
     pub target_schema: String,
     pub target_table: String,
-    pub slot_name: String,
-    pub publication_name: String,
     pub plan: LogicalPlan,
     pub status: ViewStatus,
     pub applied_lsn: Option<Lsn>,

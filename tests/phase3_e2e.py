@@ -456,11 +456,12 @@ include = 'dogpaddle_test.conf'
             os.kill(decoder_pid, signal.SIGSTOP)
         try:
             if decoder_pid is not None:
-                for i in range(20):
+                for i in range(12):
                     oid = 500 + i
                     psql(
                         sock_dir,
-                        f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, repeat('W', 30000));",
+                        f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, "
+                        f"(SELECT string_agg(md5(g::text || '{oid}'), '') FROM generate_series(1, 400) g));",
                     )
 
             deadline = time.monotonic() + 20.0

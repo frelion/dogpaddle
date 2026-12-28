@@ -459,20 +459,29 @@ log_min_messages = log
         assert status == "invalid", f"expected st_join3 invalid after ALTER TABLE DROP COLUMN, got {status_row}"
         assert "DDL" in last_err and "refunds" in last_err, f"unexpected last_error: {last_err}"
 
-        # Wait for Supervisor BGW to stop st_join3's worker and release its replication slot
+        # Wait for Supervisor BGW to stop st_join3's worker while keeping the shared slot alive
+        # for the other 5 unrelated streaming tables.
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            slot_cnt = int(
+            worker_cnt = int(
                 psql(
                     sock_dir,
-                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_st_join3'",
+                    "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker'",
                 )
             )
-            if slot_cnt == 0:
+            if worker_cnt == 5:
                 break
             time.sleep(0.1)
         else:
-            raise AssertionError("invalidated view's replication slot was not released by Supervisor")
+            raise AssertionError("invalidated view worker was not stopped by Supervisor")
+
+        shared_slot_cnt = int(
+            psql(
+                sock_dir,
+                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'",
+            )
+        )
+        assert shared_slot_cnt == 1, f"expected shared slot to remain alive for unrelated views, got {shared_slot_cnt}"
 
         # Unrelated streaming tables must remain completely unaffected!
         unrelated_status = psql(

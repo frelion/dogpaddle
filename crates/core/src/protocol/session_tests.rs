@@ -27,8 +27,6 @@ fn sample_view(
         view_name: "v_test".to_string(),
         target_schema: "public".to_string(),
         target_table: "v_test".to_string(),
-        slot_name: "dogpaddle_slot_shared".to_string(),
-        publication_name: "dogpaddle_pub_shared".to_string(),
         plan: LogicalPlan {
             sources: vec![SourceTableSpec {
                 source_id: 0,

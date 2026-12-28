@@ -32,11 +32,10 @@ impl fmt::Display for Lsn {
     }
 }
 
-/// Watermark enforcing the invariant `checkpoint <= applied` at all times.
+/// Per-view watermark enforcing the invariant `checkpoint <= applied` at all times.
 ///
-/// The replication slot `confirmed_flush_lsn` MUST never be acked above
-/// [`Self::keepalive_ack`], guaranteeing that transactions in
-/// `(checkpoint, applied]` remain available for silent replay on crash recovery.
+/// Transactions in `(checkpoint, applied]` are silently replayed from the local
+/// Change Journal on warm crash recovery without re-applying to the target table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LsnWatermark {
     checkpoint: Lsn,
@@ -83,18 +82,6 @@ impl LsnWatermark {
     pub fn advance_checkpoint(&mut self) {
         self.checkpoint = self.applied;
     }
-
-    /// Safe `confirmed_flush_lsn` to report on a replication `Keepalive`.
-    ///
-    /// Advances past `checkpoint` ONLY when outside an open transaction AND
-    /// there are zero uncheckpointed commits (`applied == checkpoint`).
-    pub fn keepalive_ack(self, in_tx: bool, wal_end: Lsn) -> Lsn {
-        if !in_tx && self.applied == self.checkpoint {
-            self.checkpoint.max(wal_end)
-        } else {
-            self.checkpoint
-        }
-    }
 }
 
 #[cfg(test)]
@@ -108,15 +95,13 @@ mod tests {
         assert!(LsnWatermark::from_persisted(Lsn(20), Lsn(10)).is_err());
 
         let mut wm = LsnWatermark::new_aligned(Lsn(100));
-        assert_eq!(wm.keepalive_ack(false, Lsn(200)), Lsn(200));
-        assert_eq!(wm.keepalive_ack(true, Lsn(200)), Lsn(100));
-
+        assert!(!wm.has_uncheckpointed());
         wm.advance_applied(Lsn(150));
         assert!(wm.has_uncheckpointed());
-        // Must NEVER ack past checkpoint while uncheckpointed commits exist.
-        assert_eq!(wm.keepalive_ack(false, Lsn(200)), Lsn(100));
+        assert_eq!(wm.checkpoint(), Lsn(100));
+        assert_eq!(wm.applied(), Lsn(150));
         wm.advance_checkpoint();
         assert!(!wm.has_uncheckpointed());
-        assert_eq!(wm.keepalive_ack(false, Lsn(200)), Lsn(200));
+        assert_eq!(wm.checkpoint(), Lsn(150));
     }
 }

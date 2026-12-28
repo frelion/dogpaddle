@@ -4,7 +4,7 @@
 use dogpaddle_core::Uuid;
 use dogpaddle_core::plan::LogicalPlan;
 use dogpaddle_core::ports::{
-    PublicationAdmin, SupervisorCatalog, ViewCatalog, ViewRecord, ViewScheduleEntry, ViewStatus,
+    SupervisorCatalog, ViewCatalog, ViewRecord, ViewScheduleEntry, ViewStatus,
 };
 use dogpaddle_core::protocol::Lsn;
 use pgrx::datum::DatumWithOid;
@@ -17,7 +17,7 @@ use super::schema::{normalize_view_lookup, parse_qualified_name, quote_ident, qu
 
 /// Create a DBSP-backed streaming table from a supported SQL `SELECT` query.
 ///
-/// Never creates the logical replication slot inside the caller's XID-bearing
+/// Never creates a logical replication slot inside the caller's XID-bearing
 /// transaction (avoiding PG SnapBuild self-deadlock).
 pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<i64, String> {
     let (tgt_schema, tgt_table) = parse_qualified_name(target_name_raw)?;
@@ -30,9 +30,6 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
     let plan = compile_sql_to_plan(query_sql)?;
     let def_json = serde_json::to_string(&plan)
         .map_err(|e| format!("failed to serialize LogicalPlan: {e}"))?;
-
-    let slot_name = dogpaddle_core::ports::SHARED_SLOT_NAME;
-    let pub_name = dogpaddle_core::ports::SHARED_PUBLICATION_NAME;
 
     let target_q = quote_qualified(&tgt_schema, &tgt_table);
     let col_defs: Vec<String> = plan
@@ -68,18 +65,16 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
 
         let mut rows = client.update(
             "INSERT INTO dogpaddle.views (
-                view_name, target_schema, target_table, slot_name, publication_name,
+                view_name, target_schema, target_table,
                 query_sql, definition_json, status
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6)
              RETURNING view_id",
             Some(1),
             &[
                 DatumWithOid::from(view_name.as_str()),
                 DatumWithOid::from(tgt_schema.as_str()),
                 DatumWithOid::from(tgt_table.as_str()),
-                DatumWithOid::from(slot_name),
-                DatumWithOid::from(pub_name),
                 DatumWithOid::from(query_sql),
                 DatumWithOid::from(def_json.as_str()),
                 DatumWithOid::from(ViewStatus::Initializing.as_str()),
@@ -156,8 +151,8 @@ pub fn catalog_exists() -> Result<bool, spi::Error> {
 pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
     let raw = Spi::connect(|client| {
         let mut rows = client.select(
-            "SELECT view_id, view_name, target_schema, target_table, slot_name,
-                    publication_name, definition_json::text, status,
+            "SELECT view_id, view_name, target_schema, target_table,
+                    definition_json::text, status,
                     applied_lsn::text, checkpoint_lsn::text, checkpoint_uuid
              FROM dogpaddle.views
              WHERE view_id = $1",
@@ -174,11 +169,9 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
             row.get::<String>(4)?.unwrap(),
             row.get::<String>(5)?.unwrap(),
             row.get::<String>(6)?.unwrap(),
-            row.get::<String>(7)?.unwrap(),
-            row.get::<String>(8)?.unwrap(),
+            row.get::<String>(7)?,
+            row.get::<String>(8)?,
             row.get::<String>(9)?,
-            row.get::<String>(10)?,
-            row.get::<String>(11)?,
         )))
     })
     .map_err(|e| format!("failed to load view {view_id}: {e}"))?;
@@ -188,8 +181,6 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         view_name,
         target_schema,
         target_table,
-        slot_name,
-        publication_name,
         def_str,
         status_str,
         applied_lsn_str,
@@ -215,8 +206,6 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         view_name,
         target_schema,
         target_table,
-        slot_name,
-        publication_name,
         plan,
         status,
         applied_lsn,
@@ -428,105 +417,6 @@ impl SupervisorCatalog for PgCatalogRepo {
                     None,
                     &[DatumWithOid::from(entry.view_id)],
                 )?;
-                Ok::<_, spi::Error>(())
-            })
-            .map_err(|e| e.to_string())
-        })
-    }
-}
-
-impl PublicationAdmin for PgCatalogRepo {
-    fn ensure_shared_publication(
-        &self,
-        pub_name: &str,
-        tables: &[(String, String)],
-    ) -> Result<(), String> {
-        use std::collections::BTreeSet;
-        let pub_q = quote_ident(pub_name);
-        let desired: BTreeSet<(String, String)> = tables.iter().cloned().collect();
-
-        run_bgw_tx_fallible(|| {
-            let exists = Spi::connect(|client| {
-                let mut rows = client.select(
-                    "SELECT 1 FROM pg_publication WHERE pubname = $1",
-                    Some(1),
-                    &[DatumWithOid::from(pub_name)],
-                )?;
-                Ok::<_, spi::Error>(rows.next().is_some())
-            })
-            .map_err(|e| e.to_string())?;
-
-            if !exists {
-                let sql = if desired.is_empty() {
-                    format!("CREATE PUBLICATION {pub_q}")
-                } else {
-                    let list: Vec<String> = desired
-                        .iter()
-                        .map(|(s, t)| quote_qualified(s, t))
-                        .collect();
-                    format!("CREATE PUBLICATION {pub_q} FOR TABLE {}", list.join(", "))
-                };
-                return Spi::connect_mut(|client| {
-                    client.update(&sql, None, &[])?;
-                    Ok::<_, spi::Error>(())
-                })
-                .map_err(|e| e.to_string());
-            }
-
-            let current: BTreeSet<(String, String)> = Spi::connect(|client| {
-                let rows = client.select(
-                    "SELECT schemaname::text, tablename::text
-                     FROM pg_publication_tables
-                     WHERE pubname = $1",
-                    None,
-                    &[DatumWithOid::from(pub_name)],
-                )?;
-                let mut set = BTreeSet::new();
-                for row in rows {
-                    if let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) {
-                        set.insert((s, t));
-                    }
-                }
-                Ok::<_, spi::Error>(set)
-            })
-            .map_err(|e| e.to_string())?;
-
-            let to_add: Vec<String> = desired
-                .difference(&current)
-                .map(|(s, t)| quote_qualified(s, t))
-                .collect();
-            let to_drop: Vec<String> = current
-                .difference(&desired)
-                .map(|(s, t)| quote_qualified(s, t))
-                .collect();
-
-            if to_add.is_empty() && to_drop.is_empty() {
-                return Ok(());
-            }
-
-            Spi::connect_mut(|client| {
-                if !to_add.is_empty() {
-                    let sql = format!("ALTER PUBLICATION {pub_q} ADD TABLE {}", to_add.join(", "));
-                    client.update(&sql, None, &[])?;
-                }
-                if !to_drop.is_empty() {
-                    let sql = format!(
-                        "ALTER PUBLICATION {pub_q} DROP TABLE {}",
-                        to_drop.join(", ")
-                    );
-                    client.update(&sql, None, &[])?;
-                }
-                Ok::<_, spi::Error>(())
-            })
-            .map_err(|e| e.to_string())
-        })
-    }
-
-    fn drop_shared_publication(&self, pub_name: &str) -> Result<(), String> {
-        let pub_q = quote_ident(pub_name);
-        run_bgw_tx_fallible(|| {
-            Spi::connect_mut(|client| {
-                client.update(&format!("DROP PUBLICATION IF EXISTS {pub_q}"), None, &[])?;
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())
