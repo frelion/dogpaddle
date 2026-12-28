@@ -1157,11 +1157,25 @@ dependencies = [
 name = "dogpaddle"
 version = "0.1.0"
 dependencies = [
+ "dogpaddle-core",
  "dogpaddle-engine",
  "pgrx",
  "pgrx-tests",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dogpaddle-core"
+version = "0.1.0"
+dependencies = [
+ "feldera-size-of",
+ "num-bigint",
+ "num-traits",
+ "rkyv",
+ "serde",
+ "thiserror 2.0.26",
+ "uuid",
 ]
 
 [[package]]
@@ -1171,17 +1185,14 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "dbsp",
+ "dogpaddle-core",
  "feldera-macros",
  "feldera-size-of",
  "feldera-storage",
  "feldera-types",
  "libc",
- "num-bigint",
- "num-traits",
  "rand 0.8.8",
  "rkyv",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.26",
  "uuid",

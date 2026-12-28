@@ -1,16 +1,19 @@
 //! DogPaddle PostgreSQL 18 extension entrypoint.
 //!
-//! All PostgreSQL C APIs (`pgrx`, SPI, `libpq`, BGW latches, PG `Query` AST)
-//! live strictly in this crate and execute on PostgreSQL backend/BGW threads.
-//! All stateful DBSP incremental computation lives in `dogpaddle-engine` on
-//! isolated Rust threads.
+//! Architecture (strictly unidirectional, see `AGENTS.md`):
+//! - `kernel/`   — thin `unsafe` PG 18 / `libpq` / AST adapter cage
+//! - `frontend/` — safe Rust SQL validation and `PgQuery -> LogicalPlan` lowering
+//! - `catalog/`  — `dogpaddle.views` schema, DDL guards, Event Trigger fuse, repo
+//! - `sink/`     — target-table `DeltaSink` adapter (SPI)
+//! - `control/`  — Supervisor & View Worker BGW composition roots
 
-mod apply;
-mod bgw;
 mod catalog;
-mod planner;
-mod repl;
-mod shmem;
+mod control;
+mod frontend;
+mod kernel;
+mod sink;
+
+pub use control::{dogpaddle_supervisor_main, dogpaddle_view_worker_main};
 
 use pgrx::prelude::*;
 
@@ -25,8 +28,8 @@ pub extern "C-unwind" fn _PG_init() {
         return;
     }
 
-    shmem::init_shmem();
-    bgw::register_gucs_and_supervisor();
+    kernel::shmem::init_shmem();
+    kernel::config::register_gucs_and_supervisor();
 }
 
 /// Return the DogPaddle extension version.
@@ -35,35 +38,10 @@ fn dogpaddle_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Return the PID of the running DogPaddle supervisor BGW (`0` if not loaded
-/// via `shared_preload_libraries` or not running).
+/// Return the PID of the running DogPaddle supervisor BGW (`0` if not running).
 #[pg_extern]
 fn dogpaddle_supervisor_pid() -> i32 {
-    shmem::supervisor_pid()
-}
-
-/// Return whether the supervisor BGW passed its isolated-DBSP engine self-test.
-#[pg_extern]
-fn dogpaddle_engine_ready() -> bool {
-    shmem::engine_self_test_ok()
-}
-
-/// Return whether the supervisor BGW passed its `libpq` logical replication
-/// slot + exported snapshot probe.
-#[pg_extern]
-fn dogpaddle_repl_ready() -> bool {
-    shmem::repl_probe_ok()
-}
-
-/// Phase 0 diagnostic: connect via `libpq` (`replication=database`), execute
-/// `IDENTIFY_SYSTEM`, and create a temporary `pgoutput` logical slot with
-/// `SNAPSHOT 'export'`.
-#[pg_extern]
-fn dogpaddle_probe_replication(conninfo: &str, slot_name: &str) -> String {
-    match repl::probe_logical_slot(conninfo, slot_name) {
-        Ok(report) => report,
-        Err(err) => pgrx::error!("dogpaddle_probe_replication failed: {err}"),
-    }
+    kernel::shmem::supervisor_pid()
 }
 
 /// User-facing SQL API in the `dogpaddle` schema.
@@ -71,22 +49,12 @@ fn dogpaddle_probe_replication(conninfo: &str, slot_name: &str) -> String {
 mod dogpaddle {
     use pgrx::prelude::*;
 
-    use crate::{catalog, shmem};
+    use crate::catalog;
+    use crate::kernel::shmem;
 
     /// Create a DBSP-powered incremental streaming table from a PostgreSQL
     /// `SELECT` query (`WHERE`, multi-table `INNER`/`LEFT JOIN`, `GROUP BY`,
     /// `DISTINCT`, `UNION ALL`).
-    ///
-    /// Example:
-    /// ```sql
-    /// SELECT dogpaddle.create_streaming_table('sales_summary', $$
-    ///     SELECT c.id, c.name, COUNT(*) AS cnt, SUM(o.amount) AS total
-    ///     FROM customers c
-    ///     INNER JOIN orders o ON c.id = o.customer_id
-    ///     WHERE o.status = 'paid'
-    ///     GROUP BY c.id, c.name
-    /// $$);
-    /// ```
     #[pg_extern]
     fn create_streaming_table(table_name: &str, query_sql: &str) -> i64 {
         match catalog::create_streaming_table(table_name, query_sql) {
@@ -99,8 +67,8 @@ mod dogpaddle {
     }
 
     /// Drop a DogPaddle streaming table asynchronously (terminates its View
-    /// BGW, drops its logical replication slot, publication, target table, and
-    /// catalog rows).
+    /// BGW, drops its logical replication slot, publication, target table,
+    /// storage directory, and catalog rows).
     #[pg_extern]
     fn drop_streaming_table(table_name: &str) -> bool {
         match catalog::request_drop_view(table_name) {
@@ -143,13 +111,10 @@ mod tests {
     }
 
     #[pg_test]
-    fn test_phase0_supervisor_bgw_dbsp_and_repl_ready() {
+    fn test_supervisor_bgw_running() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if crate::dogpaddle_supervisor_pid() > 0
-                && crate::dogpaddle_engine_ready()
-                && crate::dogpaddle_repl_ready()
-            {
+            if crate::dogpaddle_supervisor_pid() > 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
@@ -158,14 +123,22 @@ mod tests {
             crate::dogpaddle_supervisor_pid() > 0,
             "expected dogpaddle supervisor BGW to be running"
         );
-        assert!(
-            crate::dogpaddle_engine_ready(),
-            "expected supervisor BGW isolated DBSP self-test to pass"
+    }
+
+    #[pg_test]
+    fn test_create_streaming_table_fail_closed_validation() {
+        Spi::run("CREATE TABLE public.dp_test_src (id BIGINT PRIMARY KEY, f FLOAT8)").unwrap();
+        let err = crate::catalog::create_streaming_table(
+            "dp_bad_float_agg",
+            "SELECT SUM(f) AS s FROM public.dp_test_src",
         );
-        assert!(
-            crate::dogpaddle_repl_ready(),
-            "expected supervisor BGW libpq logical replication + exported snapshot probe to pass"
+        assert!(err.is_err(), "expected float8 SUM to be rejected fail-closed");
+
+        let ok = crate::catalog::create_streaming_table(
+            "dp_good_cnt",
+            "SELECT id, COUNT(*) AS cnt FROM public.dp_test_src GROUP BY id",
         );
+        assert!(ok.is_ok(), "expected valid query to succeed: {ok:?}");
     }
 }
 

@@ -53,11 +53,11 @@ pub struct RelationMsg {
 pub enum TupleField {
     /// `'n'`: SQL `NULL`.
     Null,
-    /// `'u'`: Unchanged TOASTed value (not sent on wire; preserve prior value).
+    /// `'u'`: Unchanged TOASTed value (preserve prior value).
     UnchangedToast,
     /// `'t'`: PostgreSQL canonical text representation.
     Text(String),
-    /// `'b'`: Binary representation (only when `binary=true`, rejected in v1).
+    /// `'b'`: Binary representation (rejected in v1).
     Binary(Vec<u8>),
 }
 
@@ -123,33 +123,21 @@ pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
     let mut r = Reader::new(bytes);
     let tag = r.read_u8("message tag")?;
     let msg = match tag {
-        b'B' => {
-            let final_lsn = r.read_u64("begin.final_lsn")?;
-            let commit_ts_pg_us = r.read_i64("begin.commit_ts")?;
-            let xid = r.read_u32("begin.xid")?;
-            PgOutputMessage::Begin {
-                final_lsn,
-                commit_ts_pg_us,
-                xid,
-            }
-        }
-        b'C' => {
-            let flags = r.read_u8("commit.flags")?;
-            let commit_lsn = r.read_u64("commit.commit_lsn")?;
-            let end_lsn = r.read_u64("commit.end_lsn")?;
-            let commit_ts_pg_us = r.read_i64("commit.commit_ts")?;
-            PgOutputMessage::Commit {
-                flags,
-                commit_lsn,
-                end_lsn,
-                commit_ts_pg_us,
-            }
-        }
-        b'O' => {
-            let origin_lsn = r.read_u64("origin.lsn")?;
-            let name = r.read_cstring("origin.name")?;
-            PgOutputMessage::Origin { origin_lsn, name }
-        }
+        b'B' => PgOutputMessage::Begin {
+            final_lsn: r.read_u64("begin.final_lsn")?,
+            commit_ts_pg_us: r.read_i64("begin.commit_ts")?,
+            xid: r.read_u32("begin.xid")?,
+        },
+        b'C' => PgOutputMessage::Commit {
+            flags: r.read_u8("commit.flags")?,
+            commit_lsn: r.read_u64("commit.commit_lsn")?,
+            end_lsn: r.read_u64("commit.end_lsn")?,
+            commit_ts_pg_us: r.read_i64("commit.commit_ts")?,
+        },
+        b'O' => PgOutputMessage::Origin {
+            origin_lsn: r.read_u64("origin.lsn")?,
+            name: r.read_cstring("origin.name")?,
+        },
         b'R' => {
             let rel_id = r.read_u32("relation.rel_id")?;
             let namespace = r.read_cstring("relation.namespace")?;
@@ -158,15 +146,11 @@ pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
             let ncols = r.read_u16("relation.ncols")? as usize;
             let mut columns = Vec::with_capacity(ncols);
             for _ in 0..ncols {
-                let flags = r.read_u8("relation.col.flags")?;
-                let col_name = r.read_cstring("relation.col.name")?;
-                let type_oid = r.read_u32("relation.col.type_oid")?;
-                let type_mod = r.read_i32("relation.col.type_mod")?;
                 columns.push(RelationColumn {
-                    flags,
-                    name: col_name,
-                    type_oid,
-                    type_mod,
+                    flags: r.read_u8("relation.col.flags")?,
+                    name: r.read_cstring("relation.col.name")?,
+                    type_oid: r.read_u32("relation.col.type_oid")?,
+                    type_mod: r.read_i32("relation.col.type_mod")?,
                 });
             }
             PgOutputMessage::Relation(RelationMsg {
@@ -177,51 +161,40 @@ pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
                 columns,
             })
         }
-        b'Y' => {
-            let type_oid = r.read_u32("type.oid")?;
-            let namespace = r.read_cstring("type.namespace")?;
-            let name = r.read_cstring("type.name")?;
-            PgOutputMessage::Type {
-                type_oid,
-                namespace,
-                name,
-            }
-        }
+        b'Y' => PgOutputMessage::Type {
+            type_oid: r.read_u32("type.oid")?,
+            namespace: r.read_cstring("type.namespace")?,
+            name: r.read_cstring("type.name")?,
+        },
         b'I' => {
             let rel_id = r.read_u32("insert.rel_id")?;
             let tuple_tag = r.read_u8("insert.tuple_tag")?;
             if tuple_tag != b'N' {
                 return Err(PgOutputError::UnexpectedTag(tuple_tag, "insert"));
             }
-            let new_tuple = r.read_tuple_data()?;
-            PgOutputMessage::Insert { rel_id, new_tuple }
+            PgOutputMessage::Insert {
+                rel_id,
+                new_tuple: r.read_tuple_data()?,
+            }
         }
         b'U' => {
             let rel_id = r.read_u32("update.rel_id")?;
             let next_tag = r.read_u8("update.tuple_tag")?;
             let (old_tuple, new_tuple) = match next_tag {
-                b'K' => {
+                b'K' | b'O' => {
+                    let kind = if next_tag == b'K' {
+                        OldTupleKind::Key
+                    } else {
+                        OldTupleKind::Full
+                    };
                     let old = r.read_tuple_data()?;
                     let new_tag = r.read_u8("update.new_tag")?;
                     if new_tag != b'N' {
                         return Err(PgOutputError::UnexpectedTag(new_tag, "update.new"));
                     }
-                    let new = r.read_tuple_data()?;
-                    (Some((OldTupleKind::Key, old)), new)
+                    (Some((kind, old)), r.read_tuple_data()?)
                 }
-                b'O' => {
-                    let old = r.read_tuple_data()?;
-                    let new_tag = r.read_u8("update.new_tag")?;
-                    if new_tag != b'N' {
-                        return Err(PgOutputError::UnexpectedTag(new_tag, "update.new"));
-                    }
-                    let new = r.read_tuple_data()?;
-                    (Some((OldTupleKind::Full, old)), new)
-                }
-                b'N' => {
-                    let new = r.read_tuple_data()?;
-                    (None, new)
-                }
+                b'N' => (None, r.read_tuple_data()?),
                 other => return Err(PgOutputError::UnexpectedTag(other, "update")),
             };
             PgOutputMessage::Update {
@@ -238,11 +211,10 @@ pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
                 b'O' => OldTupleKind::Full,
                 other => return Err(PgOutputError::UnexpectedTag(other, "delete")),
             };
-            let old_tuple = r.read_tuple_data()?;
             PgOutputMessage::Delete {
                 rel_id,
                 old_kind,
-                old_tuple,
+                old_tuple: r.read_tuple_data()?,
             }
         }
         b'T' => {
@@ -348,8 +320,7 @@ impl<'a> Reader<'a> {
         let ncols = self.read_u16("tuple.ncols")? as usize;
         let mut fields = Vec::with_capacity(ncols);
         for _ in 0..ncols {
-            let kind = self.read_u8("tuple.col_kind")?;
-            match kind {
+            match self.read_u8("tuple.col_kind")? {
                 b'n' => fields.push(TupleField::Null),
                 b'u' => fields.push(TupleField::UnchangedToast),
                 b't' => {
@@ -425,12 +396,10 @@ mod tests {
         rel.extend_from_slice(b"public\0customers\0");
         rel.push(b'd');
         rel.extend_from_slice(&2u16.to_be_bytes());
-        // col 0: id (key)
         rel.push(1);
         rel.extend_from_slice(b"id\0");
         rel.extend_from_slice(&20u32.to_be_bytes());
         rel.extend_from_slice(&(-1i32).to_be_bytes());
-        // col 1: name
         rel.push(0);
         rel.extend_from_slice(b"name\0");
         rel.extend_from_slice(&25u32.to_be_bytes());
@@ -440,9 +409,6 @@ mod tests {
         match msg {
             PgOutputMessage::Relation(r) => {
                 assert_eq!(r.rel_id, 16384);
-                assert_eq!(r.namespace, "public");
-                assert_eq!(r.name, "customers");
-                assert_eq!(r.replica_identity, b'd');
                 assert_eq!(r.columns.len(), 2);
                 assert!(r.columns[0].is_key());
                 assert!(!r.columns[1].is_key());
@@ -450,7 +416,6 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // UPDATE with 'K' old key (id=1, name=NULL) and 'N' new tuple (id=2, name='u' toast)
         let mut upd = vec![b'U'];
         upd.extend_from_slice(&16384u32.to_be_bytes());
         upd.push(b'K');

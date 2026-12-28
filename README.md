@@ -4,22 +4,20 @@
 
 核心底线是**绝对数据正确性**：任意已提交位点 `applied_lsn` 下的增量物化结果，必须与该位点原生 SQL 全量重算的多重集结果完全一致。
 
-详细架构与设计细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+工程准则见 [`AGENTS.md`](AGENTS.md)，详细架构设计见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 ## 核心能力
 
 - **纯血 DBSP 增量计算**：所有多表 `INNER/LEFT JOIN`、`WHERE`、`GROUP BY` / 全局聚合（`COUNT(*)`、`COUNT/SUM/AVG/MIN/MAX`、`COUNT/SUM/AVG DISTINCT`）、`DISTINCT`、`UNION ALL` 与撤销全部在 `dbsp` 内完成，不做 Delta SQL 改写。
-- **编译期强制线程隔离**：`crates/engine`（`dogpaddle-engine`）零 `pgrx` 依赖；DBSP 运行在屏蔽全部 POSIX 信号的独立 Rust 线程中，与 PG BGW 主线程仅通过有界通道通信，panic 绝不跨 FFI 边界。
-- **生产级持久化与自保护（Phase 3）**：
-  - **DBSP 磁盘溢写与内存软上限**：通过 `dogpaddle.storage_dir`、`dogpaddle.min_spill_bytes`、`dogpaddle.max_rss_mb` 防止大状态 OOM 炸库。
-  - **两阶段 Checkpoint 与静默重放热恢复**：严格维护 `slot.confirmed_flush_lsn <= checkpoint_lsn <= applied_lsn` 不变量；崩溃或重启后从本地 Checkpoint 热恢复并静默重放 `(checkpoint_lsn, applied_lsn]` 区间内的 WAL（不重复写 PG 目标表），仅当 Checkpoint 缺失或损坏时自动降级为冷启动快照重同步。
-  - **WAL 复制槽积压熔断**：Supervisor BGW 实时监控 `pg_replication_slots` 积压，超过 `dogpaddle.max_slot_lag_kb` 立即熔断视图、停 Worker 并删槽释放 WAL 磁盘占用。
-  - **防误操作与 DDL 熔断**：目标表默认禁止直接 DML/`TRUNCATE`；源表发生 `ALTER`/`DROP` 时由 Event Trigger 自动将关联视图标记为 `invalid` 并释放复制槽。
-
-## 项目结构
-
-- `crates/engine` (`dogpaddle-engine`)：纯 Rust DBSP 计算运行时（零 `pgrx` 依赖），包含动态 `Value`/`Row`/精确 `PgNumeric`、`pgoutput` 二进制解码、`LogicalPlan` 与表达式求值器、动态 DBSP 电路构建器、磁盘溢写与两阶段 Checkpoint/GC。
-- `crates/pgext` (`dogpaddle`)：PostgreSQL 18 `pgrx` 扩展，负责复用 PG `Query` 树解析翻译、`libpq` 逻辑复制消费、Supervisor/View BGW 调度、SPI 原子落盘、目标表防直写与 Event Trigger DDL 熔断。
+- **三层正交架构 & 依赖倒置**：
+  - `crates/core`（`dogpaddle-core`）：零 PG、零 DBSP 依赖的内核（类型、IR、求值、`pgoutput` 解码与映射、抽象 Port、`LsnWatermark`、Sans-I/O 视图同步与 Supervisor 状态机）。
+  - `crates/engine`（`dogpaddle-engine`）：只依赖 `core` + `dbsp`（零拷贝 `DbspRow` 桥接、按算子拆分的电路编译器、信号屏蔽隔离线程、Spill / 两阶段 Checkpoint / GC）。
+  - `crates/pgext`（`dogpaddle`）：唯一依赖 `pgrx` / `libpq` 的外层适配与组合根（`kernel/` 薄 `unsafe` 笼子、`frontend/` 纯安全 Rust 校验翻译、`catalog/` 目录与 DDL 熔断、`sink/` 写回适配器、`control/` BGW 装配）。
+- **生产级持久化与自保护**：
+  - **DBSP 磁盘溢写与内存软上限**：`dogpaddle.storage_dir`、`dogpaddle.min_spill_bytes`、`dogpaddle.max_rss_mb`。
+  - **两阶段 Checkpoint 与静默重放热恢复**：严格维护 `slot.confirmed_flush_lsn <= checkpoint_lsn <= applied_lsn`；重启或 `kill -9` 后热恢复并静默重放 `(checkpoint_lsn, applied_lsn]`（不重复写 PG 目标表）；Checkpoint 缺失或损坏时自动降级冷启动重同步。
+  - **WAL 复制槽积压熔断**：Supervisor BGW 实时监控 `pg_replication_slots`，超 `dogpaddle.max_slot_lag_kb` 立即置 `error`、停 Worker 并删槽。
+  - **防误操作与 DDL 熔断**：目标表默认阻断直接 DML/`TRUNCATE`；源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid` 并释放复制槽与磁盘目录。
 
 ## SQL 使用示例
 
@@ -67,18 +65,18 @@ SELECT dogpaddle.drop_streaming_table('sales_summary');
 需要：Rust >= 1.99.1、`cargo-pgrx = 0.20.1`、PostgreSQL 18、`libpq-dev`。
 
 ```bash
-# 1. 纯 Rust 引擎单测（信号隔离、动态行/PgNumeric、LEFT JOIN/聚合差分、溢写与静默重放恢复）
-cargo test -p dogpaddle-engine
+# 1. 静态检查（零警告红线）
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. PG 18 扩展集成测试
+# 2. 纯 Rust 单测（core 语义/协议/状态机故障注入 + engine DBSP 差分与 Checkpoint）
+cargo test --workspace --exclude dogpaddle
+
+# 3. PG 18 扩展集成测试
 cargo pgrx test pg18
 
-# 3. 安装扩展并运行真实 PG 18 全套端到端差分对账 + DDL 熔断 + 崩溃热恢复 + WAL 积压熔断测试
+# 4. 重新安装非测试版扩展并跑全部真实 PG 18 E2E 对账、崩溃热恢复与 WAL 熔断测试
 cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
 python3 tests/phase1_e2e.py
 python3 tests/phase2_e2e.py
 python3 tests/phase3_e2e.py
-
-# 4. 静态检查
-cargo clippy --workspace --all-targets -- -D warnings
 ```

@@ -1,0 +1,45 @@
+//! PostgreSQL BGW latch, socket wait, and `SIGHUP` config reload wrappers.
+
+use std::ffi::c_int;
+
+use pgrx::bgworkers::BackgroundWorker;
+use pgrx::prelude::*;
+
+/// Reload `postgresql.conf` GUCs if `SIGHUP` was received since last check.
+pub fn process_sighup_if_received() {
+    if BackgroundWorker::sighup_received() {
+        // SAFETY: called strictly on the BGW main thread outside any transaction.
+        unsafe {
+            pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP);
+        }
+    }
+}
+
+/// Sleep on PostgreSQL's `MyLatch` OR readable data on `sock_fd`.
+/// Returns `false` if `SIGTERM` or postmaster death was received.
+pub fn wait_latch_or_socket(sock_fd: c_int, timeout_ms: i64) -> bool {
+    let wake_events = (pg_sys::WL_LATCH_SET
+        | pg_sys::WL_SOCKET_READABLE
+        | pg_sys::WL_TIMEOUT
+        | pg_sys::WL_POSTMASTER_DEATH) as c_int;
+    // SAFETY: called strictly on the BGW main thread with a live socket fd.
+    let rc = unsafe {
+        let rc = pg_sys::WaitLatchOrSocket(
+            pg_sys::MyLatch,
+            wake_events,
+            sock_fd,
+            timeout_ms as std::ffi::c_long,
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+        pg_sys::ResetLatch(pg_sys::MyLatch);
+        rc
+    };
+    let postmaster_died = (rc & (pg_sys::WL_POSTMASTER_DEATH as c_int)) != 0;
+    !BackgroundWorker::sigterm_received() && !postmaster_died
+}
+
+/// Current PG backend PID (`MyProcPid`).
+pub fn my_proc_pid() -> i32 {
+    // SAFETY: `MyProcPid` is initialized for every PG backend/BGW process.
+    unsafe { pg_sys::MyProcPid }
+}

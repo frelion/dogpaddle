@@ -1,13 +1,19 @@
-//! Safe wrapper over `libpq` for PostgreSQL 18 logical replication streaming
-//! (`COPY_BOTH`) and read-only exported snapshot scanning.
-//!
-//! All functions in this module MUST execute on a PostgreSQL backend/BGW main
-//! thread. Raw `PGconn` / `PGresult` pointers never cross threads and are
-//! protected by RAII `Drop` guards.
+//! Safe `libpq` adapter implementing `WalClient`, `WalClientFactory`,
+//! `SlotAdmin`, and `SnapshotScanner` ports from `dogpaddle-core`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use dogpaddle_core::plan::{LogicalPlan, SourceMutation};
+use dogpaddle_core::ports::{
+    SlotAdmin, SlotSnapshot, SnapshotScanner, WalClient, WalClientFactory, WalEvent,
+};
+use dogpaddle_core::protocol::Lsn;
+use dogpaddle_core::types::{Row, Value};
+
+use super::latch::wait_latch_or_socket;
+use crate::catalog::{quote_ident, quote_qualified};
 
 #[repr(C)]
 struct PGconn {
@@ -19,13 +25,10 @@ struct PGresult {
     _private: [u8; 0],
 }
 
-// Stable libpq ConnStatusType / ExecStatusType constants.
 const CONNECTION_OK: c_int = 0;
 const PGRES_COMMAND_OK: c_int = 1;
 const PGRES_TUPLES_OK: c_int = 2;
 const PGRES_COPY_BOTH: c_int = 8;
-
-/// Microseconds between Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
 const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
 
 unsafe extern "C" {
@@ -49,7 +52,7 @@ unsafe extern "C" {
     fn PQfreemem(ptr: *mut c_void);
 }
 
-/// Owned `libpq` connection handle.
+/// Owned `libpq` connection handle (BGW main thread only).
 pub struct PgConn {
     raw: NonNull<PGconn>,
 }
@@ -84,32 +87,6 @@ impl Drop for PqMemGuard {
     }
 }
 
-/// Result of `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSHOT 'export')`.
-#[derive(Debug, Clone)]
-pub struct SlotSnapshot {
-    pub slot_name: String,
-    pub consistent_point: u64,
-    pub snapshot_name: String,
-}
-
-/// Decoded outer COPY_BOTH replication protocol message.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub enum CopyMessage {
-    XLogData {
-        wal_start: u64,
-        wal_end: u64,
-        send_time_pg_us: i64,
-        payload: Vec<u8>,
-    },
-    Keepalive {
-        wal_end: u64,
-        send_time_pg_us: i64,
-        reply_requested: bool,
-    },
-    CopyEnded,
-}
-
 impl PgConn {
     pub fn connect(conninfo: &str) -> Result<Self, String> {
         let c_info =
@@ -119,8 +96,7 @@ impl PgConn {
         let raw = NonNull::new(ptr).ok_or_else(|| "PQconnectdb returned NULL (OOM)".to_string())?;
         let conn = Self { raw };
         // SAFETY: `conn.raw` is valid.
-        let status = unsafe { PQstatus(conn.raw.as_ptr()) };
-        if status != CONNECTION_OK {
+        if unsafe { PQstatus(conn.raw.as_ptr()) } != CONNECTION_OK {
             return Err(format!("libpq connect failed: {}", conn.error_message()));
         }
         Ok(conn)
@@ -131,12 +107,13 @@ impl PgConn {
         unsafe { PQsocket(self.raw.as_ptr()) }
     }
 
-    pub fn error_message(&self) -> String {
+    fn error_message(&self) -> String {
         // SAFETY: `self.raw` is valid.
         let ptr = unsafe { PQerrorMessage(self.raw.as_ptr()) };
         if ptr.is_null() {
             return String::new();
         }
+        // SAFETY: `libpq` guarantees `PQerrorMessage` returns a NUL-terminated string.
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .trim()
@@ -162,6 +139,7 @@ impl PgConn {
         if ptr.is_null() {
             self.error_message()
         } else {
+            // SAFETY: `libpq` returns a NUL-terminated string for `res`.
             unsafe { CStr::from_ptr(ptr) }
                 .to_string_lossy()
                 .trim()
@@ -180,11 +158,9 @@ impl PgConn {
         Ok(res)
     }
 
-    /// Drop a logical replication slot if it exists (ignores "does not exist").
-    pub fn drop_slot_if_exists(&self, slot_name: &str) -> Result<(), String> {
+    pub fn drop_slot_if_exists_impl(&self, slot_name: &str) -> Result<(), String> {
         validate_ident_simple(slot_name, "slot_name")?;
-        let cmd = format!("DROP_REPLICATION_SLOT {slot_name} WAIT");
-        let (status, res) = self.exec_raw(&cmd)?;
+        let (status, res) = self.exec_raw(&format!("DROP_REPLICATION_SLOT {slot_name} WAIT"))?;
         if status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK {
             return Ok(());
         }
@@ -194,15 +170,17 @@ impl PgConn {
         }
         Err(format!("DROP_REPLICATION_SLOT {slot_name} failed: {err}"))
     }
+}
 
-    /// Create a persistent logical replication slot using `pgoutput` with
-    /// `SNAPSHOT 'export'` so another read-only connection can scan source
-    /// tables at the exact `consistent_point` LSN.
-    pub fn create_slot_export_snapshot(&self, slot_name: &str) -> Result<SlotSnapshot, String> {
+impl WalClient for PgConn {
+    fn drop_slot_if_exists(&self, slot_name: &str) -> Result<(), String> {
+        self.drop_slot_if_exists_impl(slot_name)
+    }
+
+    fn create_slot_export_snapshot(&self, slot_name: &str) -> Result<SlotSnapshot, String> {
         validate_ident_simple(slot_name, "slot_name")?;
-        let cmd = format!(
-            "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput (SNAPSHOT 'export')"
-        );
+        let cmd =
+            format!("CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput (SNAPSHOT 'export')");
         let res = self.exec_ok(&cmd)?;
         let returned_slot = res.get_str(0, 0).unwrap_or_default();
         let consistent_point_str = res.get_str(0, 1).unwrap_or_default();
@@ -212,26 +190,23 @@ impl PgConn {
                 "CREATE_REPLICATION_SLOT returned empty consistent_point='{consistent_point_str}' or snapshot='{snapshot_name}'"
             ));
         }
-        let consistent_point = parse_lsn(&consistent_point_str)?;
         Ok(SlotSnapshot {
             slot_name: returned_slot,
-            consistent_point,
+            consistent_point: Lsn::parse(&consistent_point_str)?,
             snapshot_name,
         })
     }
 
-    /// Enter `COPY_BOTH` logical streaming mode starting at `start_lsn`.
-    pub fn start_replication(
+    fn start_replication(
         &self,
         slot_name: &str,
-        start_lsn: u64,
+        start_lsn: Lsn,
         publication_name: &str,
     ) -> Result<(), String> {
         validate_ident_simple(slot_name, "slot_name")?;
         validate_ident_simple(publication_name, "publication_name")?;
-        let lsn_str = format_lsn(start_lsn);
         let cmd = format!(
-            "START_REPLICATION SLOT {slot_name} LOGICAL {lsn_str} (proto_version '1', publication_names '{publication_name}', messages 'true')"
+            "START_REPLICATION SLOT {slot_name} LOGICAL {start_lsn} (proto_version '1', publication_names '{publication_name}', messages 'true')"
         );
         let (status, res) = self.exec_raw(&cmd)?;
         if status != PGRES_COPY_BOTH {
@@ -243,84 +218,47 @@ impl PgConn {
         Ok(())
     }
 
-    /// Consume available bytes from the socket and poll one non-blocking
-    /// `COPY_BOTH` replication message. Returns `Ok(None)` when no complete
-    /// message is currently buffered.
-    pub fn poll_copy_message(&self) -> Result<Option<CopyMessage>, String> {
+    fn poll_event(&self) -> Result<Option<WalEvent>, String> {
         // SAFETY: `self.raw` is valid.
         if unsafe { PQconsumeInput(self.raw.as_ptr()) } == 0 {
             return Err(format!("PQconsumeInput failed: {}", self.error_message()));
         }
-
         let mut buf: *mut c_char = std::ptr::null_mut();
         // SAFETY: `self.raw` is valid and in COPY_BOTH mode.
         let n = unsafe { PQgetCopyData(self.raw.as_ptr(), &mut buf, 1) };
         let _guard = PqMemGuard(buf.cast::<c_void>());
-
         if n == 0 {
             return Ok(None);
         }
         if n == -1 {
-            return Ok(Some(CopyMessage::CopyEnded));
+            return Ok(Some(WalEvent::CopyEnded));
         }
         if n < -1 {
             return Err(format!("PQgetCopyData failed: {}", self.error_message()));
         }
-
         // SAFETY: `n > 0` guarantees `buf` points to `n` readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), n as usize) };
-        if bytes.is_empty() {
-            return Err("received empty COPY_BOTH message".to_string());
-        }
-
-        match bytes[0] {
-            b'w' => {
-                if bytes.len() < 25 {
-                    return Err(format!(
-                        "truncated XLogData message (len={})",
-                        bytes.len()
-                    ));
-                }
-                let wal_start = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
-                let wal_end = u64::from_be_bytes(bytes[9..17].try_into().unwrap());
-                let send_time_pg_us = i64::from_be_bytes(bytes[17..25].try_into().unwrap());
-                let payload = bytes[25..].to_vec();
-                Ok(Some(CopyMessage::XLogData {
-                    wal_start,
-                    wal_end,
-                    send_time_pg_us,
-                    payload,
-                }))
-            }
-            b'k' => {
-                if bytes.len() < 18 {
-                    return Err(format!(
-                        "truncated Keepalive message (len={})",
-                        bytes.len()
-                    ));
-                }
-                let wal_end = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
-                let send_time_pg_us = i64::from_be_bytes(bytes[9..17].try_into().unwrap());
-                let reply_requested = bytes[17] != 0;
-                Ok(Some(CopyMessage::Keepalive {
-                    wal_end,
-                    send_time_pg_us,
-                    reply_requested,
-                }))
-            }
-            other => Err(format!("unexpected COPY_BOTH message tag 0x{other:02x}")),
+        match bytes.first().copied() {
+            Some(b'w') if bytes.len() >= 25 => Ok(Some(WalEvent::XLogData(bytes[25..].to_vec()))),
+            Some(b'k') if bytes.len() >= 18 => Ok(Some(WalEvent::Keepalive {
+                wal_end: Lsn(u64::from_be_bytes(bytes[1..9].try_into().unwrap())),
+                reply_requested: bytes[17] != 0,
+            })),
+            Some(other) => Err(format!(
+                "unexpected or truncated COPY_BOTH message (tag=0x{other:02x}, len={})",
+                bytes.len()
+            )),
+            None => Err("received empty COPY_BOTH message".to_string()),
         }
     }
 
-    /// Send a Standby Status Update (`'r'`) confirming `applied_lsn`.
-    /// MUST ONLY be called *after* `applied_lsn` is durably committed in PG.
-    pub fn send_standby_status(&self, applied_lsn: u64, request_reply: bool) -> Result<(), String> {
+    fn send_standby_status(&self, flushed_lsn: Lsn, request_reply: bool) -> Result<(), String> {
         let mut msg = [0u8; 34];
         msg[0] = b'r';
-        let lsn_be = applied_lsn.to_be_bytes();
-        msg[1..9].copy_from_slice(&lsn_be); // write_lsn
-        msg[9..17].copy_from_slice(&lsn_be); // flush_lsn
-        msg[17..25].copy_from_slice(&lsn_be); // apply_lsn
+        let lsn_be = flushed_lsn.as_u64().to_be_bytes();
+        msg[1..9].copy_from_slice(&lsn_be);
+        msg[9..17].copy_from_slice(&lsn_be);
+        msg[17..25].copy_from_slice(&lsn_be);
         msg[25..33].copy_from_slice(&current_pg_timestamp_us().to_be_bytes());
         msg[33] = u8::from(request_reply);
 
@@ -335,16 +273,18 @@ impl PgConn {
         if rc != 1 {
             return Err(format!("PQputCopyData failed: {}", self.error_message()));
         }
-
         loop {
             // SAFETY: `self.raw` is valid.
-            let flush = unsafe { PQflush(self.raw.as_ptr()) };
-            match flush {
+            match unsafe { PQflush(self.raw.as_ptr()) } {
                 0 => return Ok(()),
                 1 => std::thread::yield_now(),
                 _ => return Err(format!("PQflush failed: {}", self.error_message())),
             }
         }
+    }
+
+    fn wait_readable_or_shutdown(&self, timeout_ms: i64) -> bool {
+        wait_latch_or_socket(self.socket_fd(), timeout_ms)
     }
 }
 
@@ -370,29 +310,105 @@ impl PgRes {
             }
             let ptr = PQgetvalue(self.raw.as_ptr(), row, col);
             if ptr.is_null() {
-                return None;
+                None
+            } else {
+                Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
             }
-            Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
         }
     }
 }
 
-/// Parse PostgreSQL `X/Y` LSN text into a 64-bit integer.
-pub fn parse_lsn(s: &str) -> Result<u64, String> {
-    let (hi_str, lo_str) = s
-        .trim()
-        .split_once('/')
-        .ok_or_else(|| format!("invalid LSN '{s}': missing '/'"))?;
-    let hi = u32::from_str_radix(hi_str, 16)
-        .map_err(|e| format!("invalid LSN high part '{hi_str}': {e}"))?;
-    let lo = u32::from_str_radix(lo_str, 16)
-        .map_err(|e| format!("invalid LSN low part '{lo_str}': {e}"))?;
-    Ok(((hi as u64) << 32) | (lo as u64))
+/// Factory opening `libpq` logical replication connections.
+pub struct LibpqWalFactory {
+    pub repl_conninfo: String,
 }
 
-/// Format a 64-bit LSN into PostgreSQL `X/Y` hex format.
-pub fn format_lsn(lsn: u64) -> String {
-    format!("{:X}/{:X}", (lsn >> 32) as u32, lsn as u32)
+impl WalClientFactory for LibpqWalFactory {
+    type Client = PgConn;
+
+    fn connect(&self) -> Result<Self::Client, String> {
+        PgConn::connect(&self.repl_conninfo)
+    }
+}
+
+impl SlotAdmin for LibpqWalFactory {
+    fn drop_slot_if_exists(&self, slot_name: &str) -> Result<(), String> {
+        let conn = PgConn::connect(&self.repl_conninfo)?;
+        conn.drop_slot_if_exists_impl(slot_name)
+    }
+}
+
+/// Read-only `libpq` snapshot scanner aligned to a replication slot's exported snapshot.
+pub struct LibpqSnapshotScanner {
+    pub sql_conninfo: String,
+}
+
+impl SnapshotScanner for LibpqSnapshotScanner {
+    fn scan_snapshot(
+        &self,
+        snapshot_name: &str,
+        plan: &LogicalPlan,
+    ) -> Result<Vec<(usize, SourceMutation)>, String> {
+        if snapshot_name.is_empty()
+            || !snapshot_name
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err(format!("invalid exported snapshot name '{snapshot_name}'"));
+        }
+
+        let conn = PgConn::connect(&self.sql_conninfo)?;
+        conn.exec_ok("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+        conn.exec_ok(&format!("SET TRANSACTION SNAPSHOT '{snapshot_name}'"))?;
+
+        let mut mutations = Vec::new();
+        for src in &plan.sources {
+            let tbl_q = quote_qualified(&src.schema, &src.table);
+            let select_cols: Vec<String> = src
+                .columns
+                .iter()
+                .map(|c| format!("{}::text", quote_ident(&c.name)))
+                .collect();
+            let res = conn.exec_ok(&format!("SELECT {} FROM {tbl_q}", select_cols.join(", ")))?;
+
+            for row_idx in 0..res.ntuples() {
+                let mut vals = Vec::with_capacity(src.columns.len());
+                for (col_idx, col) in src.columns.iter().enumerate() {
+                    let val = match res.get_str(row_idx, col_idx as i32) {
+                        Some(s) => col.pg_type.parse_text(&s).map_err(|e| e.to_string())?,
+                        None => Value::Null,
+                    };
+                    vals.push(val);
+                }
+                let row = Row::new(vals);
+                if let Some(pk_indices) = &src.pk_col_indices {
+                    let mut pk_vals = Vec::with_capacity(pk_indices.len());
+                    for &pi in pk_indices {
+                        let v = row.get(pi).clone();
+                        if v.is_null() {
+                            return Err(format!(
+                                "PK column '{}' on {}.{} unexpectedly NULL",
+                                src.columns[pi].name, src.schema, src.table
+                            ));
+                        }
+                        pk_vals.push(v);
+                    }
+                    mutations.push((
+                        src.source_id,
+                        SourceMutation::MapInsert {
+                            pk: Row::new(pk_vals),
+                            row,
+                        },
+                    ));
+                } else {
+                    mutations.push((src.source_id, SourceMutation::BagDelta { row, weight: 1 }));
+                }
+            }
+        }
+
+        conn.exec_ok("COMMIT")?;
+        Ok(mutations)
+    }
 }
 
 fn current_pg_timestamp_us() -> i64 {
@@ -414,37 +430,4 @@ fn validate_ident_simple(s: &str, label: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Phase 0 diagnostic: connect via `libpq` (`replication=database`), execute
-/// `IDENTIFY_SYSTEM`, and create a temporary `pgoutput` logical slot with
-/// `SNAPSHOT 'export'`.
-pub fn probe_logical_slot(conninfo: &str, slot_name: &str) -> Result<String, String> {
-    validate_ident_simple(slot_name, "slot_name")?;
-
-    let conn = PgConn::connect(conninfo)?;
-
-    let ident = conn.exec_ok("IDENTIFY_SYSTEM")?;
-    let sysid = ident.get_str(0, 0).unwrap_or_default();
-    let timeline = ident.get_str(0, 1).unwrap_or_default();
-    let xlogpos = ident.get_str(0, 2).unwrap_or_default();
-
-    let create_cmd = format!(
-        "CREATE_REPLICATION_SLOT {slot_name} TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')"
-    );
-    let slot = conn.exec_ok(&create_cmd)?;
-    let returned_slot = slot.get_str(0, 0).unwrap_or_default();
-    let consistent_point = slot.get_str(0, 1).unwrap_or_default();
-    let snapshot_name = slot.get_str(0, 2).unwrap_or_default();
-    let plugin = slot.get_str(0, 3).unwrap_or_default();
-
-    if consistent_point.is_empty() || snapshot_name.is_empty() {
-        return Err(format!(
-            "expected consistent_point and snapshot_name, got lsn='{consistent_point}', snapshot='{snapshot_name}'"
-        ));
-    }
-
-    Ok(format!(
-        "systemid={sysid} timeline={timeline} xlogpos={xlogpos} slot={returned_slot} consistent_point={consistent_point} snapshot={snapshot_name} plugin={plugin}"
-    ))
 }

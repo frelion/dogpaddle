@@ -1,0 +1,510 @@
+use std::collections::BTreeMap;
+
+use dbsp::Runtime;
+use dbsp::circuit::CircuitConfig;
+use dogpaddle_core::plan::{
+    AggFunc, AggSpec, BinaryOp, ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SourceMutation,
+    SourceTableSpec,
+};
+use dogpaddle_core::types::{PgNumeric, PgType, Row, RowPatch, Value};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use super::build_dynamic_circuit;
+
+fn apply_deltas(view: &mut BTreeMap<Row, i64>, deltas: Vec<(Row, i64)>) {
+    for (row, w) in deltas {
+        let e = view.entry(row.clone()).or_insert(0);
+        *e += w;
+        if *e == 0 {
+            view.remove(&row);
+        }
+        assert!(
+            *view.get(&row).unwrap_or(&0) >= 0,
+            "negative multiplicity for {row:?}"
+        );
+    }
+}
+
+#[test]
+fn randomized_differential_dynamic_inner_join_where_group_by() {
+    // SELECT c.id, c.name, COUNT(*), SUM(o.amount)
+    // FROM customers c INNER JOIN orders o ON c.id = o.customer_id
+    // WHERE o.status = 'paid'
+    // GROUP BY c.id, c.name
+    let plan = LogicalPlan {
+        sources: vec![
+            SourceTableSpec {
+                source_id: 0,
+                relid: 1,
+                schema: "public".into(),
+                table: "customers".into(),
+                columns: vec![
+                    ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "name".into(), pg_type: PgType::Text },
+                    ColumnSpec { name: "bio".into(), pg_type: PgType::Text },
+                ],
+                pk_col_indices: Some(vec![0]),
+            },
+            SourceTableSpec {
+                source_id: 1,
+                relid: 2,
+                schema: "public".into(),
+                table: "orders".into(),
+                columns: vec![
+                    ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "customer_id".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "status".into(), pg_type: PgType::Text },
+                    ColumnSpec { name: "amount".into(), pg_type: PgType::Numeric },
+                ],
+                pk_col_indices: Some(vec![0]),
+            },
+        ],
+        output_columns: vec![
+            ColumnSpec { name: "customer_id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "customer_name".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "total".into(), pg_type: PgType::Numeric },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Join {
+                kind: JoinKind::Inner,
+                left: Box::new(PlanNode::Scan { source_id: 0 }),
+                right: Box::new(PlanNode::Filter {
+                    input: Box::new(PlanNode::Scan { source_id: 1 }),
+                    predicate: Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(Expr::Column(2)),
+                        right: Box::new(Expr::Literal(Value::Text("paid".into()))),
+                    },
+                }),
+                left_keys: vec![Expr::Column(0)],
+                right_keys: vec![Expr::Column(1)],
+                right_arity: 4,
+            }),
+            group_by: vec![Expr::Column(0), Expr::Column(1)],
+            aggs: vec![
+                AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                },
+                AggSpec {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::Column(6)),
+                    input_type: Some(PgType::Numeric),
+                    output_type: PgType::Numeric,
+                    distinct: false,
+                },
+            ],
+            output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
+        },
+    };
+
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+            Ok(build_dynamic_circuit(circuit, &plan).unwrap())
+        })
+        .unwrap();
+
+    let mut rng = StdRng::seed_from_u64(0xD06A_ADD1);
+    let mut customers: BTreeMap<i64, Row> = BTreeMap::new();
+    let mut orders: BTreeMap<i64, Row> = BTreeMap::new();
+    let mut mv: BTreeMap<Row, i64> = BTreeMap::new();
+
+    for step in 0..400 {
+        let mut batch = Vec::new();
+        for _ in 0..rng.gen_range(1..=6) {
+            match rng.gen_range(0..8) {
+                0..=1 => {
+                    let id = rng.gen_range(1..=8);
+                    let name = if rng.gen_bool(0.2) {
+                        Value::Null
+                    } else {
+                        Value::Text(format!("c{}", rng.gen_range(1..=3)))
+                    };
+                    if customers.contains_key(&id) && rng.gen_bool(0.5) {
+                        let patch = RowPatch::new(vec![Some(Value::Int64(id)), Some(name), None]);
+                        patch.apply_to(customers.get_mut(&id).unwrap());
+                        batch.push((
+                            0,
+                            SourceMutation::MapUpdate {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                                patch,
+                            },
+                        ));
+                    } else {
+                        let row = Row::new(vec![Value::Int64(id), name, Value::Text("bio".into())]);
+                        customers.insert(id, row.clone());
+                        batch.push((
+                            0,
+                            SourceMutation::MapInsert {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                                row,
+                            },
+                        ));
+                    }
+                }
+                2 => {
+                    let id = rng.gen_range(1..=8);
+                    if customers.remove(&id).is_some() {
+                        batch.push((
+                            0,
+                            SourceMutation::MapDelete {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                            },
+                        ));
+                    }
+                }
+                3..=6 => {
+                    let id = rng.gen_range(1..=20);
+                    let cid = if rng.gen_bool(0.15) {
+                        Value::Null
+                    } else {
+                        Value::Int64(rng.gen_range(1..=9))
+                    };
+                    let status = if rng.gen_bool(0.65) { "paid" } else { "pending" };
+                    let amt = if rng.gen_bool(0.15) {
+                        Value::Null
+                    } else {
+                        Value::Numeric(
+                            PgNumeric::parse(&format!(
+                                "{}.{:02}",
+                                rng.gen_range(-50..=200),
+                                rng.gen_range(0..=99)
+                            ))
+                            .unwrap(),
+                        )
+                    };
+                    let row = Row::new(vec![
+                        Value::Int64(id),
+                        cid,
+                        Value::Text(status.into()),
+                        amt,
+                    ]);
+                    orders.insert(id, row.clone());
+                    batch.push((
+                        1,
+                        SourceMutation::MapInsert {
+                            pk: Row::new(vec![Value::Int64(id)]),
+                            row,
+                        },
+                    ));
+                }
+                _ => {
+                    let id = rng.gen_range(1..=20);
+                    if orders.remove(&id).is_some() {
+                        batch.push((
+                            1,
+                            SourceMutation::MapDelete {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        handles.push_mutations(batch).unwrap();
+        dbsp.transaction().unwrap();
+        apply_deltas(&mut mv, handles.take_output_deltas());
+
+        // Reference computation
+        let mut groups: BTreeMap<(Value, Value), (i64, Option<PgNumeric>)> = BTreeMap::new();
+        for o in orders.values() {
+            if o.get(2) != &Value::Text("paid".into()) || o.get(1).is_null() {
+                continue;
+            }
+            if let Some(cid) = o.get(1).as_i64()
+                && let Some(c) = customers.get(&cid)
+            {
+                let entry = groups
+                    .entry((c.get(0).clone(), c.get(1).clone()))
+                    .or_insert((0, None));
+                entry.0 += 1;
+                if let Some(n) = o.get(3).as_numeric() {
+                    entry.1 = Some(match entry.1.take() {
+                        Some(acc) => acc.checked_add(n),
+                        None => n.clone(),
+                    });
+                }
+            }
+        }
+        let expected: BTreeMap<Row, i64> = groups
+            .into_iter()
+            .map(|((cid, cname), (cnt, sum))| {
+                (
+                    Row::new(vec![
+                        cid,
+                        cname,
+                        Value::Int64(cnt),
+                        sum.map(Value::Numeric).unwrap_or(Value::Null),
+                    ]),
+                    1,
+                )
+            })
+            .collect();
+        assert_eq!(mv, expected, "mismatch at step {step}");
+    }
+
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn dynamic_left_join_with_null_keys_and_retractions() {
+    let plan = LogicalPlan {
+        sources: vec![
+            SourceTableSpec {
+                source_id: 0,
+                relid: 1,
+                schema: "public".into(),
+                table: "left_t".into(),
+                columns: vec![
+                    ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "k".into(), pg_type: PgType::Int8 },
+                ],
+                pk_col_indices: Some(vec![0]),
+            },
+            SourceTableSpec {
+                source_id: 1,
+                relid: 2,
+                schema: "public".into(),
+                table: "right_t".into(),
+                columns: vec![
+                    ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "k".into(), pg_type: PgType::Int8 },
+                    ColumnSpec { name: "val".into(), pg_type: PgType::Text },
+                ],
+                pk_col_indices: Some(vec![0]),
+            },
+        ],
+        output_columns: vec![
+            ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "k".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "val".into(), pg_type: PgType::Text },
+        ],
+        root: PlanNode::Project {
+            input: Box::new(PlanNode::Join {
+                kind: JoinKind::Left,
+                left: Box::new(PlanNode::Scan { source_id: 0 }),
+                right: Box::new(PlanNode::Scan { source_id: 1 }),
+                left_keys: vec![Expr::Column(1)],
+                right_keys: vec![Expr::Column(1)],
+                right_arity: 3,
+            }),
+            exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(4)],
+        },
+    };
+
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+            Ok(build_dynamic_circuit(circuit, &plan).unwrap())
+        })
+        .unwrap();
+
+    let mut rng = StdRng::seed_from_u64(0x5EED_1EF7);
+    let mut left_tbl: BTreeMap<i64, Row> = BTreeMap::new();
+    let mut right_tbl: BTreeMap<i64, Row> = BTreeMap::new();
+    let mut mv: BTreeMap<Row, i64> = BTreeMap::new();
+
+    for step in 0..250 {
+        let mut batch = Vec::new();
+        for _ in 0..rng.gen_range(1..=5) {
+            match rng.gen_range(0..6) {
+                0..=1 => {
+                    let id = rng.gen_range(1..=10);
+                    let k = if rng.gen_bool(0.25) {
+                        Value::Null
+                    } else {
+                        Value::Int64(rng.gen_range(1..=5))
+                    };
+                    let row = Row::new(vec![Value::Int64(id), k]);
+                    left_tbl.insert(id, row.clone());
+                    batch.push((
+                        0,
+                        SourceMutation::MapInsert {
+                            pk: Row::new(vec![Value::Int64(id)]),
+                            row,
+                        },
+                    ));
+                }
+                2 => {
+                    let id = rng.gen_range(1..=10);
+                    if left_tbl.remove(&id).is_some() {
+                        batch.push((
+                            0,
+                            SourceMutation::MapDelete {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                            },
+                        ));
+                    }
+                }
+                3..=4 => {
+                    let id = rng.gen_range(1..=12);
+                    let k = if rng.gen_bool(0.25) {
+                        Value::Null
+                    } else {
+                        Value::Int64(rng.gen_range(1..=5))
+                    };
+                    let val = if rng.gen_bool(0.2) {
+                        Value::Null
+                    } else {
+                        Value::Text(format!("v{}", rng.gen_range(1..=4)))
+                    };
+                    let row = Row::new(vec![Value::Int64(id), k, val]);
+                    right_tbl.insert(id, row.clone());
+                    batch.push((
+                        1,
+                        SourceMutation::MapInsert {
+                            pk: Row::new(vec![Value::Int64(id)]),
+                            row,
+                        },
+                    ));
+                }
+                _ => {
+                    let id = rng.gen_range(1..=12);
+                    if right_tbl.remove(&id).is_some() {
+                        batch.push((
+                            1,
+                            SourceMutation::MapDelete {
+                                pk: Row::new(vec![Value::Int64(id)]),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        handles.push_mutations(batch).unwrap();
+        dbsp.transaction().unwrap();
+        apply_deltas(&mut mv, handles.take_output_deltas());
+
+        let mut expected: BTreeMap<Row, i64> = BTreeMap::new();
+        for l in left_tbl.values() {
+            let mut matched_any = false;
+            if !l.get(1).is_null() {
+                for r in right_tbl.values() {
+                    if !r.get(1).is_null() && r.get(1) == l.get(1) {
+                        matched_any = true;
+                        let out = Row::new(vec![
+                            l.get(0).clone(),
+                            l.get(1).clone(),
+                            r.get(2).clone(),
+                        ]);
+                        *expected.entry(out).or_insert(0) += 1;
+                    }
+                }
+            }
+            if !matched_any {
+                let out = Row::new(vec![l.get(0).clone(), l.get(1).clone(), Value::Null]);
+                *expected.entry(out).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(mv, expected, "LEFT JOIN mismatch at step {step}");
+    }
+
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn dynamic_global_aggregate_and_bag_union_distinct() {
+    let plan = LogicalPlan {
+        sources: vec![SourceTableSpec {
+            source_id: 0,
+            relid: 10,
+            schema: "public".into(),
+            table: "bag_t".into(),
+            columns: vec![ColumnSpec { name: "v".into(), pg_type: PgType::Int4 }],
+            pk_col_indices: None,
+        }],
+        output_columns: vec![
+            ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "mn".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "mx".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "av".into(), pg_type: PgType::Numeric },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![],
+            aggs: vec![
+                AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                },
+                AggSpec {
+                    func: AggFunc::Min,
+                    arg: Some(Expr::Column(0)),
+                    input_type: Some(PgType::Int4),
+                    output_type: PgType::Int4,
+                    distinct: false,
+                },
+                AggSpec {
+                    func: AggFunc::Max,
+                    arg: Some(Expr::Column(0)),
+                    input_type: Some(PgType::Int4),
+                    output_type: PgType::Int4,
+                    distinct: false,
+                },
+                AggSpec {
+                    func: AggFunc::Avg,
+                    arg: Some(Expr::Column(0)),
+                    input_type: Some(PgType::Int4),
+                    output_type: PgType::Numeric,
+                    distinct: false,
+                },
+            ],
+            output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
+        },
+    };
+
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+            Ok(build_dynamic_circuit(circuit, &plan).unwrap())
+        })
+        .unwrap();
+
+    let mut mv = BTreeMap::new();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(
+        mv.keys().cloned().collect::<Vec<_>>(),
+        vec![Row::new(vec![Value::Int64(0), Value::Null, Value::Null, Value::Null])]
+    );
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Int32(10)]), weight: 2 }),
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Int32(20)]), weight: 1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(
+        mv.keys().cloned().collect::<Vec<_>>(),
+        vec![Row::new(vec![
+            Value::Int64(3),
+            Value::Int32(10),
+            Value::Int32(20),
+            Value::Numeric(PgNumeric::parse("13.3333333333333333").unwrap()),
+        ])]
+    );
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Int32(10)]), weight: -2 }),
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Int32(20)]), weight: -1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(
+        mv.keys().cloned().collect::<Vec<_>>(),
+        vec![Row::new(vec![Value::Int64(0), Value::Null, Value::Null, Value::Null])]
+    );
+    dbsp.kill().unwrap();
+}

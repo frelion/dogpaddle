@@ -1,0 +1,68 @@
+//! Safe boundary around PostgreSQL 18's `raw_parser` and
+//! `pg_analyze_and_rewrite_fixedparams`.
+
+mod extract;
+mod types;
+
+use std::ffi::CString;
+use std::panic::AssertUnwindSafe;
+
+use pgrx::prelude::*;
+
+pub use types::*;
+
+/// PostgreSQL `PROVOLATILE_IMMUTABLE` constant (`'i'`).
+pub const PROVOLATILE_IMMUTABLE: u8 = pg_sys::PROVOLATILE_IMMUTABLE;
+/// PostgreSQL `C` collation OID (`100`).
+pub const C_COLLATION_OID: u32 = pg_sys::C_COLLATION_OID.to_u32();
+/// PostgreSQL `POSIX` collation OID (`951`).
+pub const POSIX_COLLATION_OID: u32 = 951;
+
+/// Parse, analyze, rewrite, and extract a single SQL `SELECT` query into a
+/// safe owned [`PgQuery`] value.
+pub fn parse_and_extract_query(query_sql: &str) -> Result<PgQuery, String> {
+    let trimmed = query_sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("query SQL must not be empty".to_string());
+    }
+    let c_sql =
+        CString::new(trimmed).map_err(|_| "query SQL contains interior NUL byte".to_string())?;
+
+    PgTryBuilder::new(AssertUnwindSafe(|| {
+        // SAFETY: runs inside PG backend under `PgTryBuilder` with a valid
+        // NUL-terminated SQL string; raw pointers never escape this closure.
+        let query_ptr = unsafe {
+            let raw_list =
+                pg_sys::raw_parser(c_sql.as_ptr(), pg_sys::RawParseMode::RAW_PARSE_DEFAULT);
+            if extract::list_len(raw_list) != 1 {
+                return Err("query SQL must contain exactly one SELECT statement".to_string());
+            }
+            let raw_stmt = extract::list_nth_ptr::<pg_sys::RawStmt>(raw_list, 0);
+            if raw_stmt.is_null() {
+                return Err("raw_parser returned null statement".to_string());
+            }
+
+            let query_list = pg_sys::pg_analyze_and_rewrite_fixedparams(
+                raw_stmt,
+                c_sql.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            );
+            if extract::list_len(query_list) != 1 {
+                return Err(
+                    "rewritten query must produce exactly one SELECT Query (rules expanding to multiple queries are unsupported)"
+                        .to_string(),
+                );
+            }
+            let q = extract::list_nth_ptr::<pg_sys::Query>(query_list, 0);
+            if q.is_null() {
+                return Err("pg_analyze_and_rewrite_fixedparams returned null Query".to_string());
+            }
+            q
+        };
+        extract::extract_query(query_ptr)
+    }))
+    .catch_others(|err| Err(format!("SQL parse/analyze error: {err:?}")))
+    .execute()
+}

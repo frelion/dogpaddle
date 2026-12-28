@@ -1,0 +1,139 @@
+//! Safe SPI metadata lookups for source-table validation and column loading.
+
+use dogpaddle_core::plan::ColumnSpec;
+use dogpaddle_core::types::PgType;
+use pgrx::datum::DatumWithOid;
+use pgrx::prelude::*;
+
+pub(super) struct RelationMeta {
+    pub schema: String,
+    pub table: String,
+    pub relkind: String,
+    pub relpersistence: String,
+    pub relreplident: String,
+    pub pk_attnums: Vec<i16>,
+}
+
+pub(super) fn pg_oid_to_type(oid: u32) -> Result<PgType, String> {
+    PgType::from_pg_oid(oid).ok_or_else(|| {
+        let name = format_type_name(oid);
+        format!("unsupported PostgreSQL data type '{name}' (oid={oid})")
+    })
+}
+
+pub(super) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
+    let oid = pg_sys::Oid::from(relid);
+    let (schema, table, relkind, relpersistence, relreplident): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT n.nspname::text, c.relname::text, c.relkind::text,
+                    c.relpersistence::text, c.relreplident::text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.oid = $1::oid",
+            Some(1),
+            &[DatumWithOid::from(oid)],
+        )?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        Ok::<_, spi::Error>(Some((
+            row.get(1)?.unwrap(),
+            row.get(2)?.unwrap(),
+            row.get(3)?.unwrap(),
+            row.get(4)?.unwrap(),
+            row.get(5)?.unwrap(),
+        )))
+    })
+    .map_err(|e| format!("failed to inspect source relation oid={relid}: {e}"))?
+    .ok_or_else(|| format!("source relation oid={relid} does not exist"))?;
+
+    let pk_attnums: Vec<i16> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT a.attnum::int2
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_attribute a
+               ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+             WHERE i.indrelid = $1::oid AND i.indisprimary
+             ORDER BY array_position(i.indkey, a.attnum)",
+            None,
+            &[DatumWithOid::from(oid)],
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.get::<i16>(1)?.unwrap());
+        }
+        Ok::<_, spi::Error>(out)
+    })
+    .map_err(|e| format!("failed to inspect primary key of {schema}.{table}: {e}"))?;
+
+    Ok(RelationMeta {
+        schema,
+        table,
+        relkind,
+        relpersistence,
+        relreplident,
+        pk_attnums,
+    })
+}
+
+pub(super) fn load_table_columns(
+    relid: u32,
+    attnum_filter: Option<&[i16]>,
+) -> Result<Vec<(i16, ColumnSpec)>, String> {
+    let oid = pg_sys::Oid::from(relid);
+    let raw_cols: Vec<(i16, String, pg_sys::Oid)> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT a.attnum::int2, a.attname::text, a.atttypid::oid
+             FROM pg_catalog.pg_attribute a
+             WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
+             ORDER BY a.attnum",
+            None,
+            &[DatumWithOid::from(oid)],
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((
+                row.get::<i16>(1)?.unwrap(),
+                row.get::<String>(2)?.unwrap(),
+                row.get::<pg_sys::Oid>(3)?.unwrap(),
+            ));
+        }
+        Ok::<_, spi::Error>(out)
+    })
+    .map_err(|e| format!("failed to query columns for oid={relid}: {e}"))?;
+
+    let mut out = Vec::new();
+    for (attnum, name, typoid) in raw_cols {
+        if let Some(wanted) = attnum_filter
+            && !wanted.contains(&attnum)
+        {
+            continue;
+        }
+        let pg_type = pg_oid_to_type(typoid.to_u32())
+            .map_err(|e| format!("column '{name}' on relid {relid}: {e}"))?;
+        out.push((attnum, ColumnSpec { name, pg_type }));
+    }
+    Ok(out)
+}
+
+fn format_type_name(oid: u32) -> String {
+    Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT pg_catalog.format_type($1::oid, -1)::text",
+            Some(1),
+            &[DatumWithOid::from(pg_sys::Oid::from(oid))],
+        )?;
+        Ok::<_, spi::Error>(
+            rows.next()
+                .and_then(|r| r.get::<String>(1).ok().flatten())
+                .unwrap_or_else(|| format!("oid({oid})")),
+        )
+    })
+    .unwrap_or_else(|_| format!("oid({oid})"))
+}
