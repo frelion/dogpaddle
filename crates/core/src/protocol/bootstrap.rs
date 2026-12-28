@@ -7,7 +7,7 @@
 //! 3. Scans the exported snapshot, drops the temporary slot immediately,
 //!    populates a fresh DBSP engine, writes the initial checkpoint, and commits
 //!    the initial target table + `status = 'active'` + `applied_lsn = C` +
-//!    `checkpoint_lsn = C` atomically via [`DeltaSink::apply_initial_tx`].
+//!    `checkpoint_lsn = C` atomically via [`DeltaSink::run_initial_tx`].
 //! 4. Shuts down the engine and exits; the shard's resident Pool Worker picks
 //!    up the newly `active` view on its next tick.
 
@@ -37,7 +37,7 @@ where
     pub observer: &'a O,
 }
 
-/// Execute one cold-start snapshot alignment for `view`.
+/// Execute one streaming chunked cold-start snapshot alignment for `view`.
 pub fn run_bootstrap_view<C, W, S, K, D, O>(
     view: &ViewRecord,
     deps: &BootstrapDeps<'_, C, W, S, K, D, O>,
@@ -50,6 +50,8 @@ where
     D: DeltaSink,
     O: SessionObserver,
 {
+    const SNAPSHOT_CHUNK_ROWS: usize = 50_000;
+
     let cfg = deps.observer.config();
     deps.catalog.clear_checkpoint_for_resync(view.view_id)?;
     let view_dir = deps.state_store.prepare_clean_dir(view.view_id)?;
@@ -64,18 +66,7 @@ where
         view.view_name, slot.slot_name, slot.consistent_point, slot.snapshot_name
     ));
 
-    let scan_res = deps.scanner.scan_snapshot(&slot.snapshot_name, &view.plan);
-    // Always release the temporary snapshot slot immediately after scanning.
-    if let Err(err) = wal.drop_slot_if_exists(&temp_slot) {
-        deps.observer.warn(&format!(
-            "dogpaddle[view={}]: failed to drop temporary snapshot slot '{temp_slot}': {err}",
-            view.view_name
-        ));
-    }
-    drop(wal);
-
-    let initial_mutations = scan_res?;
-    let engine = deps.engine_factory.spawn(EngineLaunchConfig {
+    let engine = match deps.engine_factory.spawn(EngineLaunchConfig {
         plan: view.plan.clone(),
         workers: 1,
         max_rss_bytes: cfg.max_rss_bytes,
@@ -84,25 +75,68 @@ where
             min_spill_bytes: cfg.min_spill_bytes,
             init_checkpoint: None,
         }),
-    })?;
+    }) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = wal.drop_slot_if_exists(&temp_slot);
+            return Err(err);
+        }
+    };
 
-    let initial_deltas = engine.step(initial_mutations)?;
-    let initial_cp = engine.checkpoint()?;
+    let mut slot_dropped = false;
+    let mut total_deltas = 0usize;
+    let mut initial_cp_uuid = None;
 
-    deps.sink.apply_initial_tx(
-        view,
-        &initial_deltas,
-        slot.consistent_point,
-        Some(initial_cp.uuid),
-    )?;
+    let load_res = deps
+        .sink
+        .run_initial_tx(view, slot.consistent_point, &mut |writer| {
+            let mut any_chunk = false;
+            let scan_res = deps.scanner.scan_snapshot_chunks(
+                &slot.snapshot_name,
+                &view.plan,
+                SNAPSHOT_CHUNK_ROWS,
+                &mut |chunk| {
+                    any_chunk = true;
+                    let deltas = engine.step(chunk)?;
+                    total_deltas += deltas.len();
+                    if !deltas.is_empty() {
+                        writer.apply_chunk(&deltas)?;
+                    }
+                    Ok(())
+                },
+            );
+            // Always release the temporary snapshot slot immediately after scanning.
+            slot_dropped = true;
+            if let Err(err) = wal.drop_slot_if_exists(&temp_slot) {
+                deps.observer.warn(&format!(
+                    "dogpaddle[view={}]: failed to drop temporary snapshot slot '{temp_slot}': {err}",
+                    view.view_name
+                ));
+            }
+            scan_res?;
+            if !any_chunk {
+                // Ensure global aggregates on empty tables still emit their initial row (e.g. COUNT=0).
+                let deltas = engine.step(Vec::new())?;
+                total_deltas += deltas.len();
+                if !deltas.is_empty() {
+                    writer.apply_chunk(&deltas)?;
+                }
+            }
+            let cp = engine.checkpoint()?;
+            initial_cp_uuid = Some(cp.uuid);
+            Ok(Some(cp.uuid))
+        });
 
+    if !slot_dropped {
+        let _ = wal.drop_slot_if_exists(&temp_slot);
+    }
+    drop(wal);
     engine.shutdown();
+    load_res?;
+
     deps.observer.log(&format!(
-        "dogpaddle[view={}]: initial snapshot committed ({} delta rows) at applied_lsn={}, checkpoint={}",
-        view.view_name,
-        initial_deltas.len(),
-        slot.consistent_point,
-        initial_cp.uuid
+        "dogpaddle[view={}]: initial snapshot committed ({total_deltas} delta rows) at applied_lsn={}, checkpoint={:?}",
+        view.view_name, slot.consistent_point, initial_cp_uuid
     ));
     Ok(())
 }

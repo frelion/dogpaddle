@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use crate::ports::{
     JournalWriter, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME, WalClient, WalClientFactory, WalEvent,
 };
-use crate::wire::{JournalTxRecord, PgOutputMessage, decode_pgoutput};
+use crate::wire::{JournalTxRecord, PgOutputHeader, peek_pgoutput_header};
 
 use super::Lsn;
 
@@ -157,11 +157,11 @@ where
                     }
                 }
                 WalEvent::XLogData(payload) => {
-                    let msg = decode_pgoutput(&payload)
+                    let hdr = peek_pgoutput_header(&payload)
                         .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
-                    match msg {
-                        PgOutputMessage::Begin { .. } => tx.begin(),
-                        PgOutputMessage::Commit { end_lsn, .. } => {
+                    match hdr {
+                        PgOutputHeader::Begin => tx.begin(),
+                        PgOutputHeader::Commit { end_lsn } => {
                             let rec = tx.finish(Lsn(end_lsn));
                             if rec.commit_lsn <= journal.flushed_lsn() {
                                 continue;
@@ -177,21 +177,17 @@ where
                                 break;
                             }
                         }
-                        PgOutputMessage::Relation(ref rel) => {
-                            active_relations.insert(rel.rel_id, payload.clone());
+                        PgOutputHeader::Relation { rel_id } => {
+                            active_relations.insert(rel_id, payload.clone());
                             tx.push(None, payload);
                         }
-                        PgOutputMessage::Insert { rel_id, .. }
-                        | PgOutputMessage::Update { rel_id, .. }
-                        | PgOutputMessage::Delete { rel_id, .. } => {
+                        PgOutputHeader::Dml { rel_id } => {
                             tx.push(Some(rel_id), payload);
                         }
-                        PgOutputMessage::Truncate { ref rel_ids, .. } => {
+                        PgOutputHeader::Truncate { ref rel_ids } => {
                             tx.push_rel_ids(rel_ids, payload);
                         }
-                        PgOutputMessage::Origin { .. }
-                        | PgOutputMessage::Type { .. }
-                        | PgOutputMessage::Message { .. } => {}
+                        PgOutputHeader::Ignore => {}
                     }
                 }
             }

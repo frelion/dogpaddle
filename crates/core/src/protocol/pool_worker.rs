@@ -40,6 +40,9 @@ pub trait SessionObserver {
     fn should_shutdown(&self) -> bool;
     fn poll_signals(&self);
     fn config(&self) -> SessionConfig;
+    fn catalog_epoch(&self) -> u64 {
+        0
+    }
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
 }
@@ -98,7 +101,8 @@ where
 {
     let mut mounted: BTreeMap<i64, MountedView<C::Engine, J::Reader>> = BTreeMap::new();
     let mut last_reconcile = Instant::now() - Duration::from_secs(10);
-    let reconcile_interval = Duration::from_millis(100);
+    let mut last_epoch: Option<u64> = None;
+    let fallback_reconcile_interval = Duration::from_secs(2);
 
     loop {
         if deps.observer.should_shutdown() {
@@ -110,8 +114,12 @@ where
         deps.observer.poll_signals();
         let cfg = deps.observer.config();
 
-        if last_reconcile.elapsed() >= reconcile_interval || mounted.is_empty() {
+        let current_epoch = deps.observer.catalog_epoch();
+        if last_epoch != Some(current_epoch)
+            || last_reconcile.elapsed() >= fallback_reconcile_interval
+        {
             reconcile_shard(shard_id, pool_size, deps, cfg, &mut mounted);
+            last_epoch = Some(current_epoch);
             last_reconcile = Instant::now();
         }
 

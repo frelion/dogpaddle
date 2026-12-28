@@ -7,6 +7,6 @@ mod pgoutput;
 pub use journal::{FRAME_MAGIC, JOURNAL_VERSION, JournalTxRecord, JournalWireError, SEGMENT_MAGIC, SegmentHeader, crc32};
 pub use mapper::{DecodedPlanDml, MappedSourceRelation, decode_plan_dml};
 pub use pgoutput::{
-    OldTupleKind, PgOutputError, PgOutputMessage, RelationColumn, RelationMsg, TupleField,
-    decode_pgoutput,
+    OldTupleKind, PgOutputError, PgOutputHeader, PgOutputMessage, RelationColumn, RelationMsg,
+    TupleField, decode_pgoutput, peek_pgoutput_header,
 };

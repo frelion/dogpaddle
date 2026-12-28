@@ -245,14 +245,23 @@ struct FakeSink {
     trace: Rc<RefCell<Trace>>,
 }
 
+struct FakeInitialWriter;
+
+impl crate::ports::InitialLoadWriter for FakeInitialWriter {
+    fn apply_chunk(&mut self, _deltas: &[(Row, i64)]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 impl DeltaSink for FakeSink {
-    fn apply_initial_tx(
+    fn run_initial_tx(
         &self,
         view: &ViewRecord,
-        _deltas: &[(Row, i64)],
         lsn: Lsn,
-        _cp: Option<Uuid>,
+        populate: &mut crate::ports::InitialLoadPopulate<'_>,
     ) -> Result<(), String> {
+        let mut writer = FakeInitialWriter;
+        let _cp = populate(&mut writer)?;
         self.trace.borrow_mut().sink_initial.push((view.view_id, lsn));
         Ok(())
     }
@@ -358,12 +367,14 @@ impl WalClientFactory for FakeWalFactory {
 
 struct FakeScanner;
 impl SnapshotScanner for FakeScanner {
-    fn scan_snapshot(
+    fn scan_snapshot_chunks(
         &self,
         _snap: &str,
         _plan: &LogicalPlan,
-    ) -> Result<Vec<(usize, SourceMutation)>, String> {
-        Ok(Vec::new())
+        _chunk_size: usize,
+        _on_chunk: &mut dyn FnMut(Vec<(usize, SourceMutation)>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 

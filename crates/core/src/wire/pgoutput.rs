@@ -118,6 +118,72 @@ pub enum PgOutputMessage {
     },
 }
 
+/// Minimal header extracted from a `pgoutput` v1 payload without decoding row tuples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgOutputHeader {
+    Begin,
+    Commit { end_lsn: u64 },
+    Relation { rel_id: u32 },
+    Dml { rel_id: u32 },
+    Truncate { rel_ids: Vec<u32> },
+    Ignore,
+}
+
+/// Extract only routing metadata (`tag`, `rel_id`, `end_lsn`, or `Truncate` rel IDs)
+/// from a `pgoutput` payload without UTF-8 validation or tuple allocations.
+pub fn peek_pgoutput_header(bytes: &[u8]) -> Result<PgOutputHeader, PgOutputError> {
+    let &tag = bytes.first().ok_or(PgOutputError::Truncated("message tag"))?;
+    match tag {
+        b'B' => {
+            if bytes.len() < 21 {
+                return Err(PgOutputError::Truncated("begin"));
+            }
+            Ok(PgOutputHeader::Begin)
+        }
+        b'C' => {
+            if bytes.len() < 26 {
+                return Err(PgOutputError::Truncated("commit"));
+            }
+            let end_lsn = u64::from_be_bytes(bytes[10..18].try_into().unwrap());
+            Ok(PgOutputHeader::Commit { end_lsn })
+        }
+        b'R' => {
+            if bytes.len() < 5 {
+                return Err(PgOutputError::Truncated("relation.rel_id"));
+            }
+            let rel_id = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+            Ok(PgOutputHeader::Relation { rel_id })
+        }
+        b'I' | b'U' | b'D' => {
+            if bytes.len() < 5 {
+                return Err(PgOutputError::Truncated("dml.rel_id"));
+            }
+            let rel_id = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+            Ok(PgOutputHeader::Dml { rel_id })
+        }
+        b'T' => {
+            if bytes.len() < 6 {
+                return Err(PgOutputError::Truncated("truncate.header"));
+            }
+            let nrels = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+            let needed = 6usize
+                .checked_add(nrels.checked_mul(4).ok_or(PgOutputError::Truncated("truncate.rel_ids"))?)
+                .ok_or(PgOutputError::Truncated("truncate.rel_ids"))?;
+            if bytes.len() < needed {
+                return Err(PgOutputError::Truncated("truncate.rel_ids"));
+            }
+            let mut rel_ids = Vec::with_capacity(nrels);
+            for i in 0..nrels {
+                let start = 6 + i * 4;
+                rel_ids.push(u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap()));
+            }
+            Ok(PgOutputHeader::Truncate { rel_ids })
+        }
+        b'O' | b'Y' | b'M' => Ok(PgOutputHeader::Ignore),
+        other => Err(PgOutputError::UnsupportedMessageTag(other)),
+    }
+}
+
 /// Decode a single `pgoutput` v1 message from an XLogData payload slice.
 pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
     let mut r = Reader::new(bytes);
@@ -445,5 +511,64 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn peek_headers_match_full_decode_and_reject_truncated() {
+        let mut begin = vec![b'B'];
+        begin.extend_from_slice(&0x01u64.to_be_bytes());
+        begin.extend_from_slice(&0i64.to_be_bytes());
+        begin.extend_from_slice(&7u32.to_be_bytes());
+        assert_eq!(peek_pgoutput_header(&begin).unwrap(), PgOutputHeader::Begin);
+        assert!(peek_pgoutput_header(&begin[..20]).is_err());
+
+        let mut commit = vec![b'C', 0u8];
+        commit.extend_from_slice(&100u64.to_be_bytes());
+        commit.extend_from_slice(&0x0000_0001_0002_0003u64.to_be_bytes());
+        commit.extend_from_slice(&999i64.to_be_bytes());
+        assert_eq!(
+            peek_pgoutput_header(&commit).unwrap(),
+            PgOutputHeader::Commit {
+                end_lsn: 0x0000_0001_0002_0003
+            }
+        );
+        assert!(peek_pgoutput_header(&commit[..25]).is_err());
+
+        let mut rel = vec![b'R'];
+        rel.extend_from_slice(&16384u32.to_be_bytes());
+        assert_eq!(
+            peek_pgoutput_header(&rel).unwrap(),
+            PgOutputHeader::Relation { rel_id: 16384 }
+        );
+        assert!(peek_pgoutput_header(&rel[..4]).is_err());
+
+        for tag in *b"IUD" {
+            let mut dml = vec![tag];
+            dml.extend_from_slice(&42u32.to_be_bytes());
+            assert_eq!(
+                peek_pgoutput_header(&dml).unwrap(),
+                PgOutputHeader::Dml { rel_id: 42 }
+            );
+            assert!(peek_pgoutput_header(&dml[..4]).is_err());
+        }
+
+        let mut trunc = vec![b'T'];
+        trunc.extend_from_slice(&2u32.to_be_bytes());
+        trunc.push(0x01);
+        trunc.extend_from_slice(&16384u32.to_be_bytes());
+        trunc.extend_from_slice(&16385u32.to_be_bytes());
+        assert_eq!(
+            peek_pgoutput_header(&trunc).unwrap(),
+            PgOutputHeader::Truncate {
+                rel_ids: vec![16384, 16385]
+            }
+        );
+        assert!(peek_pgoutput_header(&trunc[..trunc.len() - 1]).is_err());
+
+        for tag in *b"OYM" {
+            assert_eq!(peek_pgoutput_header(&[tag]).unwrap(), PgOutputHeader::Ignore);
+        }
+        assert!(peek_pgoutput_header(&[]).is_err());
+        assert!(peek_pgoutput_header(b"Z").is_err());
     }
 }

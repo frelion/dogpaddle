@@ -48,9 +48,11 @@ pub trait WalClientFactory {
 
 /// Consistent read-only source table scanner aligned to an exported snapshot.
 pub trait SnapshotScanner {
-    fn scan_snapshot(
+    fn scan_snapshot_chunks(
         &self,
         snapshot_name: &str,
         plan: &LogicalPlan,
-    ) -> Result<Vec<(usize, SourceMutation)>, String>;
+        chunk_size: usize,
+        on_chunk: &mut dyn FnMut(Vec<(usize, SourceMutation)>) -> Result<(), String>,
+    ) -> Result<(), String>;
 }

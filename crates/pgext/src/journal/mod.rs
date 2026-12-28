@@ -228,40 +228,142 @@ impl JournalWriter for FsJournalWriter {
     }
 }
 
+struct ActiveSegment {
+    first_lsn: Lsn,
+    file: File,
+    offset: u64,
+}
+
 /// Cursor-based local journal reader used independently by each View Worker BGW.
+///
+/// Keeps the active segment `File` open so steady-state polling only seeks to the
+/// previous byte offset and reads newly appended bytes, short-circuiting completely
+/// via shared memory when no new commit has been flushed.
 pub struct FsJournalReader {
     dir: PathBuf,
-    cached_seg_lsn: Option<Lsn>,
-    cached_offset: usize,
-    cached_after_lsn: Lsn,
+    active_seg: Option<ActiveSegment>,
+    last_returned_lsn: Lsn,
+    read_buf: Vec<u8>,
 }
 
 impl FsJournalReader {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            cached_seg_lsn: None,
-            cached_offset: 0,
-            cached_after_lsn: Lsn(0),
+            active_seg: None,
+            last_returned_lsn: Lsn::ZERO,
+            read_buf: Vec::new(),
         }
+    }
+
+    fn decode_frames(
+        data: &[u8],
+        start_pos: usize,
+        after_lsn: Lsn,
+        max_txs: usize,
+        relations: &mut Vec<Vec<u8>>,
+        txs: &mut Vec<JournalTxRecord>,
+    ) -> usize {
+        let mut pos = start_pos;
+        while pos < data.len() && txs.len() < max_txs {
+            match JournalTxRecord::decode(&data[pos..]) {
+                Ok((rec, consumed)) => {
+                    pos += consumed;
+                    if rec.commit_lsn > after_lsn {
+                        txs.push(rec);
+                    } else {
+                        for raw in rec.payloads {
+                            if raw.first() == Some(&b'R') {
+                                relations.push(raw);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Decoder may be mid-write at EOF; stop at last valid frame.
+                    break;
+                }
+            }
+        }
+        pos
     }
 }
 
 impl JournalReader for FsJournalReader {
     fn read_after(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String> {
-        let trimmed = read_trimmed_lsn(&self.dir);
-        if trimmed > after_lsn {
-            return Ok(JournalRead::Trimmed {
-                earliest_lsn: trimmed,
-            });
-        }
         if max_txs == 0 {
             return Ok(JournalRead::Empty);
         }
 
+        // Zero-syscall fast path when Decoder has not flushed beyond `after_lsn`.
+        let flushed = Lsn(shmem::journal_flushed_lsn());
+        if flushed > Lsn::ZERO && flushed <= after_lsn {
+            return Ok(JournalRead::Empty);
+        }
+
+        let trimmed = read_trimmed_lsn(&self.dir);
+        if trimmed > after_lsn {
+            self.active_seg = None;
+            return Ok(JournalRead::Trimmed {
+                earliest_lsn: trimmed,
+            });
+        }
+
+        // Hot path: seek to cached byte offset in the currently open segment.
+        if self.last_returned_lsn == after_lsn
+            && let Some(mut seg) = self.active_seg.take()
+        {
+            seg.file
+                .seek(SeekFrom::Start(seg.offset))
+                .map_err(|e| format!("failed to seek active journal segment: {e}"))?;
+            self.read_buf.clear();
+            seg.file
+                .read_to_end(&mut self.read_buf)
+                .map_err(|e| format!("failed to read active journal segment tail: {e}"))?;
+
+            if !self.read_buf.is_empty() {
+                let mut relations = Vec::new();
+                let mut txs = Vec::new();
+                let consumed = Self::decode_frames(
+                    &self.read_buf,
+                    0,
+                    after_lsn,
+                    max_txs,
+                    &mut relations,
+                    &mut txs,
+                );
+                seg.offset += consumed as u64;
+                if !txs.is_empty() {
+                    self.last_returned_lsn = txs.last().unwrap().commit_lsn;
+                    self.active_seg = Some(seg);
+                    return Ok(JournalRead::Batch { relations, txs });
+                }
+            }
+
+            // No new complete frames in the current segment; check for rotation only if
+            // shared memory reports newer flushed data beyond `after_lsn`.
+            let segs = list_segments(&self.dir)?;
+            let rotated = segs.iter().any(|s| s.first_lsn > seg.first_lsn);
+            if !rotated {
+                self.active_seg = Some(seg);
+                return Ok(JournalRead::Empty);
+            }
+            // Fall through to open the newer rotated segment.
+        }
+
         let segs = list_segments(&self.dir)?;
         if segs.is_empty() {
+            self.active_seg = None;
             return Ok(JournalRead::Empty);
+        }
+
+        // Re-check trim watermark before opening segments in case GC raced with us.
+        let trimmed = read_trimmed_lsn(&self.dir);
+        if trimmed > after_lsn {
+            self.active_seg = None;
+            return Ok(JournalRead::Trimmed {
+                earliest_lsn: trimmed,
+            });
         }
 
         // Find the first segment that may contain commits > `after_lsn`.
@@ -272,71 +374,57 @@ impl JournalReader for FsJournalReader {
 
         let mut relations = Vec::new();
         let mut txs = Vec::new();
+        let mut next_active: Option<ActiveSegment> = None;
 
         for seg in &segs[start_idx..] {
             let mut file = match File::open(&seg.path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // Segment was just trimmed concurrently by rolling GC.
+                    self.active_seg = None;
                     let t = read_trimmed_lsn(&self.dir).max(seg.first_lsn);
                     return Ok(JournalRead::Trimmed { earliest_lsn: t });
                 }
                 Err(e) => return Err(format!("failed to open '{}': {e}", seg.path.display())),
             };
 
-            let mut data = Vec::new();
-            file.read_to_end(&mut data)
+            self.read_buf.clear();
+            file.read_to_end(&mut self.read_buf)
                 .map_err(|e| format!("failed to read '{}': {e}", seg.path.display()))?;
 
-            let mut pos = if self.cached_seg_lsn == Some(seg.first_lsn)
-                && self.cached_after_lsn == after_lsn
-                && self.cached_offset <= data.len()
-            {
-                self.cached_offset
-            } else {
-                let (hdr, hdr_end) = match SegmentHeader::decode(&data) {
-                    Ok(h) => h,
-                    Err(_) => break,
-                };
-                relations.extend(hdr.relations);
-                hdr_end
+            let (hdr, hdr_end) = match SegmentHeader::decode(&self.read_buf) {
+                Ok(h) => h,
+                Err(_) => break,
             };
+            relations.extend(hdr.relations);
 
-            while pos < data.len() && txs.len() < max_txs {
-                match JournalTxRecord::decode(&data[pos..]) {
-                    Ok((rec, consumed)) => {
-                        pos += consumed;
-                        if rec.commit_lsn > after_lsn {
-                            txs.push(rec);
-                        } else {
-                            for raw in rec.payloads {
-                                if raw.first() == Some(&b'R') {
-                                    relations.push(raw);
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // Decoder may be mid-write at EOF; stop at last valid frame.
-                        break;
-                    }
-                }
-            }
+            let pos = Self::decode_frames(
+                &self.read_buf,
+                hdr_end,
+                after_lsn,
+                max_txs,
+                &mut relations,
+                &mut txs,
+            );
 
-            if let Some(last) = txs.last() {
-                self.cached_seg_lsn = Some(seg.first_lsn);
-                self.cached_offset = pos;
-                self.cached_after_lsn = last.commit_lsn;
-            }
+            next_active = Some(ActiveSegment {
+                first_lsn: seg.first_lsn,
+                file,
+                offset: pos as u64,
+            });
+
             if txs.len() >= max_txs {
                 break;
             }
         }
 
-        if txs.is_empty() {
-            Ok(JournalRead::Empty)
-        } else {
+        self.active_seg = next_active;
+        if let Some(last) = txs.last() {
+            self.last_returned_lsn = last.commit_lsn;
             Ok(JournalRead::Batch { relations, txs })
+        } else {
+            self.last_returned_lsn = after_lsn;
+            Ok(JournalRead::Empty)
         }
     }
 

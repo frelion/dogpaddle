@@ -1,51 +1,80 @@
-//! Parameterized SPI target-table writer implementing `DeltaSink`.
+//! Batched `UNNEST` and keyed `UPSERT` SPI target-table writer implementing `DeltaSink`.
 //!
-//! Swapping to batched `UNNEST` or PK `UPSERT` in the future requires adding a
-//! new `DeltaSink` implementation without touching the protocol or DBSP engine.
+//! - **2A (universal bag path)**: chunks inserts and weighted deletes into fixed
+//!   `UNNEST($1::text[]::t1[], ...)` statements (preserving exact Bag multiplicities
+//!   and `NULL` equivalence with strict deleted-rowcount verification).
+//! - **2B (keyed fast path)**: for views with proven `UNIQUE NULLS NOT DISTINCT` keys
+//!   (`GROUP BY` with all group keys in output, or `DISTINCT`), coalesces `(-1, +1)`
+//!   updates into `INSERT ... ON CONFLICT (...) DO UPDATE` and deletes pure `-1`
+//!   keys via `DELETE ... USING unnest(...)`.
+//! - **Streaming cold-start**: `run_initial_tx` accepts chunks inside one atomic
+//!   PG transaction alongside updating `dogpaddle.views`.
 
-use dogpaddle_core::Uuid;
+use std::collections::{HashMap, HashSet};
+
 use dogpaddle_core::plan::ColumnSpec;
-use dogpaddle_core::ports::{DeltaSink, ViewRecord, ViewStatus};
+use dogpaddle_core::ports::{
+    DeltaSink, InitialLoadPopulate, InitialLoadWriter, ViewRecord, ViewStatus,
+};
 use dogpaddle_core::protocol::Lsn;
-use dogpaddle_core::types::Row;
+use dogpaddle_core::types::{PgType, Row, Value};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use crate::catalog::{quote_ident, quote_qualified};
+use crate::kernel::shmem;
 use crate::kernel::spi_tx::run_bgw_tx_fallible;
+
+const SINK_BATCH_SIZE: usize = 2000;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpiDeltaSink;
 
+struct SpiInitialWriter<'a, 'b> {
+    client: &'a mut spi::SpiClient<'b>,
+    target_q: &'a str,
+    cols: &'a [ColumnSpec],
+    key_cols: Option<&'a [usize]>,
+}
+
+impl InitialLoadWriter for SpiInitialWriter<'_, '_> {
+    fn apply_chunk(&mut self, deltas: &[(Row, i64)]) -> Result<(), String> {
+        apply_deltas_with_client(self.client, self.target_q, self.cols, self.key_cols, deltas)
+    }
+}
+
 impl DeltaSink for SpiDeltaSink {
-    fn apply_initial_tx(
+    fn run_initial_tx(
         &self,
         view: &ViewRecord,
-        deltas: &[(Row, i64)],
         consistent_point: Lsn,
-        checkpoint_uuid: Option<Uuid>,
+        populate: &mut InitialLoadPopulate<'_>,
     ) -> Result<(), String> {
         let target_q = quote_qualified(&view.target_schema, &view.target_table);
         let cols = &view.plan.output_columns;
+        let key_cols = view.plan.unique_key_columns();
         let lsn_str = consistent_point.to_string();
-        let cp_uuid_str = checkpoint_uuid.map(|u| u.to_string());
-        let cp_lsn_str = cp_uuid_str.as_ref().map(|_| lsn_str.as_str());
-        let insert_sql = build_insert_sql(&target_q, cols);
 
-        run_bgw_tx_fallible(|| {
+        let res = run_bgw_tx_fallible(|| {
             let outcome: Result<Result<(), String>, spi::Error> = Spi::connect_mut(|client| {
                 client.update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])?;
                 client.update(&format!("DELETE FROM {target_q}"), None, &[])?;
-                for (row, weight) in deltas {
-                    if *weight < 0 {
-                        return Ok(Err(format!(
-                            "unexpected negative weight {weight} during cold-start snapshot"
-                        )));
+
+                let checkpoint_uuid = {
+                    let mut writer = SpiInitialWriter {
+                        client,
+                        target_q: &target_q,
+                        cols,
+                        key_cols: key_cols.as_deref(),
+                    };
+                    match populate(&mut writer) {
+                        Ok(cp) => cp,
+                        Err(msg) => return Ok(Err(msg)),
                     }
-                    for _ in 0..*weight {
-                        exec_insert_row(client, &insert_sql, row)?;
-                    }
-                }
+                };
+
+                let cp_uuid_str = checkpoint_uuid.map(|u| u.to_string());
+                let cp_lsn_str = cp_uuid_str.as_ref().map(|_| lsn_str.as_str());
                 client.update(
                     "UPDATE dogpaddle.views
                      SET status = $1,
@@ -74,7 +103,11 @@ impl DeltaSink for SpiDeltaSink {
                     view.view_id
                 )),
             }
-        })
+        });
+        if res.is_ok() {
+            shmem::bump_catalog_epoch();
+        }
+        res
     }
 
     fn apply_deltas_tx(
@@ -85,31 +118,20 @@ impl DeltaSink for SpiDeltaSink {
     ) -> Result<(), String> {
         let target_q = quote_qualified(&view.target_schema, &view.target_table);
         let cols = &view.plan.output_columns;
+        let key_cols = view.plan.unique_key_columns();
         let lsn_str = end_lsn.to_string();
-        let insert_sql = build_insert_sql(&target_q, cols);
-        let delete_sql = build_delete_sql(&target_q, cols);
 
         run_bgw_tx_fallible(|| {
             let outcome: Result<Result<(), String>, spi::Error> = Spi::connect_mut(|client| {
                 client.update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])?;
-
-                for (row, weight) in deltas {
-                    if *weight < 0 {
-                        let to_delete = -*weight;
-                        let deleted = exec_delete_rows(client, &delete_sql, row, to_delete)?;
-                        if deleted != to_delete as usize {
-                            return Ok(Err(format!(
-                                "retraction rowcount mismatch on {target_q}: expected {to_delete}, deleted {deleted} for row {row:?}"
-                            )));
-                        }
-                    }
-                }
-                for (row, weight) in deltas {
-                    if *weight > 0 {
-                        for _ in 0..*weight {
-                            exec_insert_row(client, &insert_sql, row)?;
-                        }
-                    }
+                if let Err(msg) = apply_deltas_with_client(
+                    client,
+                    &target_q,
+                    cols,
+                    key_cols.as_deref(),
+                    deltas,
+                ) {
+                    return Ok(Err(msg));
                 }
                 client.update(
                     "UPDATE dogpaddle.views
@@ -135,66 +157,363 @@ impl DeltaSink for SpiDeltaSink {
     }
 }
 
-fn build_insert_sql(target_q: &str, cols: &[ColumnSpec]) -> String {
+fn apply_deltas_with_client(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: Option<&[usize]>,
+    deltas: &[(Row, i64)],
+) -> Result<(), String> {
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    if let Some(keys) = key_cols
+        && try_apply_keyed_deltas(client, target_q, cols, keys, deltas)?
+    {
+        return Ok(());
+    }
+    exec_batch_delete_bag(client, target_q, cols, deltas)?;
+    exec_batch_insert(client, target_q, cols, deltas)?;
+    Ok(())
+}
+
+/// Attempt the 2B keyed fast path (`DELETE ... USING unnest` + `INSERT ... ON CONFLICT`).
+/// Returns `Ok(false)` to fall back to the 2A universal bag path if any entry has
+/// non-unit weight or duplicate `+/-1` entries for the same key in this batch.
+fn try_apply_keyed_deltas(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    deltas: &[(Row, i64)],
+) -> Result<bool, String> {
+    let mut grouped: HashMap<Vec<&Value>, (bool, Option<&Row>)> = HashMap::with_capacity(deltas.len());
+    for (row, weight) in deltas {
+        if *weight != 1 && *weight != -1 {
+            return Ok(false);
+        }
+        let key: Vec<&Value> = key_cols.iter().map(|&i| row.get(i)).collect();
+        let entry = grouped.entry(key).or_insert((false, None));
+        if *weight == -1 {
+            if entry.0 {
+                return Ok(false);
+            }
+            entry.0 = true;
+        } else {
+            if entry.1.is_some() {
+                return Ok(false);
+            }
+            entry.1 = Some(row);
+        }
+    }
+
+    let mut delete_keys: Vec<Vec<&Value>> = Vec::new();
+    let mut upsert_rows: Vec<&Row> = Vec::new();
+    for (key, (has_del, ins_row)) in grouped {
+        match (has_del, ins_row) {
+            (true, None) => delete_keys.push(key),
+            (_, Some(row)) => upsert_rows.push(row),
+            (false, None) => {}
+        }
+    }
+
+    if !delete_keys.is_empty() {
+        let mut by_mask: HashMap<Vec<bool>, Vec<Vec<&Value>>> = HashMap::new();
+        for key in delete_keys {
+            let mask: Vec<bool> = key.iter().map(|v| v.is_null()).collect();
+            by_mask.entry(mask).or_default().push(key);
+        }
+        for (mask, group_keys) in by_mask {
+            let non_null_pos: Vec<usize> = mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, is_null)| if !*is_null { Some(i) } else { None })
+                .collect();
+            let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
+            for chunk in group_keys.chunks(SINK_BATCH_SIZE) {
+                let mut col_vecs: Vec<Vec<Option<String>>> =
+                    vec![Vec::with_capacity(chunk.len()); non_null_pos.len()];
+                for key in chunk {
+                    for (out_i, &src_i) in non_null_pos.iter().enumerate() {
+                        col_vecs[out_i].push(key[src_i].to_pg_text());
+                    }
+                }
+                let args: Vec<DatumWithOid<'_>> =
+                    col_vecs.into_iter().map(DatumWithOid::from).collect();
+                let table = client
+                    .update(&sql, None, &args)
+                    .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
+                let deleted = table.len();
+                if deleted != chunk.len() {
+                    return Err(format!(
+                        "retraction rowcount mismatch on {target_q}: expected {}, deleted {deleted}",
+                        chunk.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !upsert_rows.is_empty() {
+        let sql = build_keyed_upsert_sql(target_q, cols, key_cols);
+        for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
+            let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), cols.len());
+            let args: Vec<DatumWithOid<'_>> =
+                col_vecs.into_iter().map(DatumWithOid::from).collect();
+            client
+                .update(&sql, None, &args)
+                .map_err(|e| format!("keyed batch upsert on {target_q} failed: {e}"))?;
+        }
+    }
+
+    Ok(true)
+}
+
+fn exec_batch_delete_bag(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    deltas: &[(Row, i64)],
+) -> Result<(), String> {
+    let mut by_mask: HashMap<Vec<bool>, Vec<(&Row, i64)>> = HashMap::new();
+    for (r, w) in deltas {
+        if *w < 0 {
+            let mask: Vec<bool> = r.0.iter().map(|v| v.is_null()).collect();
+            by_mask.entry(mask).or_default().push((r, -*w));
+        }
+    }
+    if by_mask.is_empty() {
+        return Ok(());
+    }
+    for (mask, neg) in by_mask {
+        let non_null_cols: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, is_null)| if !*is_null { Some(i) } else { None })
+            .collect();
+        let sql = build_bag_delete_sql(target_q, cols, &mask, &non_null_cols);
+        for chunk in neg.chunks(SINK_BATCH_SIZE) {
+            let mut col_vecs: Vec<Vec<Option<String>>> =
+                vec![Vec::with_capacity(chunk.len()); non_null_cols.len()];
+            let mut cnt_vec: Vec<i64> = Vec::with_capacity(chunk.len());
+            let mut expected: usize = 0;
+            for (r, c) in chunk {
+                for (out_i, &col_i) in non_null_cols.iter().enumerate() {
+                    col_vecs[out_i].push(r.get(col_i).to_pg_text());
+                }
+                cnt_vec.push(*c);
+                expected += *c as usize;
+            }
+
+            let mut args: Vec<DatumWithOid<'_>> =
+                col_vecs.into_iter().map(DatumWithOid::from).collect();
+            args.push(DatumWithOid::from(cnt_vec));
+
+            let table = client
+                .update(&sql, None, &args)
+                .map_err(|e| format!("batch bag delete on {target_q} failed: {e}"))?;
+            let deleted = table.len();
+            if deleted != expected {
+                return Err(format!(
+                    "retraction rowcount mismatch on {target_q}: expected {expected}, deleted {deleted}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_batch_insert(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    deltas: &[(Row, i64)],
+) -> Result<(), String> {
+    let sql = build_batch_insert_sql(target_q, cols);
+    let mut batch: Vec<&Row> = Vec::with_capacity(SINK_BATCH_SIZE);
+    for (row, weight) in deltas {
+        if *weight <= 0 {
+            continue;
+        }
+        for _ in 0..*weight {
+            batch.push(row);
+            if batch.len() == SINK_BATCH_SIZE {
+                flush_insert_chunk(client, target_q, &sql, cols.len(), &batch)?;
+                batch.clear();
+            }
+        }
+    }
+    if !batch.is_empty() {
+        flush_insert_chunk(client, target_q, &sql, cols.len(), &batch)?;
+    }
+    Ok(())
+}
+
+fn flush_insert_chunk(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    sql: &str,
+    ncols: usize,
+    chunk: &[&Row],
+) -> Result<(), String> {
+    let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), ncols);
+    let args: Vec<DatumWithOid<'_>> = col_vecs.into_iter().map(DatumWithOid::from).collect();
+    client
+        .update(sql, None, &args)
+        .map_err(|e| format!("batch insert on {target_q} failed: {e}"))?;
+    Ok(())
+}
+
+fn transpose_rows_to_text_vecs<'a>(
+    rows: impl Iterator<Item = &'a Row> + Clone,
+    ncols: usize,
+) -> Vec<Vec<Option<String>>> {
+    let cap = rows.size_hint().0;
+    let mut col_vecs: Vec<Vec<Option<String>>> = (0..ncols)
+        .map(|_| Vec::with_capacity(cap))
+        .collect();
+    for row in rows {
+        for (i, v) in row.0.iter().enumerate() {
+            col_vecs[i].push(v.to_pg_text());
+        }
+    }
+    col_vecs
+}
+
+fn unnest_param_expr(param_idx: usize, pg_type: PgType) -> String {
+    match pg_type {
+        PgType::Text => format!("${param_idx}::text[]"),
+        other => format!("${param_idx}::text[]::{}[]", other.sql_name()),
+    }
+}
+
+fn build_batch_insert_sql(target_q: &str, cols: &[ColumnSpec]) -> String {
     let col_names: Vec<String> = cols.iter().map(|c| quote_ident(&c.name)).collect();
-    let placeholders: Vec<String> = cols
+    let unnest_args: Vec<String> = cols
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("${}::{}", i + 1, c.pg_type.sql_name()))
+        .map(|(i, c)| unnest_param_expr(i + 1, c.pg_type))
         .collect();
     format!(
-        "INSERT INTO {target_q} ({}) VALUES ({})",
+        "INSERT INTO {target_q} ({}) SELECT * FROM unnest({})",
         col_names.join(", "),
-        placeholders.join(", ")
+        unnest_args.join(", ")
     )
 }
 
-fn build_delete_sql(target_q: &str, cols: &[ColumnSpec]) -> String {
-    let preds: Vec<String> = cols
+fn build_bag_delete_sql(
+    target_q: &str,
+    cols: &[ColumnSpec],
+    null_mask: &[bool],
+    non_null_cols: &[usize],
+) -> String {
+    let mut req_cols: Vec<String> = non_null_cols
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            format!(
-                "{} IS NOT DISTINCT FROM ${}::{}",
-                quote_ident(&c.name),
-                i + 1,
-                c.pg_type.sql_name()
-            )
-        })
+        .map(|(p, _)| format!("_dp_c{p}"))
         .collect();
-    let limit_param = cols.len() + 1;
+    let mut unnest_args: Vec<String> = non_null_cols
+        .iter()
+        .enumerate()
+        .map(|(p, &col_i)| unnest_param_expr(p + 1, cols[col_i].pg_type))
+        .collect();
+    unnest_args.push(format!("${}::int8[]", non_null_cols.len() + 1));
+
+    let mut non_null_idx = 0usize;
+    let mut join_preds: Vec<String> = Vec::with_capacity(cols.len());
+    let mut part_cols: Vec<String> = Vec::with_capacity(non_null_cols.len());
+    for (i, c) in cols.iter().enumerate() {
+        let ident = quote_ident(&c.name);
+        if null_mask[i] {
+            join_preds.push(format!("t.{ident} IS NULL"));
+        } else {
+            let alias = format!("r._dp_c{non_null_idx}");
+            join_preds.push(format!("t.{ident} = {alias}"));
+            part_cols.push(alias);
+            non_null_idx += 1;
+        }
+    }
+    req_cols.push("_dp_cnt".to_string());
+
+    let window_order = if part_cols.is_empty() {
+        "ORDER BY t.ctid".to_string()
+    } else {
+        format!("PARTITION BY {} ORDER BY t.ctid", part_cols.join(", "))
+    };
+
     format!(
-        "DELETE FROM {target_q} WHERE ctid IN (SELECT ctid FROM {target_q} WHERE {} LIMIT ${limit_param})",
+        "WITH req({}) AS (SELECT * FROM unnest({})), \
+         matched AS ( \
+             SELECT t.ctid, r._dp_cnt, \
+                    row_number() OVER ({window_order}) AS _dp_rn \
+             FROM {target_q} t \
+             JOIN req r ON {} \
+         ) \
+         DELETE FROM {target_q} WHERE ctid IN (SELECT ctid FROM matched WHERE _dp_rn <= _dp_cnt)",
+        req_cols.join(", "),
+        unnest_args.join(", "),
+        join_preds.join(" AND ")
+    )
+}
+
+fn build_keyed_delete_sql(
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    null_mask: &[bool],
+    non_null_pos: &[usize],
+) -> String {
+    let mut non_null_idx = 0usize;
+    let mut preds: Vec<String> = Vec::with_capacity(key_cols.len());
+    for (pos, &col_idx) in key_cols.iter().enumerate() {
+        let ident = quote_ident(&cols[col_idx].name);
+        if null_mask[pos] {
+            preds.push(format!("t.{ident} IS NULL"));
+        } else {
+            preds.push(format!("t.{ident} = r._dp_k{non_null_idx}"));
+            non_null_idx += 1;
+        }
+    }
+    if non_null_pos.is_empty() {
+        return format!("DELETE FROM {target_q} t WHERE {}", preds.join(" AND "));
+    }
+    let alias_cols: Vec<String> = (0..non_null_pos.len()).map(|i| format!("_dp_k{i}")).collect();
+    let unnest_args: Vec<String> = non_null_pos
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| unnest_param_expr(i + 1, cols[key_cols[pos]].pg_type))
+        .collect();
+    format!(
+        "DELETE FROM {target_q} t USING unnest({}) AS r({}) WHERE {}",
+        unnest_args.join(", "),
+        alias_cols.join(", "),
         preds.join(" AND ")
     )
 }
 
-fn exec_insert_row(
-    client: &mut spi::SpiClient<'_>,
-    insert_sql: &str,
-    row: &Row,
-) -> Result<(), spi::Error> {
-    let text_params: Vec<Option<String>> = row.0.iter().map(|v| v.to_pg_text()).collect();
-    let args: Vec<DatumWithOid<'_>> = text_params
+fn build_keyed_upsert_sql(target_q: &str, cols: &[ColumnSpec], key_cols: &[usize]) -> String {
+    let base = build_batch_insert_sql(target_q, cols);
+    let key_idents: Vec<String> = key_cols
         .iter()
-        .map(|opt| DatumWithOid::from(opt.as_deref()))
+        .map(|&i| quote_ident(&cols[i].name))
         .collect();
-    client.update(insert_sql, None, &args)?;
-    Ok(())
-}
-
-fn exec_delete_rows(
-    client: &mut spi::SpiClient<'_>,
-    delete_sql: &str,
-    row: &Row,
-    limit: i64,
-) -> Result<usize, spi::Error> {
-    let text_params: Vec<Option<String>> = row.0.iter().map(|v| v.to_pg_text()).collect();
-    let mut args: Vec<DatumWithOid<'_>> = text_params
+    let key_set: HashSet<usize> = key_cols.iter().copied().collect();
+    let update_sets: Vec<String> = cols
         .iter()
-        .map(|opt| DatumWithOid::from(opt.as_deref()))
+        .enumerate()
+        .filter(|(i, _)| !key_set.contains(i))
+        .map(|(_, c)| {
+            let ident = quote_ident(&c.name);
+            format!("{ident} = EXCLUDED.{ident}")
+        })
         .collect();
-    args.push(DatumWithOid::from(limit));
-    let table = client.update(delete_sql, None, &args)?;
-    Ok(table.len())
+    if update_sets.is_empty() {
+        format!("{base} ON CONFLICT ({}) DO NOTHING", key_idents.join(", "))
+    } else {
+        format!(
+            "{base} ON CONFLICT ({}) DO UPDATE SET {}",
+            key_idents.join(", "),
+            update_sets.join(", ")
+        )
+    }
 }

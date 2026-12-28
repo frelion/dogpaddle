@@ -38,8 +38,19 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
         .map(|c| format!("{} {}", quote_ident(&c.name), c.pg_type.sql_name()))
         .collect();
     let create_table_sql = format!("CREATE TABLE {target_q} ({})", col_defs.join(", "));
-    let first_col_q = quote_ident(&plan.output_columns[0].name);
-    let create_idx_sql = format!("CREATE INDEX ON {target_q} ({first_col_q})");
+    let create_idx_sql = if let Some(key_cols) = plan.unique_key_columns() {
+        let key_idents: Vec<String> = key_cols
+            .iter()
+            .map(|&i| quote_ident(&plan.output_columns[i].name))
+            .collect();
+        format!(
+            "CREATE UNIQUE INDEX ON {target_q} ({}) NULLS NOT DISTINCT",
+            key_idents.join(", ")
+        )
+    } else {
+        let first_col_q = quote_ident(&plan.output_columns[0].name);
+        format!("CREATE INDEX ON {target_q} ({first_col_q})")
+    };
 
     let view_id: i64 = Spi::connect_mut(|client| {
         client.update(&create_table_sql, None, &[])?;
@@ -220,7 +231,7 @@ pub struct PgCatalogRepo;
 
 impl PgCatalogRepo {
     fn clear_cp_in_tx(view_id: i64) -> Result<(), String> {
-        run_bgw_tx_fallible(|| {
+        let res = run_bgw_tx_fallible(|| {
             Spi::connect_mut(|client| {
                 client.update(
                     "UPDATE dogpaddle.views
@@ -239,7 +250,11 @@ impl PgCatalogRepo {
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())
-        })
+        });
+        if res.is_ok() {
+            crate::kernel::shmem::bump_catalog_epoch();
+        }
+        res
     }
 
     fn query_confirmed_flush_in_tx(slot_name: &str) -> Result<Option<Lsn>, String> {
@@ -454,7 +469,7 @@ impl SupervisorCatalog for PgCatalogRepo {
         status: ViewStatus,
         last_error: Option<&str>,
     ) -> Result<(), String> {
-        run_bgw_tx_fallible(|| {
+        let res = run_bgw_tx_fallible(|| {
             Spi::connect_mut(|client| {
                 client.update(
                     "UPDATE dogpaddle.views
@@ -470,7 +485,11 @@ impl SupervisorCatalog for PgCatalogRepo {
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())
-        })
+        });
+        if res.is_ok() {
+            crate::kernel::shmem::bump_catalog_epoch();
+        }
+        res
     }
 
     fn query_slot_confirmed_flush(&self, slot_name: &str) -> Result<Option<Lsn>, String> {
@@ -498,7 +517,7 @@ impl SupervisorCatalog for PgCatalogRepo {
 
     fn finalize_drop_view_sql(&self, entry: &ViewScheduleEntry) -> Result<(), String> {
         let target_q = quote_qualified(&entry.target_schema, &entry.target_table);
-        run_bgw_tx_fallible(|| {
+        let res = run_bgw_tx_fallible(|| {
             Spi::connect_mut(|client| {
                 client.update(&format!("DROP TABLE IF EXISTS {target_q}"), None, &[])?;
                 client.update(
@@ -509,6 +528,10 @@ impl SupervisorCatalog for PgCatalogRepo {
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())
-        })
+        });
+        if res.is_ok() {
+            crate::kernel::shmem::bump_catalog_epoch();
+        }
+        res
     }
 }

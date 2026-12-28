@@ -344,11 +344,13 @@ pub struct LibpqSnapshotScanner {
 }
 
 impl SnapshotScanner for LibpqSnapshotScanner {
-    fn scan_snapshot(
+    fn scan_snapshot_chunks(
         &self,
         snapshot_name: &str,
         plan: &LogicalPlan,
-    ) -> Result<Vec<(usize, SourceMutation)>, String> {
+        chunk_size: usize,
+        on_chunk: &mut dyn FnMut(Vec<(usize, SourceMutation)>) -> Result<(), String>,
+    ) -> Result<(), String> {
         if snapshot_name.is_empty()
             || !snapshot_name
                 .bytes()
@@ -356,12 +358,12 @@ impl SnapshotScanner for LibpqSnapshotScanner {
         {
             return Err(format!("invalid exported snapshot name '{snapshot_name}'"));
         }
+        let fetch_rows = chunk_size.max(1);
 
         let conn = PgConn::connect(&self.sql_conninfo)?;
         conn.exec_ok("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
         conn.exec_ok(&format!("SET TRANSACTION SNAPSHOT '{snapshot_name}'"))?;
 
-        let mut mutations = Vec::new();
         for src in &plan.sources {
             let tbl_q = quote_qualified(&src.schema, &src.table);
             let select_cols: Vec<String> = src
@@ -369,45 +371,61 @@ impl SnapshotScanner for LibpqSnapshotScanner {
                 .iter()
                 .map(|c| format!("{}::text", quote_ident(&c.name)))
                 .collect();
-            let res = conn.exec_ok(&format!("SELECT {} FROM {tbl_q}", select_cols.join(", ")))?;
+            let declare_sql = format!(
+                "DECLARE dp_snap CURSOR FOR SELECT {} FROM {tbl_q}",
+                select_cols.join(", ")
+            );
+            conn.exec_ok(&declare_sql)?;
 
-            for row_idx in 0..res.ntuples() {
-                let mut vals = Vec::with_capacity(src.columns.len());
-                for (col_idx, col) in src.columns.iter().enumerate() {
-                    let val = match res.get_str(row_idx, col_idx as i32) {
-                        Some(s) => col.pg_type.parse_text(&s).map_err(|e| e.to_string())?,
-                        None => Value::Null,
-                    };
-                    vals.push(val);
+            let fetch_sql = format!("FETCH {fetch_rows} FROM dp_snap");
+            loop {
+                let res = conn.exec_ok(&fetch_sql)?;
+                let n = res.ntuples();
+                if n == 0 {
+                    break;
                 }
-                let row = Row::new(vals);
-                if let Some(pk_indices) = &src.pk_col_indices {
-                    let mut pk_vals = Vec::with_capacity(pk_indices.len());
-                    for &pi in pk_indices {
-                        let v = row.get(pi).clone();
-                        if v.is_null() {
-                            return Err(format!(
-                                "PK column '{}' on {}.{} unexpectedly NULL",
-                                src.columns[pi].name, src.schema, src.table
-                            ));
-                        }
-                        pk_vals.push(v);
+                let mut mutations = Vec::with_capacity(n as usize);
+                for row_idx in 0..n {
+                    let mut vals = Vec::with_capacity(src.columns.len());
+                    for (col_idx, col) in src.columns.iter().enumerate() {
+                        let val = match res.get_str(row_idx, col_idx as i32) {
+                            Some(s) => col.pg_type.parse_text(&s).map_err(|e| e.to_string())?,
+                            None => Value::Null,
+                        };
+                        vals.push(val);
                     }
-                    mutations.push((
-                        src.source_id,
-                        SourceMutation::MapInsert {
-                            pk: Row::new(pk_vals),
-                            row,
-                        },
-                    ));
-                } else {
-                    mutations.push((src.source_id, SourceMutation::BagDelta { row, weight: 1 }));
+                    let row = Row::new(vals);
+                    if let Some(pk_indices) = &src.pk_col_indices {
+                        let mut pk_vals = Vec::with_capacity(pk_indices.len());
+                        for &pi in pk_indices {
+                            let v = row.get(pi).clone();
+                            if v.is_null() {
+                                return Err(format!(
+                                    "PK column '{}' on {}.{} unexpectedly NULL",
+                                    src.columns[pi].name, src.schema, src.table
+                                ));
+                            }
+                            pk_vals.push(v);
+                        }
+                        mutations.push((
+                            src.source_id,
+                            SourceMutation::MapInsert {
+                                pk: Row::new(pk_vals),
+                                row,
+                            },
+                        ));
+                    } else {
+                        mutations.push((src.source_id, SourceMutation::BagDelta { row, weight: 1 }));
+                    }
                 }
+                on_chunk(mutations)?;
             }
+
+            conn.exec_ok("CLOSE dp_snap")?;
         }
 
         conn.exec_ok("COMMIT")?;
-        Ok(mutations)
+        Ok(())
     }
 }
 

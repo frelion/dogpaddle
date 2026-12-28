@@ -33,6 +33,10 @@ impl SessionObserver for PgSessionObserver {
         snapshot_session_config()
     }
 
+    fn catalog_epoch(&self) -> u64 {
+        crate::kernel::shmem::catalog_epoch()
+    }
+
     fn log(&self, msg: &str) {
         pgrx::log!("{msg}");
     }

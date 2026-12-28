@@ -16,6 +16,40 @@ pub struct LogicalPlan {
     pub root: PlanNode,
 }
 
+impl LogicalPlan {
+    /// Return output column indices forming a proven unique key under
+    /// `NULLS NOT DISTINCT` semantics, or `None` when duplicates may exist.
+    pub fn unique_key_columns(&self) -> Option<Vec<usize>> {
+        match &self.root {
+            PlanNode::Aggregate {
+                group_by,
+                output_exprs,
+                ..
+            } => {
+                if group_by.is_empty() {
+                    return None;
+                }
+                let mut key_cols = Vec::with_capacity(group_by.len());
+                for g in 0..group_by.len() {
+                    let out_idx = output_exprs
+                        .iter()
+                        .position(|e| matches!(e, Expr::Column(c) if *c == g))?;
+                    key_cols.push(out_idx);
+                }
+                Some(key_cols)
+            }
+            PlanNode::Distinct { .. } => {
+                if self.output_columns.is_empty() {
+                    None
+                } else {
+                    Some((0..self.output_columns.len()).collect())
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Column name + supported PostgreSQL type.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ColumnSpec {
@@ -89,4 +123,85 @@ pub enum SourceMutation {
     MapReplaceKey { old_pk: Row, new_pk: Row, row: Row },
     MapDelete { pk: Row },
     BagDelta { row: Row, weight: i64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{AggFunc, AggSpec};
+    use crate::types::PgType;
+
+    fn col(name: &str, ty: PgType) -> ColumnSpec {
+        ColumnSpec {
+            name: name.to_string(),
+            pg_type: ty,
+        }
+    }
+
+    #[test]
+    fn unique_key_columns_identifies_group_by_and_distinct() {
+        let group_plan = LogicalPlan {
+            sources: Vec::new(),
+            output_columns: vec![col("cnt", PgType::Int8), col("b", PgType::Text), col("a", PgType::Int4)],
+            root: PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                group_by: vec![Expr::Column(0), Expr::Column(1)],
+                aggs: vec![AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                }],
+                output_exprs: vec![Expr::Column(2), Expr::Column(1), Expr::Column(0)],
+            },
+        };
+        assert_eq!(group_plan.unique_key_columns(), Some(vec![2, 1]));
+
+        let global_agg = LogicalPlan {
+            sources: Vec::new(),
+            output_columns: vec![col("cnt", PgType::Int8)],
+            root: PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                group_by: Vec::new(),
+                aggs: vec![AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                }],
+                output_exprs: vec![Expr::Column(0)],
+            },
+        };
+        assert_eq!(global_agg.unique_key_columns(), None);
+
+        let missing_group_key = LogicalPlan {
+            sources: Vec::new(),
+            output_columns: vec![col("a", PgType::Int4), col("cnt", PgType::Int8)],
+            root: PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                group_by: vec![Expr::Column(0), Expr::Column(1)],
+                aggs: Vec::new(),
+                output_exprs: vec![Expr::Column(0), Expr::Column(2)],
+            },
+        };
+        assert_eq!(missing_group_key.unique_key_columns(), None);
+
+        let distinct_plan = LogicalPlan {
+            sources: Vec::new(),
+            output_columns: vec![col("a", PgType::Int4), col("b", PgType::Text)],
+            root: PlanNode::Distinct {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+            },
+        };
+        assert_eq!(distinct_plan.unique_key_columns(), Some(vec![0, 1]));
+
+        let scan_plan = LogicalPlan {
+            sources: Vec::new(),
+            output_columns: vec![col("a", PgType::Int4)],
+            root: PlanNode::Scan { source_id: 0 },
+        };
+        assert_eq!(scan_plan.unique_key_columns(), None);
+    }
 }
