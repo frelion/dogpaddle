@@ -9,10 +9,20 @@ use crate::catalog::PgCatalogRepo;
 use crate::journal::FsJournalReaderFactory;
 use crate::kernel::config::configured_worker_pool_size;
 use crate::kernel::extract_view_id_datum;
+use crate::kernel::latch::my_proc_pid;
+use crate::kernel::shmem;
 use crate::sink::SpiDeltaSink;
 
 use super::storage::FsStateStore;
 use super::{PgSessionObserver, init_bgw_worker};
+
+struct PoolPidGuard(usize, i32);
+
+impl Drop for PoolPidGuard {
+    fn drop(&mut self) {
+        shmem::unregister_pool_worker(self.0, self.1);
+    }
+}
 
 /// Entry point for one resident View Pool Worker shard.
 #[pg_guard]
@@ -24,6 +34,8 @@ pub extern "C-unwind" fn dogpaddle_pool_worker_main(arg: pg_sys::Datum) {
     let Some((_dbname, conn_infos)) = init_bgw_worker(&label) else {
         return;
     };
+    let _pid_guard = PoolPidGuard(shard_id, my_proc_pid());
+    shmem::register_pool_worker(shard_id, _pid_guard.1);
 
     let engine_factory = DbspEngineFactory;
     let state_store = FsStateStore::from_config(&conn_infos.data_directory);

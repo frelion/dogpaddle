@@ -23,6 +23,10 @@ pub(super) enum EngineCommand {
     Step {
         mutations: Vec<(usize, SourceMutation)>,
     },
+    Push {
+        mutations: Vec<(usize, SourceMutation)>,
+    },
+    CommitStep,
     Checkpoint,
     GcCheckpoints {
         keep: Uuid,
@@ -36,6 +40,7 @@ pub(super) enum EngineCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum EngineEvent {
     StepOutput { deltas: Vec<(Row, i64)> },
+    Pushed,
     Checkpointed(CheckpointInfo),
     GcComplete,
     Error(String),
@@ -94,6 +99,26 @@ pub(super) fn worker_main(
                 }
                 let deltas = handles.take_output_deltas();
                 if evt_tx.send(EngineEvent::StepOutput { deltas }).is_err() {
+                    break;
+                }
+            }
+            EngineCommand::Push { mutations } => {
+                let evt = match handles.push_mutations(mutations) {
+                    Ok(()) => EngineEvent::Pushed,
+                    Err(err) => EngineEvent::Error(err),
+                };
+                if evt_tx.send(evt).is_err() {
+                    break;
+                }
+            }
+            EngineCommand::CommitStep => {
+                let evt = match dbsp_handle.transaction() {
+                    Ok(()) => EngineEvent::StepOutput {
+                        deltas: handles.take_output_deltas(),
+                    },
+                    Err(err) => EngineEvent::Error(format!("dbsp transaction error: {err}")),
+                };
+                if evt_tx.send(evt).is_err() {
                     break;
                 }
             }

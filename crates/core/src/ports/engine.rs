@@ -33,6 +33,10 @@ pub struct EngineLaunchConfig {
 /// One live incremental compute engine instance.
 pub trait ComputeEngine {
     fn step(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<Vec<(Row, i64)>, String>;
+    /// Stage one chunk of a large committed transaction without stepping the circuit yet.
+    fn push_mutations(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<(), String>;
+    /// Execute one atomic DBSP transaction across all staged mutations and return output deltas.
+    fn commit_step(&self) -> Result<Vec<(Row, i64)>, String>;
     fn checkpoint(&self) -> Result<CheckpointInfo, String>;
     fn gc_checkpoints(&self, keep: Uuid) -> Result<(), String>;
     fn shutdown(self);

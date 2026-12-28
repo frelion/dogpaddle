@@ -164,6 +164,7 @@ fn reconcile_view_entry<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
     entry: &crate::ports::ViewScheduleEntry,
     slot_fuse_tripped: bool,
+    shared_slot_ready: bool,
     bootstrap_cap: usize,
 ) -> bool
 where
@@ -199,7 +200,7 @@ where
                 deps.workers.terminate_bootstrap(entry.view_id);
                 deps.state_store.remove_dir(entry.view_id);
                 let _ = deps.catalog.clear_checkpoint_for_resync(entry.view_id);
-                if deps.workers.running_bootstrap_count() < bootstrap_cap {
+                if shared_slot_ready && deps.workers.running_bootstrap_count() < bootstrap_cap {
                     deps.workers.spawn_bootstrap(entry);
                 }
             }
@@ -207,6 +208,7 @@ where
         }
         ViewStatus::Initializing | ViewStatus::Resyncing => {
             if !slot_fuse_tripped
+                && shared_slot_ready
                 && !deps.workers.is_bootstrap_running(entry.view_id)
                 && deps.workers.running_bootstrap_count() < bootstrap_cap
             {
@@ -303,11 +305,25 @@ where
     let union_tables = std::mem::take(&mut summary.union_tables);
     let slot_fuse_tripped = summary.runnable_count > 0
         && reconcile_shared_pipeline(deps, &entries, union_tables);
+    let shared_slot_ready = summary.runnable_count > 0
+        && !slot_fuse_tripped
+        && matches!(
+            deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME),
+            Ok(Some(_))
+        );
 
     let bootstrap_cap = deps.max_bootstrap_workers.max(1);
     let remaining_after_drops = entries
         .iter()
-        .filter(|entry| reconcile_view_entry(deps, entry, slot_fuse_tripped, bootstrap_cap))
+        .filter(|entry| {
+            reconcile_view_entry(
+                deps,
+                entry,
+                slot_fuse_tripped,
+                shared_slot_ready,
+                bootstrap_cap,
+            )
+        })
         .count();
 
     reconcile_idle_or_gc(deps, &summary, remaining_after_drops, slot_fuse_tripped);

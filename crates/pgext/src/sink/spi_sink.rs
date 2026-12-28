@@ -23,10 +23,14 @@ use crate::catalog::{quote_ident, quote_qualified};
 use crate::kernel::shmem;
 use crate::kernel::spi_tx::run_bgw_spi_mut;
 
-const SINK_BATCH_SIZE: usize = 2000;
+const SINK_BATCH_SIZE: usize = 4000;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpiDeltaSink;
+
+fn text_array_oids(count: usize) -> Vec<PgOid> {
+    vec![PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID); count]
+}
 
 impl DeltaSink for SpiDeltaSink {
     fn run_initial_tx(
@@ -163,12 +167,12 @@ fn try_apply_keyed_deltas(
                 return Ok(false);
             }
             entry.0 = true;
-        } else {
-            if entry.1.is_some() {
-                return Ok(false);
-            }
-            entry.1 = Some(row);
+            continue;
         }
+        if entry.1.is_some() {
+            return Ok(false);
+        }
+        entry.1 = Some(row);
     }
 
     let mut delete_keys: Vec<Vec<&Value>> = Vec::new();
@@ -182,55 +186,86 @@ fn try_apply_keyed_deltas(
     }
 
     if !delete_keys.is_empty() {
-        let mut by_mask: HashMap<Vec<bool>, Vec<Vec<&Value>>> = HashMap::new();
-        for key in delete_keys {
-            let mask: Vec<bool> = key.iter().map(|v| v.is_null()).collect();
-            by_mask.entry(mask).or_default().push(key);
+        exec_keyed_deletes(client, target_q, cols, key_cols, delete_keys)?;
+    }
+    if !upsert_rows.is_empty() {
+        exec_keyed_upserts(client, target_q, cols, key_cols, &upsert_rows)?;
+    }
+    Ok(true)
+}
+
+fn exec_keyed_deletes(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    delete_keys: Vec<Vec<&Value>>,
+) -> Result<(), String> {
+    let mut by_mask: HashMap<Vec<bool>, Vec<Vec<&Value>>> = HashMap::new();
+    for key in delete_keys {
+        let mask: Vec<bool> = key.iter().map(|v| v.is_null()).collect();
+        by_mask.entry(mask).or_default().push(key);
+    }
+    for (mask, group_keys) in by_mask {
+        let non_null_pos: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, is_null)| (!*is_null).then_some(i))
+            .collect();
+        let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
+        if non_null_pos.is_empty() {
+            client
+                .update(&sql, None, &[])
+                .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
+            continue;
         }
-        for (mask, group_keys) in by_mask {
-            let non_null_pos: Vec<usize> = mask
-                .iter()
-                .enumerate()
-                .filter_map(|(i, is_null)| if !*is_null { Some(i) } else { None })
-                .collect();
-            let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
-            for chunk in group_keys.chunks(SINK_BATCH_SIZE) {
-                let mut col_vecs: Vec<Vec<Option<String>>> =
-                    vec![Vec::with_capacity(chunk.len()); non_null_pos.len()];
-                for key in chunk {
-                    for (out_i, &src_i) in non_null_pos.iter().enumerate() {
-                        col_vecs[out_i].push(key[src_i].to_pg_text());
-                    }
+        let stmt = client
+            .prepare_mut(&sql, &text_array_oids(non_null_pos.len()))
+            .map_err(|e| format!("prepare keyed delete on {target_q} failed: {e}"))?;
+        for chunk in group_keys.chunks(SINK_BATCH_SIZE) {
+            let mut col_vecs: Vec<Vec<Option<String>>> =
+                vec![Vec::with_capacity(chunk.len()); non_null_pos.len()];
+            for key in chunk {
+                for (out_i, &src_i) in non_null_pos.iter().enumerate() {
+                    col_vecs[out_i].push(key[src_i].to_pg_text());
                 }
-                let args: Vec<DatumWithOid<'_>> =
-                    col_vecs.into_iter().map(DatumWithOid::from).collect();
-                let table = client
-                    .update(&sql, None, &args)
-                    .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
-                let deleted = table.len();
-                if deleted != chunk.len() {
-                    return Err(format!(
-                        "retraction rowcount mismatch on {target_q}: expected {}, deleted {deleted}",
-                        chunk.len()
-                    ));
-                }
+            }
+            let args: Vec<DatumWithOid<'_>> =
+                col_vecs.into_iter().map(DatumWithOid::from).collect();
+            let table = client
+                .update(&stmt, None, &args)
+                .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
+            if table.len() != chunk.len() {
+                return Err(format!(
+                    "retraction rowcount mismatch on {target_q}: expected {}, deleted {}",
+                    chunk.len(),
+                    table.len()
+                ));
             }
         }
     }
+    Ok(())
+}
 
-    if !upsert_rows.is_empty() {
-        let sql = build_keyed_upsert_sql(target_q, cols, key_cols);
-        for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
-            let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), cols.len());
-            let args: Vec<DatumWithOid<'_>> =
-                col_vecs.into_iter().map(DatumWithOid::from).collect();
-            client
-                .update(&sql, None, &args)
-                .map_err(|e| format!("keyed batch upsert on {target_q} failed: {e}"))?;
-        }
+fn exec_keyed_upserts(
+    client: &mut spi::SpiClient<'_>,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    upsert_rows: &[&Row],
+) -> Result<(), String> {
+    let sql = build_keyed_upsert_sql(target_q, cols, key_cols);
+    let stmt = client
+        .prepare_mut(&sql, &text_array_oids(cols.len()))
+        .map_err(|e| format!("prepare keyed upsert on {target_q} failed: {e}"))?;
+    for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
+        let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), cols.len());
+        let args: Vec<DatumWithOid<'_>> = col_vecs.into_iter().map(DatumWithOid::from).collect();
+        client
+            .update(&stmt, None, &args)
+            .map_err(|e| format!("keyed batch upsert on {target_q} failed: {e}"))?;
     }
-
-    Ok(true)
+    Ok(())
 }
 
 fn exec_batch_delete_bag(
@@ -253,9 +288,14 @@ fn exec_batch_delete_bag(
         let non_null_cols: Vec<usize> = mask
             .iter()
             .enumerate()
-            .filter_map(|(i, is_null)| if !*is_null { Some(i) } else { None })
+            .filter_map(|(i, is_null)| (!*is_null).then_some(i))
             .collect();
         let sql = build_bag_delete_sql(target_q, cols, &mask, &non_null_cols);
+        let mut arg_oids = text_array_oids(non_null_cols.len());
+        arg_oids.push(PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID));
+        let stmt = client
+            .prepare_mut(&sql, &arg_oids)
+            .map_err(|e| format!("prepare bag delete on {target_q} failed: {e}"))?;
         for chunk in neg.chunks(SINK_BATCH_SIZE) {
             let mut col_vecs: Vec<Vec<Option<String>>> =
                 vec![Vec::with_capacity(chunk.len()); non_null_cols.len()];
@@ -268,18 +308,16 @@ fn exec_batch_delete_bag(
                 cnt_vec.push(*c);
                 expected += *c as usize;
             }
-
             let mut args: Vec<DatumWithOid<'_>> =
                 col_vecs.into_iter().map(DatumWithOid::from).collect();
             args.push(DatumWithOid::from(cnt_vec));
-
             let table = client
-                .update(&sql, None, &args)
+                .update(&stmt, None, &args)
                 .map_err(|e| format!("batch bag delete on {target_q} failed: {e}"))?;
-            let deleted = table.len();
-            if deleted != expected {
+            if table.len() != expected {
                 return Err(format!(
-                    "retraction rowcount mismatch on {target_q}: expected {expected}, deleted {deleted}"
+                    "retraction rowcount mismatch on {target_q}: expected {expected}, deleted {}",
+                    table.len()
                 ));
             }
         }
@@ -294,6 +332,9 @@ fn exec_batch_insert(
     deltas: &[(Row, i64)],
 ) -> Result<(), String> {
     let sql = build_batch_insert_sql(target_q, cols);
+    let stmt = client
+        .prepare_mut(&sql, &text_array_oids(cols.len()))
+        .map_err(|e| format!("prepare batch insert on {target_q} failed: {e}"))?;
     let mut batch: Vec<&Row> = Vec::with_capacity(SINK_BATCH_SIZE);
     for (row, weight) in deltas {
         if *weight <= 0 {
@@ -302,28 +343,28 @@ fn exec_batch_insert(
         for _ in 0..*weight {
             batch.push(row);
             if batch.len() == SINK_BATCH_SIZE {
-                flush_insert_chunk(client, target_q, &sql, cols.len(), &batch)?;
+                flush_insert_chunk(client, target_q, &stmt, cols.len(), &batch)?;
                 batch.clear();
             }
         }
     }
     if !batch.is_empty() {
-        flush_insert_chunk(client, target_q, &sql, cols.len(), &batch)?;
+        flush_insert_chunk(client, target_q, &stmt, cols.len(), &batch)?;
     }
     Ok(())
 }
 
-fn flush_insert_chunk(
-    client: &mut spi::SpiClient<'_>,
+fn flush_insert_chunk<'a>(
+    client: &mut spi::SpiClient<'a>,
     target_q: &str,
-    sql: &str,
+    stmt: &spi::PreparedStatement<'a>,
     ncols: usize,
     chunk: &[&Row],
 ) -> Result<(), String> {
     let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), ncols);
     let args: Vec<DatumWithOid<'_>> = col_vecs.into_iter().map(DatumWithOid::from).collect();
     client
-        .update(sql, None, &args)
+        .update(stmt, None, &args)
         .map_err(|e| format!("batch insert on {target_q} failed: {e}"))?;
     Ok(())
 }

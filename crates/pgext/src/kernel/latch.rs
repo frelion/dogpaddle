@@ -43,3 +43,19 @@ pub fn my_proc_pid() -> i32 {
     // SAFETY: `MyProcPid` is initialized for every PG backend/BGW process.
     unsafe { pg_sys::MyProcPid }
 }
+
+/// Best-effort wakeup of another PostgreSQL backend's `MyLatch` by PID.
+pub fn set_backend_latch(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `BackendPidGetProc` looks up a `PGPROC` slot in PG's fixed
+    // shared-memory `allProcs` array; `SetLatch` on a non-null `procLatch`
+    // is lock-free and benign even if the backend just exited.
+    unsafe {
+        let proc = pg_sys::BackendPidGetProc(pid);
+        if !proc.is_null() {
+            pg_sys::SetLatch(&raw mut (*proc).procLatch);
+        }
+    }
+}

@@ -81,6 +81,8 @@ struct MountedView<E: ComputeEngine, R: JournalReader> {
     pending_empty_lsn: Option<Lsn>,
     skipped_empty_batches: u32,
     last_applied_flush_at: Instant,
+    /// Active committed multi-chunk tx currently staged into DBSP: `(commit_lsn, pushed_any)`.
+    staged_chunk_tx: Option<(Lsn, bool)>,
 }
 
 const EMPTY_BATCH_FLUSH_INTERVAL: u32 = 16;
@@ -329,6 +331,7 @@ where
         pending_empty_lsn: None,
         skipped_empty_batches: 0,
         last_applied_flush_at: Instant::now(),
+        staged_chunk_tx: None,
     })
 }
 
@@ -373,6 +376,160 @@ where
     Ok(())
 }
 
+fn apply_header_relations<E: ComputeEngine, R: JournalReader>(
+    mv: &mut MountedView<E, R>,
+    header_rels: Vec<Vec<u8>>,
+) -> Result<Option<StepResult>, String> {
+    for raw_rel in header_rels {
+        let msg = decode_pgoutput(&raw_rel)
+            .map_err(|e| format!("journal relation decode error: {e}"))?;
+        if let DecodedPlanDml::SchemaDrift(reason) =
+            decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)?
+        {
+            return Ok(Some(StepResult::Invalidated(reason)));
+        }
+    }
+    Ok(None)
+}
+
+fn record_empty_batch<E: ComputeEngine, R: JournalReader, D: DeltaSink>(
+    mv: &mut MountedView<E, R>,
+    sink: &D,
+    batch_end: Lsn,
+) -> Result<StepResult, String> {
+    mv.cursor_lsn = batch_end;
+    mv.pending_empty_lsn = Some(batch_end);
+    mv.skipped_empty_batches += 1;
+    if mv.skipped_empty_batches >= EMPTY_BATCH_FLUSH_INTERVAL
+        || mv.last_applied_flush_at.elapsed() >= EMPTY_BATCH_FLUSH_MAX_AGE
+    {
+        flush_pending_empty_lsn(mv, sink)?;
+    }
+    Ok(StepResult::Progressed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_live_deltas<E, R, K, D, O>(
+    mv: &mut MountedView<E, R>,
+    deltas: &[(crate::types::Row, i64)],
+    batch_end: Lsn,
+    live_mut_txs: u64,
+    catalog: &K,
+    sink: &D,
+    observer: &O,
+    cfg: SessionConfig,
+) -> Result<(), String>
+where
+    E: ComputeEngine,
+    R: JournalReader,
+    K: ViewCatalog,
+    D: DeltaSink,
+    O: SessionObserver,
+{
+    sink.apply_deltas_tx(&mv.view, deltas, batch_end)?;
+    mv.watermark.advance_applied(batch_end);
+    mv.cursor_lsn = batch_end;
+    mv.pending_empty_lsn = None;
+    mv.skipped_empty_batches = 0;
+    mv.last_applied_flush_at = Instant::now();
+    mv.tx_since_checkpoint += live_mut_txs;
+    if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg) {
+        persist_checkpoint_and_gc(mv, catalog, observer)?;
+    }
+    Ok(())
+}
+
+enum PushOutcome {
+    Pushed(bool),
+    Stop(StepResult),
+}
+
+fn push_relevant_payloads<E: ComputeEngine, R: JournalReader>(
+    mv: &mut MountedView<E, R>,
+    rel_ids: &[u32],
+    payloads: &[Vec<u8>],
+) -> Result<PushOutcome, String> {
+    if !rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid)) {
+        return Ok(PushOutcome::Pushed(false));
+    }
+    let muts = match decode_tx_payloads(payloads, &mut mv.relations, &mv.view.plan)? {
+        TxDecodeOutcome::Mutations(ms) => ms,
+        TxDecodeOutcome::NeedsResync => return Ok(PushOutcome::Stop(StepResult::NeedsResync)),
+        TxDecodeOutcome::Invalidated(reason) => {
+            return Ok(PushOutcome::Stop(StepResult::Invalidated(reason)));
+        }
+    };
+    if muts.is_empty() {
+        return Ok(PushOutcome::Pushed(false));
+    }
+    mv.engine.push_mutations(muts)?;
+    Ok(PushOutcome::Pushed(true))
+}
+
+fn handle_tx_chunk<E: ComputeEngine, R: JournalReader>(
+    mv: &mut MountedView<E, R>,
+    relations: Vec<Vec<u8>>,
+    commit_lsn: Lsn,
+    chunk: crate::wire::JournalTxChunk,
+) -> Result<StepResult, String> {
+    if let Some(res) = apply_header_relations(mv, relations)? {
+        return Ok(res);
+    }
+    let pushed_now = match push_relevant_payloads(mv, &chunk.rel_ids, &chunk.payloads)? {
+        PushOutcome::Pushed(pushed) => pushed,
+        PushOutcome::Stop(res) => return Ok(res),
+    };
+    let prev_had = mv
+        .staged_chunk_tx
+        .is_some_and(|(lsn, had)| lsn == commit_lsn && had);
+    mv.staged_chunk_tx = Some((commit_lsn, prev_had || pushed_now));
+    Ok(StepResult::Progressed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_staged_chunk_tx<E, R, K, D, O>(
+    mv: &mut MountedView<E, R>,
+    staged_lsn: Lsn,
+    had_staged: bool,
+    tail_tx: crate::wire::JournalTxRecord,
+    catalog: &K,
+    sink: &D,
+    observer: &O,
+    cfg: SessionConfig,
+) -> Result<StepResult, String>
+where
+    E: ComputeEngine,
+    R: JournalReader,
+    K: ViewCatalog,
+    D: DeltaSink,
+    O: SessionObserver,
+{
+    let pushed_tail = match push_relevant_payloads(mv, &tail_tx.rel_ids, &tail_tx.payloads)? {
+        PushOutcome::Pushed(pushed) => pushed,
+        PushOutcome::Stop(res) => return Ok(res),
+    };
+    let end = tail_tx.commit_lsn.max(staged_lsn);
+    if !had_staged && !pushed_tail {
+        if end <= mv.watermark.applied() {
+            mv.cursor_lsn = end;
+            return Ok(StepResult::Progressed);
+        }
+        return record_empty_batch(mv, sink, end);
+    }
+    let deltas = mv.engine.commit_step()?;
+    if end <= mv.watermark.applied() {
+        mv.cursor_lsn = end;
+        observer.log(&format!(
+            "dogpaddle[view={}]: silent-replayed chunked tx at LSN {end} (applied_lsn={})",
+            mv.view.view_name,
+            mv.watermark.applied()
+        ));
+        return Ok(StepResult::Progressed);
+    }
+    apply_live_deltas(mv, &deltas, end, 1, catalog, sink, observer, cfg)?;
+    Ok(StepResult::Progressed)
+}
+
 fn step_mounted_view<E, R, K, D, O>(
     mv: &mut MountedView<E, R>,
     catalog: &K,
@@ -408,17 +565,25 @@ where
             }
             return Ok(StepResult::Idle);
         }
+        JournalRead::TxChunk {
+            relations,
+            commit_lsn,
+            chunk,
+        } => return handle_tx_chunk(mv, relations, commit_lsn, chunk),
         JournalRead::Batch { relations, txs } => (relations, txs),
     };
 
-    for raw_rel in header_rels {
-        let msg = decode_pgoutput(&raw_rel)
-            .map_err(|e| format!("journal relation decode error: {e}"))?;
-        if let DecodedPlanDml::SchemaDrift(reason) =
-            decode_plan_dml(msg, &mut mv.relations, &mv.view.plan)?
-        {
-            return Ok(StepResult::Invalidated(reason));
-        }
+    if let Some(res) = apply_header_relations(mv, header_rels)? {
+        return Ok(res);
+    }
+
+    if let Some((staged_lsn, had_staged)) = mv.staged_chunk_tx.take() {
+        let Some(tail_tx) = txs.into_iter().next() else {
+            return Ok(StepResult::Progressed);
+        };
+        return finish_staged_chunk_tx(
+            mv, staged_lsn, had_staged, tail_tx, catalog, sink, observer, cfg,
+        );
     }
 
     let mut live_mutations: Vec<(usize, SourceMutation)> = Vec::new();
@@ -463,28 +628,10 @@ where
 
     if let Some(batch_end) = live_last_lsn {
         if live_mutations.is_empty() {
-            mv.cursor_lsn = batch_end;
-            mv.pending_empty_lsn = Some(batch_end);
-            mv.skipped_empty_batches += 1;
-            if mv.skipped_empty_batches >= EMPTY_BATCH_FLUSH_INTERVAL
-                || mv.last_applied_flush_at.elapsed() >= EMPTY_BATCH_FLUSH_MAX_AGE
-            {
-                flush_pending_empty_lsn(mv, sink)?;
-            }
-            return Ok(StepResult::Progressed);
+            return record_empty_batch(mv, sink, batch_end);
         }
-
         let deltas = mv.engine.step(live_mutations)?;
-        sink.apply_deltas_tx(&mv.view, &deltas, batch_end)?;
-        mv.watermark.advance_applied(batch_end);
-        mv.cursor_lsn = batch_end;
-        mv.pending_empty_lsn = None;
-        mv.skipped_empty_batches = 0;
-        mv.last_applied_flush_at = Instant::now();
-        mv.tx_since_checkpoint += live_mut_txs;
-        if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg) {
-            persist_checkpoint_and_gc(mv, catalog, observer)?;
-        }
+        apply_live_deltas(mv, &deltas, batch_end, live_mut_txs, catalog, sink, observer, cfg)?;
     }
     Ok(StepResult::Progressed)
 }

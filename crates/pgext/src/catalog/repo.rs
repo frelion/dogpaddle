@@ -60,7 +60,7 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
             &format!(
                 "CREATE TRIGGER dogpaddle_guard_dml
                  BEFORE INSERT OR UPDATE OR DELETE ON {target_q}
-                 FOR EACH ROW EXECUTE FUNCTION dogpaddle._block_direct_dml()"
+                 FOR EACH STATEMENT EXECUTE FUNCTION dogpaddle._block_direct_dml()"
             ),
             None,
             &[],

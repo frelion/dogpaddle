@@ -107,6 +107,26 @@ impl ComputeEngine for EngineHandle {
         }
     }
 
+    fn push_mutations(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<(), String> {
+        self.send(EngineCommand::Push { mutations })?;
+        match self.recv()? {
+            EngineEvent::Pushed => Ok(()),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
+    fn commit_step(&self) -> Result<Vec<(Row, i64)>, String> {
+        self.send(EngineCommand::CommitStep)?;
+        match self.recv()? {
+            EngineEvent::StepOutput { deltas } => Ok(deltas),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
     fn checkpoint(&self) -> Result<CheckpointInfo, String> {
         self.send(EngineCommand::Checkpoint)?;
         match self.recv()? {

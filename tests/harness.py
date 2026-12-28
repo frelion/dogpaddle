@@ -355,8 +355,7 @@ class PgCluster:
                 "supervisor did not log clean exit"
             )
 
-    def peak_rss_mb(self) -> dict[str, float]:
-        """VmHWM (MB) of every postmaster child, keyed by `pid:cmdline`."""
+    def _proc_mem_mb(self, field: str) -> dict[str, float]:
         pm = int((self.data / "postmaster.pid").read_text().splitlines()[0])
         out: dict[str, float] = {}
         for p in Path("/proc").iterdir():
@@ -367,7 +366,7 @@ class PgCluster:
                 ppid = int(next(l for l in stat.splitlines() if l.startswith("PPid:")).split()[1])
                 if ppid != pm:
                     continue
-                hwm = next((l for l in stat.splitlines() if l.startswith("VmHWM:")), None)
+                val = next((l for l in stat.splitlines() if l.startswith(field)), None)
                 cmd = (
                     (p / "cmdline")
                     .read_bytes()
@@ -375,8 +374,16 @@ class PgCluster:
                     .decode(errors="replace")
                     .strip()
                 )
-                if hwm:
-                    out[f"{p.name}:{cmd[:40]}"] = int(hwm.split()[1]) / 1024
+                if val:
+                    out[f"{p.name}:{cmd[:40]}"] = int(val.split()[1]) / 1024
             except (OSError, StopIteration, ValueError):
                 continue
         return out
+
+    def current_rss_mb(self) -> dict[str, float]:
+        """Live VmRSS (MB) of every postmaster child, keyed by `pid:cmdline`."""
+        return self._proc_mem_mb("VmRSS:")
+
+    def peak_rss_mb(self) -> dict[str, float]:
+        """VmHWM (MB) of every postmaster child, keyed by `pid:cmdline`."""
+        return self._proc_mem_mb("VmHWM:")

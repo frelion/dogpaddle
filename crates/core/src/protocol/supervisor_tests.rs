@@ -193,6 +193,7 @@ fn pool_workers_fixed_size_and_bootstrap_throttled() {
             entry(3, ViewStatus::Initializing, None, &["customers"]),
             entry(4, ViewStatus::Initializing, None, &["events"]),
         ],
+        shared_slot_exists: Some(Lsn(100)),
         ..Default::default()
     };
     let mut workers = FakeWorkers::default();
@@ -225,6 +226,62 @@ fn pool_workers_fixed_size_and_bootstrap_throttled() {
         journal.gc_calls.borrow().as_slice(),
         &[(None, 64 * 1024 * 1024)]
     );
+}
+
+#[test]
+fn bootstrap_waits_for_shared_slot_before_spawning() {
+    let mut cat = FakeCatalog {
+        entries: vec![
+            entry(1, ViewStatus::Initializing, None, &["orders"]),
+            entry(2, ViewStatus::Initializing, None, &["customers"]),
+            entry(3, ViewStatus::Initializing, None, &["events"]),
+        ],
+        shared_slot_exists: None,
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers::default();
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+
+    let mut deps = SupervisorDeps {
+        catalog: &cat,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: None,
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps);
+
+    assert!(workers.decoder);
+    assert_eq!(workers.pools, HashSet::from([0, 1]));
+    assert!(workers.bootstraps.is_empty());
+
+    cat.shared_slot_exists = Some(Lsn(100));
+    let mut deps = SupervisorDeps {
+        catalog: &cat,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: None,
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps);
+
+    assert_eq!(workers.bootstraps.len(), 2);
 }
 
 #[test]

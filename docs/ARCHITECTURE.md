@@ -66,7 +66,8 @@ flowchart LR
     Journal -->|"保留 >= min(cp) 或按容量滚动"| View
 ```
 
-- **PG ↔ 本地日志**：Decoder 只有在事务帧带查表加速 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`。超大事务按 4 MiB / 16,384 条消息分块流式写入未提交 `DPJC` 帧，提交时才写 `DPJF` 帧并 `fsync`；重启尾恢复或断线会截断孤立 `DPJC` 尾帧并由 PG 重放去重。
+- **PG ↔ 本地日志**：Decoder 只有在事务帧带查表加速 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`。超大事务按 4 MiB / 16,384 条消息分块流式写入未提交 `DPJC` 帧，提交时才写 `DPJF` 帧并 `fsync`；Pool Worker 通过帧头预读确认已提交后逐块流式 `TxChunk` 喂入 DBSP（`push_mutations` + 尾帧 `commit_step`），不在内存拼装整笔大事务。重启尾恢复或断线会截断孤立 `DPJC` 尾帧并由 PG 重放去重。
+- **共享内存 `SetLatch` 主动唤醒**：Pool Worker PID 注册在 `PgAtomic` 数组中，Decoder 刷盘或目录 `CATALOG_EPOCH` 变更时直接 `SetLatch` 秒级唤醒，空闲保持 `200ms` 低开销等待。
 - **本地日志两轮 GC（Supervisor 每 ~150ms 触发，永不删活跃尾段）**：
   - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
   - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_journal_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
@@ -92,11 +93,11 @@ flowchart TB
 
 | 层级 | 目录 / 模块 | 单一职责 | `unsafe` 边界 |
 | --- | --- | --- | --- |
-| **`pgext`** | `kernel/` | GUC、`PgAtomic` 共享内存、SPI 事务封装、Latch、`libpq` 复制连接、`pg_sys::Query` 安全抽取 | **集中于此**（加 `_PG_init` 全局读与 4 个 BGW 入口属性） |
+| **`pgext`** | `kernel/` | GUC、`PgAtomic` 共享内存与 `SetLatch` 唤醒、SPI 事务封装、Latch、`libpq` 复制连接、`pg_sys::Query` 安全抽取 | **集中于此**（加 `_PG_init` 全局读与 4 个 BGW 入口属性） |
 | **`pgext`** | `frontend/` | 零 `unsafe` SQL 白名单校验、作用域分析与 `LogicalPlan` 降级 | 无 |
-| **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources`、防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
-| **`pgext`** | `journal/` | 本地分段日志磁盘适配器（CRC32 尾帧修复、段头 `Relation` 快照、`trimmed_lsn`、FIFO 滚动 GC） | 无 |
-| **`pgext`** | `sink/` | SPI 参数化目标表增量写回（实现 `DeltaSink`） | 无 |
+| **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources` / `view_status`、语句级防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
+| **`pgext`** | `journal/` | 本地分段日志磁盘适配器（CRC32 尾帧修复、帧头预读流式 `TxChunk`、`trimmed_lsn`、FIFO 滚动 GC） | 无 |
+| **`pgext`** | `sink/` | SPI 参数化 + `prepare_mut` 计划缓存目标表增量写回（4,000 行批量 `UNNEST`/keyed `UPSERT`） | 无 |
 | **`pgext`** | `control/` | `FsStateStore` 与 Supervisor / Decoder / Pool / Bootstrap 四个 BGW 组合根 | 无 |
 | **`engine`** | `types.rs` | `#[repr(transparent)]` 零拷贝 `DBData` 桥接（无重复类型定义） | 无 |
 | **`engine`** | `compiler/` | 按算子拆分（`source` / `join` / `aggregate` / `setop`）及随机差分单测 | 无 |

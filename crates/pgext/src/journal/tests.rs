@@ -75,16 +75,35 @@ fn chunked_tx_is_invisible_until_commit_and_merges_cleanly() {
     let flushed = writer.append_batch(&[], &[tail]).unwrap();
     assert_eq!(flushed, Lsn(150));
 
+    let JournalRead::TxChunk {
+        commit_lsn: c1_lsn,
+        chunk: got1,
+        ..
+    } = reader.read_after(Lsn(0), 10).unwrap()
+    else {
+        panic!("expected first streamed TxChunk");
+    };
+    assert_eq!(c1_lsn, Lsn(150));
+    assert_eq!(got1, chunk1);
+
+    let JournalRead::TxChunk {
+        commit_lsn: c2_lsn,
+        chunk: got2,
+        ..
+    } = reader.read_after(Lsn(0), 10).unwrap()
+    else {
+        panic!("expected second streamed TxChunk");
+    };
+    assert_eq!(c2_lsn, Lsn(150));
+    assert_eq!(got2, chunk2);
+
     let JournalRead::Batch { txs, .. } = reader.read_after(Lsn(0), 10).unwrap() else {
-        panic!("expected committed chunked tx batch");
+        panic!("expected committing tail batch");
     };
     assert_eq!(txs.len(), 1);
     assert_eq!(txs[0].commit_lsn, Lsn(150));
-    assert_eq!(txs[0].rel_ids, vec![10, 20, 30]);
-    assert_eq!(
-        txs[0].payloads,
-        vec![b"I_1".to_vec(), b"I_2".to_vec(), b"I_3".to_vec()]
-    );
+    assert_eq!(txs[0].rel_ids, vec![20, 30]);
+    assert_eq!(txs[0].payloads, vec![b"I_3".to_vec()]);
 
     // Orphan chunks must be truncated on reopen after a simulated crash.
     writer.append_tx_chunk(Lsn(200), &[], &chunk1).unwrap();

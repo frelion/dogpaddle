@@ -18,6 +18,14 @@ pub enum JournalRead {
         relations: Vec<Vec<u8>>,
         txs: Vec<JournalTxRecord>,
     },
+    /// One chunk of an already-committed large transaction (`commit_lsn` was
+    /// verified via lookahead). Followed by zero or more `TxChunk`s and a final
+    /// single-record `Batch` carrying the committing tail frame at `commit_lsn`.
+    TxChunk {
+        relations: Vec<Vec<u8>>,
+        commit_lsn: Lsn,
+        chunk: JournalTxChunk,
+    },
     /// Caught up to the Decoder's latest flushed LSN; no newer commits yet.
     Empty,
     /// Requested `after_lsn` fell behind the rolling journal retention window

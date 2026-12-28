@@ -39,10 +39,7 @@ BEGIN
         RAISE EXCEPTION 'cannot modify DogPaddle streaming table "%" directly; it is maintained incrementally from its source query', TG_TABLE_NAME
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
-    IF TG_OP = 'DELETE' THEN
-        RETURN OLD;
-    END IF;
-    RETURN NEW;
+    RETURN NULL;
 END;
 $$;
 

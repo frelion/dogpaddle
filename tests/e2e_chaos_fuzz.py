@@ -247,7 +247,7 @@ def run_soak_curve(
     c: PgCluster, views: dict[str, str], rng: random.Random, state: dict[str, int]
 ) -> None:
     print(f"[soak] Mixed DML resource curve for {SOAK_SEC}s (sampling every 3s)...")
-    print("  elapsed | txns | act/err/inv | slot_lag_B | view_max_lag_B | max_rss_MB | journal_MB")
+    print("  elapsed | txns | act/err/inv | slot_lag_B | view_max_lag_B | rss_MB | hwm_MB | journal_MB")
     t0 = time.monotonic()
     next_sample = 0.0
     txns = 0
@@ -256,11 +256,12 @@ def run_soak_curve(
         if elapsed >= next_sample:
             _, _, _, act, _, err, inv, slot_lag, _ = c.sql("SELECT * FROM dogpaddle.status()").split("|")
             vlag = c.sql("SELECT COALESCE(MAX(wal_lag_bytes), 0) FROM dogpaddle.view_status")
-            rss = max(c.peak_rss_mb().values())
+            rss = max(c.current_rss_mb().values())
+            hwm = max(c.peak_rss_mb().values())
             jmb = _dir_mb(c.storage / "journal")
             print(
                 f"  {elapsed:6.1f}s | {txns:4d} | {act:>3}/{err:>3}/{inv:>3} | "
-                f"{(slot_lag or '0'):>10} | {vlag:>14} | {rss:10.1f} | {jmb:10.2f}"
+                f"{(slot_lag or '0'):>10} | {vlag:>14} | {rss:6.1f} | {hwm:6.1f} | {jmb:10.2f}"
             )
             assert int(err) == 0 and int(inv) == 0, f"unexpected error/invalid views: {err}/{inv}"
             assert jmb <= 64.0, f"journal exceeded 64 MB cap: {jmb:.2f} MB"

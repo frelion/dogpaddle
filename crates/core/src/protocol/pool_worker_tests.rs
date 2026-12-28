@@ -93,6 +93,8 @@ fn pgoutput_truncate(rel_id: u32) -> Vec<u8> {
 #[derive(Default)]
 struct Trace {
     steps: Vec<usize>,
+    pushed: Vec<usize>,
+    staged_count: usize,
     sink_initial: Vec<(i64, Lsn)>,
     sink_deltas: Vec<(i64, Lsn, usize)>,
     resyncs: Vec<i64>,
@@ -113,6 +115,20 @@ impl ComputeEngine for FakeEngine {
     fn step(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<Vec<(Row, i64)>, String> {
         let n = mutations.len();
         self.trace.borrow_mut().steps.push(n);
+        Ok((0..n)
+            .map(|i| (Row(vec![Value::Int64(i as i64)]), 1))
+            .collect())
+    }
+    fn push_mutations(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<(), String> {
+        let mut t = self.trace.borrow_mut();
+        t.pushed.push(mutations.len());
+        t.staged_count += mutations.len();
+        Ok(())
+    }
+    fn commit_step(&self) -> Result<Vec<(Row, i64)>, String> {
+        let mut t = self.trace.borrow_mut();
+        let n = std::mem::take(&mut t.staged_count);
+        t.steps.push(n);
         Ok((0..n)
             .map(|i| (Row(vec![Value::Int64(i as i64)]), 1))
             .collect())
@@ -618,4 +634,77 @@ fn pool_worker_throttles_unrelated_applied_lsn_writes() {
         vec![(1, Lsn(260), 0), (1, Lsn(300), 0)]
     );
 }
+
+#[test]
+fn pool_worker_streams_tx_chunks_into_engine_and_commits_once() {
+    use crate::wire::JournalTxChunk;
+
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let v1 = sample_view(
+        1,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(100)),
+        Some(Lsn(100)),
+        Some(Uuid::from_u128(1)),
+    );
+    let stream = VecDeque::from([
+        JournalRead::TxChunk {
+            relations: vec![pgoutput_relation(REL_A, "id")],
+            commit_lsn: Lsn(500),
+            chunk: JournalTxChunk {
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "1"), pgoutput_insert(REL_A, "2")],
+            },
+        },
+        JournalRead::TxChunk {
+            relations: vec![],
+            commit_lsn: Lsn(500),
+            chunk: JournalTxChunk {
+                rel_ids: vec![REL_UNRELATED],
+                payloads: vec![b"SKIP_ME".to_vec()],
+            },
+        },
+        JournalRead::Batch {
+            relations: vec![],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(500),
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "3")],
+            }],
+        },
+    ]);
+    let deps = PoolWorkerDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: Rc::new(RefCell::new(1)),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::from([Rc::new(RefCell::new(stream))])),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![v1]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &FakeObserver {
+            trace: trace.clone(),
+            cfg: default_cfg(100),
+            shutdown: Cell::new(false),
+        },
+    };
+
+    run_pool_worker(0, 1, &deps).unwrap();
+    let t = trace.borrow();
+    assert_eq!(t.pushed, vec![2, 1]);
+    assert_eq!(t.steps, vec![3]);
+    assert_eq!(t.sink_deltas, vec![(1, Lsn(500), 3)]);
+}
+
 
