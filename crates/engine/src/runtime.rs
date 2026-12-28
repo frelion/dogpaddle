@@ -24,16 +24,20 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::circuit::{MvpCircuitHandles, MvpTable, TableMutation, build_mvp_circuit};
+use crate::dynamic_circuit::{DynamicCircuitHandles, build_dynamic_circuit};
+use crate::plan::{LogicalPlan, SourceMutation};
 use crate::value::Row;
 
 /// Which circuit topology the isolated DBSP worker runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CircuitKind {
     /// Phase 0 minimal `DISTINCT` over `i64` smoke test circuit.
     #[default]
     SmokeDistinct,
     /// Phase 1 hardcoded 2-table `INNER JOIN + WHERE + GROUP BY` MVP circuit.
     MvpCustomersOrders,
+    /// Phase 2 runtime-compiled dynamic [`LogicalPlan`] circuit.
+    DynamicPlan(Box<LogicalPlan>),
 }
 
 /// Storage and spill configuration for a DBSP circuit.
@@ -86,6 +90,11 @@ pub enum EngineCommand {
     StepMvp {
         mutations: Vec<(MvpTable, TableMutation)>,
     },
+    /// Feed a batch of `(source_id, SourceMutation)` updates into a dynamic
+    /// Phase 2 [`LogicalPlan`] circuit and execute one DBSP transaction.
+    StepPlan {
+        mutations: Vec<(usize, SourceMutation)>,
+    },
     /// Persist a consistent DBSP checkpoint to the configured storage dir.
     Checkpoint,
     /// Trigger a deliberate panic inside the DBSP thread (tests only).
@@ -108,6 +117,8 @@ pub enum EngineEvent {
     StepOutput { deltas: Vec<(i64, i64)> },
     /// Output ZSet row deltas produced by `StepMvp`.
     MvpOutput { deltas: Vec<(Row, i64)> },
+    /// Output ZSet row deltas produced by `StepPlan`.
+    PlanOutput { deltas: Vec<(Row, i64)> },
     /// Checkpoint succeeded.
     Checkpointed(CheckpointInfo),
     /// Non-fatal engine error (e.g., storage disabled or wrong command).
@@ -205,6 +216,21 @@ impl EngineHandle {
         }
     }
 
+    /// Convenience helper: send a Phase 2 dynamic plan mutation batch and wait for output.
+    pub fn step_plan(
+        &self,
+        mutations: Vec<(usize, SourceMutation)>,
+    ) -> Result<Vec<(Row, i64)>, String> {
+        self.send(EngineCommand::StepPlan { mutations })
+            .map_err(|e| e.to_string())?;
+        match self.recv().map_err(|e| e.to_string())? {
+            EngineEvent::PlanOutput { deltas } => Ok(deltas),
+            EngineEvent::Error(e) => Err(e),
+            EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
+            other => Err(format!("unexpected engine event: {other:?}")),
+        }
+    }
+
     /// Request graceful shutdown and join the worker thread.
     pub fn shutdown(mut self) -> Result<(), EngineError> {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
@@ -230,6 +256,7 @@ enum ActiveCircuit {
         output: dbsp::OutputHandle<SpineSnapshot<OrdZSet<i64>>>,
     },
     Mvp(MvpCircuitHandles),
+    Dynamic(DynamicCircuitHandles),
 }
 
 fn worker_main(
@@ -255,6 +282,11 @@ fn worker_main(
         CircuitKind::MvpCustomersOrders => Runtime::init_circuit(circuit_config, |circuit| {
             let handles = build_mvp_circuit(circuit);
             Ok(ActiveCircuit::Mvp(handles))
+        }),
+        CircuitKind::DynamicPlan(plan) => Runtime::init_circuit(circuit_config, move |circuit| {
+            let handles = build_dynamic_circuit(circuit, &plan)
+                .map_err(|e| dbsp::Error::Constructor(anyhow::anyhow!(e)))?;
+            Ok(ActiveCircuit::Dynamic(handles))
         }),
     };
 
@@ -325,6 +357,37 @@ fn worker_main(
 
                 let deltas = handles.take_output_deltas();
                 if evt_tx.send(EngineEvent::MvpOutput { deltas }).is_err() {
+                    break;
+                }
+            }
+            EngineCommand::StepPlan { mutations } => {
+                let ActiveCircuit::Dynamic(handles) = &mut active else {
+                    if evt_tx
+                        .send(EngineEvent::Error(
+                            "StepPlan sent to non-DynamicPlan circuit".to_string(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                if let Err(err) = handles.push_mutations(mutations) {
+                    if evt_tx.send(EngineEvent::Error(err)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Err(err) = dbsp_handle.transaction() {
+                    let _ = evt_tx.send(EngineEvent::Error(format!(
+                        "dbsp transaction error: {err}"
+                    )));
+                    continue;
+                }
+
+                let deltas = handles.take_output_deltas();
+                if evt_tx.send(EngineEvent::PlanOutput { deltas }).is_err() {
                     break;
                 }
             }

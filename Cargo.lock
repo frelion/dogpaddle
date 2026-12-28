@@ -1168,6 +1168,7 @@ dependencies = [
 name = "dogpaddle-engine"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "crossbeam-channel",
  "dbsp",
  "feldera-macros",

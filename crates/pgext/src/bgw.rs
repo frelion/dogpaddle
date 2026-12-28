@@ -1,9 +1,11 @@
 //! PostgreSQL 18 Background Workers:
 //! - Static **Supervisor BGW** (`dogpaddle_supervisor_main`): reconciles
-//!   `dogpaddle.views` and supervises one dynamic View BGW per active view.
-//! - Dynamic **View BGW** (`dogpaddle_view_worker_main`): owns one view's
-//!   `libpq` logical replication connection, isolated DBSP worker thread,
-//!   cold-start snapshot alignment, and atomic SPI delta commits.
+//!   `dogpaddle.views` and supervises one dynamic View BGW per active streaming
+//!   table; cleans up slots/workers on `dropping`, `invalid`, and `refresh_requested`.
+//! - Dynamic **View BGW** (`dogpaddle_view_worker_main`): owns one streaming
+//!   table's `libpq` logical replication connection, isolated DBSP worker
+//!   thread (`CircuitKind::DynamicPlan`), cold-start snapshot alignment, and
+//!   atomic SPI delta commits.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_int};
@@ -20,7 +22,7 @@ use pgrx::bgworkers::{
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
-use crate::apply::{self, DecodedDml, MappedRelation};
+use crate::apply::{self, DecodedPlanDml, MappedSourceRelation};
 use crate::catalog::{self, ViewRecord, ViewScheduleEntry};
 use crate::repl::{CopyMessage, PgConn, format_lsn};
 use crate::shmem;
@@ -224,7 +226,7 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
     let mut workers: HashMap<i64, DynamicBackgroundWorker> = HashMap::new();
     let mut last_epoch = shmem::catalog_epoch();
 
-    while BackgroundWorker::wait_latch(Some(Duration::from_millis(200))) {
+    while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
         if BackgroundWorker::sighup_received() {
             // SAFETY: called on the BGW main thread outside any transaction.
             unsafe {
@@ -307,8 +309,18 @@ fn reconcile_view_workers(
                         entry.view_name
                     );
                 } else {
-                    pgrx::log!("dogpaddle: dropped view '{}'", entry.view_name);
+                    pgrx::log!("dogpaddle: dropped streaming table '{}'", entry.view_name);
                 }
+            }
+            "refresh_requested" => {
+                if let Some(worker) = workers.remove(&entry.view_id) {
+                    let _ = worker.terminate().wait_for_shutdown();
+                }
+                let _ = run_bgw_tx_fallible(|| {
+                    catalog::set_view_status(entry.view_id, "resyncing", None)
+                        .map_err(|e| e.to_string())
+                });
+                spawn_view_worker(workers, &entry);
             }
             "initializing" | "active" | "resyncing" => {
                 let needs_spawn = match workers.get(&entry.view_id) {
@@ -322,38 +334,27 @@ fn reconcile_view_workers(
                         }
                     },
                 };
-
                 if needs_spawn {
-                    let worker_name = format!("dogpaddle view {}", entry.view_name);
-                    let my_pid = unsafe { pg_sys::MyProcPid };
-                    match BackgroundWorkerBuilder::new(&worker_name)
-                        .set_type("dogpaddle view worker")
-                        .set_library("dogpaddle")
-                        .set_function("dogpaddle_view_worker_main")
-                        .enable_spi_access()
-                        .set_restart_time(None)
-                        .set_argument(entry.view_id.into_datum())
-                        .set_notify_pid(my_pid)
-                        .load_dynamic()
-                    {
-                        Ok(handle) => {
-                            pgrx::log!(
-                                "dogpaddle: launched dynamic view worker for view '{}' (id={})",
-                                entry.view_name,
-                                entry.view_id
-                            );
-                            workers.insert(entry.view_id, handle);
-                        }
-                        Err(err) => {
-                            pgrx::warning!(
-                                "dogpaddle: failed to launch view worker for '{}': {err:?}",
-                                entry.view_name
-                            );
-                        }
+                    spawn_view_worker(workers, &entry);
+                }
+            }
+            "invalid" | "error" => {
+                // Stop worker and drop replication slot so an invalidated/errored
+                // streaming table never retains WAL and fills disk.
+                let was_running = workers.remove(&entry.view_id);
+                if let Some(worker) = was_running {
+                    pgrx::log!(
+                        "dogpaddle: stopping worker for {} streaming table '{}' and releasing slot '{}'",
+                        entry.status,
+                        entry.view_name,
+                        entry.slot_name
+                    );
+                    let _ = worker.terminate().wait_for_shutdown();
+                    if let Ok(conn) = PgConn::connect(repl_conninfo) {
+                        let _ = conn.drop_slot_if_exists(&entry.slot_name);
                     }
                 }
             }
-            // 'invalid' | 'error' -> ensure no worker is running
             _ => {
                 if let Some(worker) = workers.remove(&entry.view_id) {
                     let _ = worker.terminate().wait_for_shutdown();
@@ -363,10 +364,44 @@ fn reconcile_view_workers(
     }
 }
 
+fn spawn_view_worker(
+    workers: &mut HashMap<i64, DynamicBackgroundWorker>,
+    entry: &ViewScheduleEntry,
+) {
+    let worker_name = format!("dogpaddle view {}", entry.view_name);
+    let my_pid = unsafe { pg_sys::MyProcPid };
+    match BackgroundWorkerBuilder::new(&worker_name)
+        .set_type("dogpaddle view worker")
+        .set_library("dogpaddle")
+        .set_function("dogpaddle_view_worker_main")
+        .enable_spi_access()
+        .set_restart_time(None)
+        .set_argument(entry.view_id.into_datum())
+        .set_notify_pid(my_pid)
+        .load_dynamic()
+    {
+        Ok(handle) => {
+            pgrx::log!(
+                "dogpaddle: launched dynamic view worker for '{}' (id={})",
+                entry.view_name,
+                entry.view_id
+            );
+            workers.insert(entry.view_id, handle);
+        }
+        Err(err) => {
+            pgrx::warning!(
+                "dogpaddle: failed to launch view worker for '{}': {err:?}",
+                entry.view_name
+            );
+        }
+    }
+}
+
 enum SessionOutcome {
     Shutdown,
     NeedsResync,
     Reconnect,
+    Invalidated(String),
 }
 
 /// Entry point for a dynamic per-view Background Worker.
@@ -427,7 +462,7 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
             return;
         }
 
-        match run_mvp_view_session(&view, &conn_infos) {
+        match run_dynamic_view_session(&view, &conn_infos) {
             Ok(SessionOutcome::Shutdown) => {
                 pgrx::log!(
                     "dogpaddle[view={}]: shutting down cleanly on SIGTERM",
@@ -451,6 +486,17 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
                     return;
                 }
             }
+            Ok(SessionOutcome::Invalidated(reason)) => {
+                pgrx::warning!(
+                    "dogpaddle[view={}]: schema drift detected, marking invalid: {reason}",
+                    view.view_name
+                );
+                let _ = run_bgw_tx_fallible(|| {
+                    catalog::set_view_status(view.view_id, "invalid", Some(&reason))
+                        .map_err(|e| e.to_string())
+                });
+                return;
+            }
             Err(err) => {
                 pgrx::warning!(
                     "dogpaddle[view={}]: fatal view error (marking status='error'): {err}",
@@ -466,18 +512,18 @@ pub extern "C-unwind" fn dogpaddle_view_worker_main(arg: pg_sys::Datum) {
     }
 }
 
-fn run_mvp_view_session(
+fn run_dynamic_view_session(
     view: &ViewRecord,
     conn_infos: &LocalConnInfos,
 ) -> Result<SessionOutcome, String> {
-    // 1. Mark view as resyncing in its own committed transaction (so no active XID
-    //    is held when CREATE_REPLICATION_SLOT runs).
+    // 1. Mark view as resyncing in its own committed transaction (no active XID
+    //    during CREATE_REPLICATION_SLOT).
     run_bgw_tx_fallible(|| {
         catalog::set_view_status(view.view_id, "resyncing", None).map_err(|e| e.to_string())
     })?;
 
-    // 2. Open logical replication connection, drop any stale Phase 1 slot, and
-    //    create a fresh slot with an exported consistent snapshot.
+    // 2. Open logical replication connection, drop any stale Phase 1/2 slot,
+    //    and create a fresh slot with an exported consistent snapshot.
     let repl_conn = PgConn::connect(&conn_infos.repl_conninfo)?;
     repl_conn.drop_slot_if_exists(&view.slot_name)?;
     let slot = repl_conn.create_slot_export_snapshot(&view.slot_name)?;
@@ -490,26 +536,28 @@ fn run_mvp_view_session(
         slot.snapshot_name
     );
 
-    // 3. Scan source tables at the exact exported snapshot while the replication
-    //    connection holds the exported snapshot alive.
+    // 3. Scan all source tables at the exact exported snapshot while the
+    //    replication connection keeps the exported snapshot alive.
     let initial_mutations =
-        apply::scan_mvp_snapshot(&conn_infos.sql_conninfo, &slot.snapshot_name, &view.def)?;
+        apply::scan_plan_snapshot(&conn_infos.sql_conninfo, &slot.snapshot_name, &view.plan)?;
 
-    // 4. Spawn isolated DBSP worker thread (signals masked) and compute initial output.
+    // 4. Spawn isolated DBSP worker thread (signals masked) compiled dynamically
+    //    from `view.plan`, and compute initial output deltas.
     let engine = EngineHandle::spawn(EngineConfig {
-        circuit: CircuitKind::MvpCustomersOrders,
+        circuit: CircuitKind::DynamicPlan(Box::new(view.plan.clone())),
         ..EngineConfig::default()
     })
-    .map_err(|e| format!("failed to spawn MVP DBSP engine: {e}"))?;
+    .map_err(|e| format!("failed to spawn dynamic DBSP engine: {e}"))?;
 
-    let initial_deltas = engine.step_mvp(initial_mutations)?;
+    let initial_deltas = engine.step_plan(initial_mutations)?;
 
     // 5. Atomically replace target_table and record applied_lsn = consistent_point.
     run_bgw_tx_fallible(|| {
-        apply::apply_initial_snapshot_tx(
+        apply::apply_plan_initial_tx(
             view.view_id,
             &view.target_schema,
             &view.target_table,
+            &view.plan.output_columns,
             &initial_deltas,
             slot.consistent_point,
         )
@@ -517,7 +565,7 @@ fn run_mvp_view_session(
 
     let mut applied_lsn = slot.consistent_point;
     pgrx::log!(
-        "dogpaddle[view={}]: initial snapshot committed ({} rows) at applied_lsn={}",
+        "dogpaddle[view={}]: initial snapshot committed ({} delta rows) at applied_lsn={}",
         view.view_name,
         initial_deltas.len(),
         format_lsn(applied_lsn)
@@ -528,7 +576,7 @@ fn run_mvp_view_session(
     repl_conn.send_standby_status(applied_lsn, false)?;
 
     let sock_fd = repl_conn.socket_fd();
-    let mut relations: HashMap<u32, MappedRelation> = HashMap::new();
+    let mut relations: HashMap<u32, MappedSourceRelation> = HashMap::new();
     let mut tx_mutations = Vec::new();
     let mut tx_needs_resync = false;
     let mut in_tx = false;
@@ -544,7 +592,6 @@ fn run_mvp_view_session(
             }
         }
 
-        // Drain all currently buffered messages before sleeping on WaitLatchOrSocket.
         let mut processed_any = false;
         while let Some(copy_msg) = repl_conn.poll_copy_message()? {
             processed_any = true;
@@ -559,10 +606,6 @@ fn run_mvp_view_session(
                     ..
                 } => {
                     if reply_requested {
-                        // When idle outside a source transaction, walsender has
-                        // confirmed no unpublished changes exist up to `wal_end`,
-                        // so reporting `wal_end.max(applied_lsn)` prevents
-                        // unrelated database WAL from retaining the slot.
                         let ack_lsn = if in_tx {
                             applied_lsn
                         } else {
@@ -596,14 +639,15 @@ fn run_mvp_view_session(
                             let deltas = if mutations.is_empty() {
                                 Vec::new()
                             } else {
-                                engine.step_mvp(mutations)?
+                                engine.step_plan(mutations)?
                             };
 
                             run_bgw_tx_fallible(|| {
-                                apply::apply_incremental_deltas_tx(
+                                apply::apply_plan_deltas_tx(
                                     view.view_id,
                                     &view.target_schema,
                                     &view.target_table,
+                                    &view.plan.output_columns,
                                     &deltas,
                                     end_lsn,
                                 )
@@ -613,10 +657,14 @@ fn run_mvp_view_session(
                             applied_lsn = end_lsn;
                             repl_conn.send_standby_status(applied_lsn, false)?;
                         }
-                        other => match apply::decode_mvp_dml(other, &mut relations, &view.def)? {
-                            DecodedDml::Mutation(tbl, m) => tx_mutations.push((tbl, m)),
-                            DecodedDml::TruncateSource => tx_needs_resync = true,
-                            DecodedDml::Ignore => {}
+                        other => match apply::decode_plan_dml(other, &mut relations, &view.plan)? {
+                            DecodedPlanDml::Mutations(ms) => tx_mutations.extend(ms),
+                            DecodedPlanDml::NeedsResync => tx_needs_resync = true,
+                            DecodedPlanDml::SchemaDrift(reason) => {
+                                let _ = engine.shutdown();
+                                return Ok(SessionOutcome::Invalidated(reason));
+                            }
+                            DecodedPlanDml::Ignore => {}
                         },
                     }
                 }

@@ -1,13 +1,14 @@
 //! DogPaddle PostgreSQL 18 extension entrypoint.
 //!
-//! All PostgreSQL C APIs (`pgrx`, SPI, `libpq`, BGW latches) live strictly in
-//! this crate and execute on PostgreSQL backend/BGW threads. All stateful DBSP
-//! incremental computation lives in `dogpaddle-engine` on isolated Rust
-//! threads.
+//! All PostgreSQL C APIs (`pgrx`, SPI, `libpq`, BGW latches, PG `Query` AST)
+//! live strictly in this crate and execute on PostgreSQL backend/BGW threads.
+//! All stateful DBSP incremental computation lives in `dogpaddle-engine` on
+//! isolated Rust threads.
 
 mod apply;
 mod bgw;
 mod catalog;
+mod planner;
 mod repl;
 mod shmem;
 
@@ -65,41 +66,66 @@ fn dogpaddle_probe_replication(conninfo: &str, slot_name: &str) -> String {
     }
 }
 
-/// Phase 1 MVP: create a hardcoded incremental materialized view joining
-/// `customers_table` `(id bigint PK, name text, tier text)` and
-/// `orders_table` `(id bigint PK, customer_id bigint, status text, amount numeric)`
-/// with `WHERE o.status = 'paid' GROUP BY c.id, c.name, c.tier`.
-///
-/// Returns the newly assigned `view_id`.
-#[pg_extern]
-fn dogpaddle_create_mvp_view(
-    view_name: &str,
-    customers_table: &str,
-    orders_table: &str,
-    target_table: &str,
-) -> i64 {
-    match catalog::create_mvp_view(view_name, customers_table, orders_table, target_table) {
-        Ok(id) => {
-            shmem::bump_catalog_epoch();
-            id
-        }
-        Err(err) => pgrx::error!("dogpaddle_create_mvp_view failed: {err}"),
-    }
-}
+/// User-facing SQL API in the `dogpaddle` schema.
+#[pg_schema]
+mod dogpaddle {
+    use pgrx::prelude::*;
 
-/// Request asynchronous removal of a DogPaddle incremental materialized view
-/// (terminates its View BGW, drops its logical replication slot, publication,
-/// target table, and catalog entry).
-#[pg_extern]
-fn dogpaddle_drop_view(view_name: &str) -> bool {
-    match catalog::request_drop_view(view_name) {
-        Ok(found) => {
-            if found {
+    use crate::{catalog, shmem};
+
+    /// Create a DBSP-powered incremental streaming table from a PostgreSQL
+    /// `SELECT` query (`WHERE`, multi-table `INNER`/`LEFT JOIN`, `GROUP BY`,
+    /// `DISTINCT`, `UNION ALL`).
+    ///
+    /// Example:
+    /// ```sql
+    /// SELECT dogpaddle.create_streaming_table('sales_summary', $$
+    ///     SELECT c.id, c.name, COUNT(*) AS cnt, SUM(o.amount) AS total
+    ///     FROM customers c
+    ///     INNER JOIN orders o ON c.id = o.customer_id
+    ///     WHERE o.status = 'paid'
+    ///     GROUP BY c.id, c.name
+    /// $$);
+    /// ```
+    #[pg_extern]
+    fn create_streaming_table(table_name: &str, query_sql: &str) -> i64 {
+        match catalog::create_streaming_table(table_name, query_sql) {
+            Ok(id) => {
                 shmem::bump_catalog_epoch();
+                id
             }
-            found
+            Err(err) => pgrx::error!("dogpaddle.create_streaming_table failed: {err}"),
         }
-        Err(err) => pgrx::error!("dogpaddle_drop_view failed: {err}"),
+    }
+
+    /// Drop a DogPaddle streaming table asynchronously (terminates its View
+    /// BGW, drops its logical replication slot, publication, target table, and
+    /// catalog rows).
+    #[pg_extern]
+    fn drop_streaming_table(table_name: &str) -> bool {
+        match catalog::request_drop_view(table_name) {
+            Ok(found) => {
+                if found {
+                    shmem::bump_catalog_epoch();
+                }
+                found
+            }
+            Err(err) => pgrx::error!("dogpaddle.drop_streaming_table failed: {err}"),
+        }
+    }
+
+    /// Trigger a full consistent-snapshot resync of a streaming table.
+    #[pg_extern]
+    fn refresh_streaming_table(table_name: &str) -> bool {
+        match catalog::request_refresh_view(table_name) {
+            Ok(found) => {
+                if found {
+                    shmem::bump_catalog_epoch();
+                }
+                found
+            }
+            Err(err) => pgrx::error!("dogpaddle.refresh_streaming_table failed: {err}"),
+        }
     }
 }
 

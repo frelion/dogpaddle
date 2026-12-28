@@ -229,25 +229,25 @@ log_min_messages = log
         )
         err1 = psql(
             sock_dir,
-            "SELECT dogpaddle_create_mvp_view('bad1', 'bad_unlogged', 'orders', 'mv_bad1')",
+            "SELECT dogpaddle.create_streaming_table('mv_bad1', $$SELECT c.id, o.amount FROM bad_unlogged c INNER JOIN orders o ON c.id = o.customer_id$$)",
             expect_error=True,
         )
         assert "UNLOGGED" in err1 or "relpersistence" in err1, err1
 
         err2 = psql(
             sock_dir,
-            "SELECT dogpaddle_create_mvp_view('bad2', 'bad_nopk', 'orders', 'mv_bad2')",
+            "SELECT dogpaddle.create_streaming_table('mv_bad2', $$SELECT c.id, o.amount FROM bad_nopk c INNER JOIN orders o ON c.id = o.customer_id$$)",
             expect_error=True,
         )
-        assert "primary key" in err2, err2
+        assert "PRIMARY KEY" in err2 or "REPLICA IDENTITY FULL" in err2, err2
 
         err3 = psql(
             sock_dir,
-            "SELECT dogpaddle_create_mvp_view('bad3', 'bad_part', 'orders', 'mv_bad3')",
+            "SELECT dogpaddle.create_streaming_table('mv_bad3', $$SELECT c.id, o.amount FROM bad_part c INNER JOIN orders o ON c.id = o.customer_id$$)",
             expect_error=True,
         )
         assert "relkind" in err3, err3
-        print("  -> PASS (unlogged, missing-PK, partitioned tables all rejected)")
+        print("  -> PASS (unlogged, missing-PK without FULL, partitioned tables all rejected)")
 
         # ------------------------------------------------------------------
         # Test 2: Cold-start exported snapshot alignment (with 12KB TOAST + NULLs + 32-digit NUMERIC)
@@ -276,10 +276,10 @@ log_min_messages = log
 
         view_id = psql(
             sock_dir,
-            "SELECT dogpaddle_create_mvp_view('sales_mv', 'customers', 'orders', 'sales_summary')",
+            f"SELECT dogpaddle.create_streaming_table('sales_summary', $${REFERENCE_SQL}$$)",
         )
         assert int(view_id) >= 1
-        wait_for_catchup(sock_dir, "sales_mv")
+        wait_for_catchup(sock_dir, "sales_summary")
         assert_exact_multiset_match(sock_dir, "cold-start snapshot")
         # Also verify the 12KB TOAST string is intact verbatim.
         toast_len = int(
@@ -318,7 +318,7 @@ log_min_messages = log
             COMMIT;
             """,
         )
-        wait_for_catchup(sock_dir, "sales_mv")
+        wait_for_catchup(sock_dir, "sales_summary")
         assert_exact_multiset_match(sock_dir, "steady-state edge cases")
         toast_after = psql(
             sock_dir,
@@ -332,7 +332,7 @@ log_min_messages = log
         psql(sock_dir, "TRUNCATE orders;")
         # Insert a small order after TRUNCATE so we have a clean post-resync commit LSN to catch up to
         psql(sock_dir, "INSERT INTO orders VALUES (301, 1, 'paid', 10.25);")
-        wait_for_catchup(sock_dir, "sales_mv")
+        wait_for_catchup(sock_dir, "sales_summary")
         assert_exact_multiset_match(sock_dir, "post-TRUNCATE resync")
         print("  -> PASS (TOAST patch, PK update, empty-group retraction, rollback/savepoint, TRUNCATE)")
 
@@ -406,7 +406,7 @@ log_min_messages = log
             psql(sock_dir, "\n".join(stmts))
 
             if (tx_idx + 1) % 20 == 0:
-                wait_for_catchup(sock_dir, "sales_mv")
+                wait_for_catchup(sock_dir, "sales_summary")
                 assert_exact_multiset_match(sock_dir, f"random-dml tx #{tx_idx + 1}")
 
         print("  -> PASS (120 randomized multi-statement transactions matched 100%)")
@@ -415,7 +415,7 @@ log_min_messages = log
         # Test 5a: View BGW SIGTERM crash + automatic supervisor relaunch
         # ------------------------------------------------------------------
         print("[test 5a] Chaos test: SIGTERM View BGW mid-workload...")
-        old_worker_pid = get_view_worker_pid(sock_dir, "sales_mv")
+        old_worker_pid = get_view_worker_pid(sock_dir, "sales_summary")
         os.kill(old_worker_pid, signal.SIGTERM)
         # Write more DML immediately while worker is restarting
         psql(
@@ -429,7 +429,7 @@ log_min_messages = log
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             try:
-                cur_pid = get_view_worker_pid(sock_dir, "sales_mv", timeout=1.0)
+                cur_pid = get_view_worker_pid(sock_dir, "sales_summary", timeout=1.0)
                 if cur_pid != old_worker_pid:
                     break
             except TimeoutError:
@@ -438,7 +438,7 @@ log_min_messages = log
         else:
             raise AssertionError("Supervisor did not relaunch View BGW after SIGTERM")
 
-        wait_for_catchup(sock_dir, "sales_mv")
+        wait_for_catchup(sock_dir, "sales_summary")
         assert_exact_multiset_match(sock_dir, "post-SIGTERM recovery")
         print(f"  -> PASS (worker PID {old_worker_pid} -> {cur_pid}, 0 row diff)")
 
@@ -446,7 +446,7 @@ log_min_messages = log
         # Test 5b: Violent SIGKILL (kill -9) crash recovery
         # ------------------------------------------------------------------
         print("[test 5b] Chaos test: kill -9 View BGW (full PG crash recovery)...")
-        kill9_pid = get_view_worker_pid(sock_dir, "sales_mv")
+        kill9_pid = get_view_worker_pid(sock_dir, "sales_summary")
         os.kill(kill9_pid, signal.SIGKILL)
         # Give postmaster a moment to detect crash and enter recovery, then wait until ready.
         time.sleep(0.5)
@@ -460,7 +460,7 @@ log_min_messages = log
             DELETE FROM orders WHERE id = 9001;
             """,
         )
-        wait_for_catchup(sock_dir, "sales_mv", timeout=25.0)
+        wait_for_catchup(sock_dir, "sales_summary", timeout=25.0)
         assert_exact_multiset_match(sock_dir, "post-kill-9 crash recovery")
         print(f"  -> PASS (survived kill -9 on PID {kill9_pid}, 0 row diff)")
 
@@ -468,26 +468,26 @@ log_min_messages = log
         # Test 6: Clean drop view & fast server shutdown
         # ------------------------------------------------------------------
         print("[test 6] Drop view cleanup & pg_ctl stop -m fast...")
-        dropped = psql(sock_dir, "SELECT dogpaddle_drop_view('sales_mv');")
+        dropped = psql(sock_dir, "SELECT dogpaddle.drop_streaming_table('sales_summary');")
         assert dropped == "t", f"expected true from drop_view, got {dropped}"
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             remaining = int(
                 psql(
                     sock_dir,
-                    "SELECT count(*) FROM dogpaddle.views WHERE view_name = 'sales_mv'",
+                    "SELECT count(*) FROM dogpaddle.views WHERE view_name = 'sales_summary'",
                 )
             )
             if remaining == 0:
                 break
             time.sleep(0.1)
         else:
-            raise AssertionError("sales_mv was not cleaned up by Supervisor BGW")
+            raise AssertionError("sales_summary was not cleaned up by Supervisor BGW")
 
         slot_cnt = int(
             psql(
                 sock_dir,
-                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_sales_mv'",
+                "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_sales_summary'",
             )
         )
         assert slot_cnt == 0, f"expected slot dropped, found {slot_cnt}"

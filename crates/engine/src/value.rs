@@ -314,6 +314,21 @@ impl PgNumeric {
         Self::from_bigint_and_lsb_exp(a_scaled + b_scaled, common_exp)
     }
 
+    /// Exact subtraction: `self - other`.
+    pub fn checked_sub(&self, other: &Self) -> Self {
+        self.checked_add(&other.negate())
+    }
+
+    /// Exact multiplication: `self * other`.
+    pub fn checked_mul(&self, other: &Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self::zero();
+        }
+        let (a_int, a_exp) = self.to_bigint_and_lsb_exp();
+        let (b_int, b_exp) = other.to_bigint_and_lsb_exp();
+        Self::from_bigint_and_lsb_exp(a_int * b_int, a_exp + b_exp)
+    }
+
     /// Exact negation: `-self`.
     pub fn negate(&self) -> Self {
         if self.is_zero() {
@@ -340,6 +355,88 @@ impl PgNumeric {
         }
         let (val, lsb_exp) = self.to_bigint_and_lsb_exp();
         Self::from_bigint_and_lsb_exp(val * BigInt::from(weight), lsb_exp)
+    }
+
+    /// Base-10000 `(weight, first_digit)` matching PostgreSQL `numeric.c` `NumericVar`.
+    fn pg_base10000_head(&self) -> (i32, i32) {
+        if self.sign == 0 {
+            return (0, 0);
+        }
+        let weight = self.msb_exp.div_euclid(4);
+        let pos_in_group = self.msb_exp.rem_euclid(4); // 0..=3 (3 = thousands, 0 = ones)
+        let mut first_digit = 0i32;
+        let group_start_exp = weight * 4 + 3;
+        for offset in 0..4i32 {
+            let exp = group_start_exp - offset;
+            let d = if exp > self.msb_exp {
+                0
+            } else {
+                let idx = (self.msb_exp - exp) as usize;
+                self.digits.get(idx).copied().unwrap_or(0) as i32
+            };
+            first_digit = first_digit * 10 + d;
+        }
+        let _ = pos_in_group;
+        (weight, first_digit)
+    }
+
+    /// Canonical display scale (`max(0, -lsb_exp)`).
+    pub fn canonical_scale(&self) -> i32 {
+        if self.sign == 0 {
+            return 0;
+        }
+        let lsb_exp = self.msb_exp - ((self.digits.len() as i32) - 1);
+        (-lsb_exp).max(0)
+    }
+
+    /// PostgreSQL 18 `numeric_div` (`select_div_scale` + half-away-from-zero rounding).
+    /// Returns `Err` on division by zero.
+    pub fn pg_div(&self, other: &Self, min_dscale: i32) -> Result<Self, ValueError> {
+        if other.is_zero() {
+            return Err(ValueError::InvalidNumeric("division by zero".to_string()));
+        }
+        if self.is_zero() {
+            return Ok(Self::zero());
+        }
+
+        // Match PG 18 `select_div_scale` from src/backend/utils/adt/numeric.c
+        const NUMERIC_MIN_SIG_DIGITS: i32 = 16;
+        const NUMERIC_MIN_DISPLAY_SCALE: i32 = 16;
+        const DEC_DIGITS: i32 = 4;
+
+        let (weight1, first1) = self.pg_base10000_head();
+        let (weight2, first2) = other.pg_base10000_head();
+        let mut qweight = weight1 - weight2;
+        if first1 <= first2 {
+            qweight -= 1;
+        }
+        let rscale = (NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS)
+            .max(self.canonical_scale())
+            .max(other.canonical_scale())
+            .max(min_dscale)
+            .max(NUMERIC_MIN_DISPLAY_SCALE);
+
+        // Compute `round_half_away_from_zero((self / other) * 10^rscale)`.
+        let (a_int, a_exp) = self.to_bigint_and_lsb_exp();
+        let (b_int, b_exp) = other.to_bigint_and_lsb_exp();
+        let res_neg = (self.sign < 0) ^ (other.sign < 0);
+        let mut num = a_int.abs();
+        let mut den = b_int.abs();
+        let shift = (a_exp - b_exp) + rscale;
+        if shift >= 0 {
+            num *= BigInt::from(10u8).pow(shift as u32);
+        } else {
+            den *= BigInt::from(10u8).pow((-shift) as u32);
+        }
+
+        let mut quot = &num / &den;
+        let rem = &num % &den;
+        // Half-away-from-zero: if 2 * rem >= den, increment |quot|.
+        if (&rem << 1) >= den {
+            quot += 1u8;
+        }
+        let signed_quot = if res_neg { -quot } else { quot };
+        Ok(Self::from_bigint_and_lsb_exp(signed_quot, -rscale))
     }
 
     /// Format as a standard PostgreSQL `NUMERIC` literal (never scientific
