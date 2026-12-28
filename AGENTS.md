@@ -39,27 +39,36 @@
 
 代码按依赖方向从内到外严格分层（禁止反向或跨层污染）：
 
-```text
-  [外层：crates/pgext (dogpaddle)]            唯一允许依赖 pgrx / pg_sys / libpq
-     ├── kernel/      薄 unsafe 适配笼子（pg_ast, spi_tx, repl, latch, config）
-     ├── frontend/    安全 Rust SQL 校验与翻译（validate, lower -> LogicalPlan）
-     ├── catalog/     dogpaddle.views / view_sources / 槽位仓储与 DDL 熔断
-     ├── sink/        结果表写回适配器（实现 DeltaSink）
-     └── control/     Supervisor 协调器、WAL 积压熔断、View Worker 组合根
-           │ 依赖（仅单向）
-           ▼
-  [中层：crates/engine (dogpaddle-engine)]    只依赖 dbsp，严禁依赖 pgrx
-     ├── compiler/    按算子正交拆分的 DBSP 电路构建（source, join, agg, setop）
-     └── runtime/     信号屏蔽线程、有界通道、panic 隔离、Spill / 两阶段 Checkpoint
-           │ 依赖（仅单向）
-           ▼
-  [内核：crates/core (dogpaddle-core)]        零 PG、零 DBSP 依赖（最稳定）
-     ├── types/       Value, PgNumeric, Row, RowPatch
-     ├── plan/        LogicalPlan, PlanNode, Expr, AggSpec, SourceMutation
-     ├── eval/        SQL 三值逻辑与精确表达式求值
-     ├── wire/        pgoutput 协议纯 Rust 解码器
-     ├── ports/       依赖倒置 Trait（WalSource, ComputeEngine, DeltaSink, CatalogRepo...）
-     └── protocol/    Sans-I/O 视图同步与崩溃恢复状态机（纯函数可单测）
+```mermaid
+flowchart TB
+    subgraph PGExt["外层: crates/pgext (dogpaddle) — 唯一依赖 pgrx / pg_sys / libpq"]
+        direction LR
+        K["kernel/ (薄 unsafe 笼子: config, shmem, spi_tx, latch, repl, pg_ast)"]
+        F["frontend/ (零 unsafe SQL 校验与翻译)"]
+        C["catalog/ (dogpaddle.views, DDL 熔断, PublicationAdmin)"]
+        J["journal/ (分段日志, CRC32 恢复, FIFO GC)"]
+        S["sink/ (SPI DeltaSink)"]
+        CTL["control/ (Supervisor, Decoder, Pool, Bootstrap)"]
+    end
+
+    subgraph Engine["中层: crates/engine (dogpaddle-engine) — 仅依赖 core + dbsp"]
+        direction LR
+        EC["compiler/ (source, join, aggregate, setop)"]
+        ER["runtime/ (信号屏蔽, panic 隔离, Spill / Checkpoint)"]
+    end
+
+    subgraph Core["内核: crates/core (dogpaddle-core) — 零 PG / 零 DBSP"]
+        direction LR
+        CT["types/ (Value, PgNumeric, Row, RowPatch)"]
+        CP["plan/ + eval/ (LogicalPlan, 三值逻辑)"]
+        CW["wire/ (pgoutput, mapper, journal CRC32)"]
+        CO["ports/ (DIP Traits)"]
+        CPR["protocol/ (decoder, bootstrap, pool_worker, supervisor)"]
+    end
+
+    PGExt -->|"单向依赖"| Engine
+    Engine -->|"单向依赖"| Core
+    PGExt -->|"单向依赖"| Core
 ```
 
 > **注**：上述 3-crate 正交架构已全面落地。任何新功能开发都必须严格保持单向依赖、模块内聚与零死代码，不得打破边界。

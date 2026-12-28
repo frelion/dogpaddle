@@ -38,6 +38,19 @@ npx svg-term-cli --in docs/demo/demo.cast --out docs/demo/demo.svg --window --wi
   - **WAL 复制槽积压熔断**：Supervisor BGW 实时监控 `pg_replication_slots`，超 `dogpaddle.max_slot_lag_kb` 立即置 `error`、停 Worker 并删槽。
   - **防误操作与 DDL 熔断**：目标表默认阻断直接 DML/`TRUNCATE`；源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid` 并释放复制槽与磁盘目录。
 
+## 架构概览
+
+```mermaid
+flowchart LR
+    PG["PG 18 WAL"] --> Slot["共享槽 + Publication"]
+    Slot --> Decoder["Decoder BGW (解码一次)"]
+    Decoder -->|"fsync 后立即 ACK"| Slot
+    Decoder --> Journal["本地分段日志 (FIFO 滚动)"]
+    Journal --> Pool["固定 K 个 Pool Workers (独立 DBSP + Checkpoint)"]
+    Pool --> Target["目标结果表 (原子写回)"]
+    Boot["Bootstrap Worker (按需短进程)"] -->|"临时槽快照 -> active"| Target
+```
+
 ## SQL 使用示例
 
 ```sql

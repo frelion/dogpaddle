@@ -10,29 +10,73 @@ DogPaddle 是一个面向 **PostgreSQL 18**、以 **Feldera `dbsp`** 为唯一�
 
 全仓按稳定度与变化原因拆分为 **3 个 Crate**，依赖方向严格单向向内：
 
-```text
-  [外层：crates/pgext (dogpaddle)]         唯一允许依赖 pgrx / pg_sys / libpq
-     ├── kernel/      薄 unsafe 适配笼子（config, shmem, spi_tx, latch, repl, pg_ast/）
-     ├── frontend/    零 unsafe 安全 Rust SQL 校验与翻译（catalog_meta, validate, scope, lower, lower_expr）
-     ├── catalog/     dogpaddle.views / view_sources、防直写触发器、DDL 熔断与仓储实现
-     ├── sink/        SPI 结果表写回适配器（实现 DeltaSink）
-     ├── journal/     本地分段变更日志磁盘适配器（CRC32 尾帧修复、段头 Relation 快照、FIFO 滚动 GC）
-     └── control/     FsStateStore、Supervisor BGW、共享 Decoder BGW、固定 Pool Worker 与一次性 Bootstrap Worker 组合根
-           │ 单向依赖                        │ 单向依赖
-           ▼                                 │
-  [中层：crates/engine (dogpaddle-engine)]   │  只依赖 core + dbsp，零 pgrx 依赖
-     ├── types.rs     零拷贝 #[repr(transparent)] DBData 桥接（DbspNumeric/Value/Row/Patch）
-     ├── compiler/    按算子正交拆分的 DBSP 电路构建（source, join, aggregate, setop）
-     └── runtime/     信号屏蔽 unsafe 笼子（signal.rs）、panic 隔离、Spill / 两阶段 Checkpoint
-           │ 单向依赖                        │ 单向依赖
-           ▼                                 ▼
-  [内核：crates/core (dogpaddle-core)]       零 PG、零 DBSP 依赖（纯 Rust 毫秒级单测）
-     ├── types/       PgNumeric、PgType（OID/DDL/解析唯一真相源）、Value、Row、RowPatch
-     ├── plan/        LogicalPlan、PlanNode、Expr、AggSpec、SourceMutation
-     ├── eval/        SQL 三值逻辑（NULL）与精确算术/类型转换求值
-     ├── wire/        pgoutput v1 二进制解码器、Relation/Tuple 映射、本地日志帧与 CRC32
-     ├── ports/       依赖倒置 Trait（ComputeEngine, WalClient, JournalWriter/Reader/ReaderFactory/Admin, PublicationAdmin, DeltaSink, Catalog, StateStore, WorkerHost, SlotAdmin）
-     └── protocol/    LsnWatermark + 显式状态机（decoder.rs, bootstrap.rs, pool_worker.rs, supervisor.rs）
+### 运行时进程与数据流
+
+```mermaid
+flowchart TB
+    PG["PostgreSQL 18 (WAL / pg_wal)"]
+    Slot["共享复制槽 dogpaddle_slot_shared + 共享 Publication"]
+    Decoder["Decoder BGW (每库 1 个: 仅解码一次 + CRC32 批量 fsync)"]
+    Journal["本地分段变更日志 (<storage_dir>/journal/ + trimmed_lsn)"]
+    Sup["Supervisor BGW (Publication 同步 / 滚动 GC / 槽滞后熔断)"]
+    Boot["Bootstrap Worker (按需 0..M 个短进程: 临时槽快照 -> 初始 CP -> 退出)"]
+
+    subgraph Pool["固定常驻 View Pool Workers (K 个, 按 view_id % K 分片)"]
+        direction LR
+        P0["Pool Worker 0 (独立 DBSP 引擎 + 游标 + 两阶段 Checkpoint)"]
+        PK["Pool Worker K-1 (独立 DBSP 引擎 + 游标 + 两阶段 Checkpoint)"]
+    end
+
+    Target["目标结果表 (SPI 同事务原子写回 + applied_lsn)"]
+
+    PG -->|"WAL 流"| Slot
+    Slot -->|"pgoutput"| Decoder
+    Decoder -->|"fsync 后立刻 ACK confirmed_flush_lsn"| Slot
+    Decoder -->|"顺序追加已提交事务帧"| Journal
+    Journal -->|"微批读取 / rel_id 零解码跳过"| P0
+    Journal -->|"微批读取 / rel_id 零解码跳过"| PK
+    P0 -->|"原子写回"| Target
+    PK -->|"原子写回"| Target
+    Boot -->|"初始快照 + status=active"| Target
+    Sup -->|"生命周期调度"| Decoder
+    Sup -->|"固定维持 K 个"| Pool
+    Sup -->|"限流拉起冷启动 / Trimmed 自愈"| Boot
+    Sup -->|"FIFO 滚动 GC"| Journal
+```
+
+### 代码三层单向依赖
+
+```mermaid
+flowchart TB
+    subgraph PGExt["外层: crates/pgext (dogpaddle) — 唯一依赖 pgrx / pg_sys / libpq"]
+        direction LR
+        K["kernel/ (薄 unsafe 笼子: config, shmem, spi_tx, latch, repl, pg_ast)"]
+        F["frontend/ (零 unsafe SQL 校验与翻译)"]
+        C["catalog/ (dogpaddle.views, DDL 熔断, PublicationAdmin)"]
+        J["journal/ (分段日志, CRC32 恢复, FIFO GC)"]
+        S["sink/ (SPI DeltaSink)"]
+        CTL["control/ (Supervisor, Decoder, Pool, Bootstrap)"]
+    end
+
+    subgraph Engine["中层: crates/engine (dogpaddle-engine) — 仅依赖 core + dbsp"]
+        direction LR
+        ET["types.rs (#[repr(transparent)] 零拷贝桥接)"]
+        EC["compiler/ (source, join, aggregate, setop)"]
+        ER["runtime/ (信号屏蔽, panic 隔离, Spill / Checkpoint)"]
+    end
+
+    subgraph Core["内核: crates/core (dogpaddle-core) — 零 PG / 零 DBSP"]
+        direction LR
+        CT["types/ (PgNumeric, PgType, Value, Row)"]
+        CP["plan/ + eval/ (LogicalPlan, SQL 三值逻辑)"]
+        CW["wire/ (pgoutput, mapper, journal CRC32)"]
+        CO["ports/ (DIP Traits)"]
+        CPR["protocol/ (decoder, bootstrap, pool_worker, supervisor)"]
+    end
+
+    PGExt -->|"单向依赖"| Engine
+    Engine -->|"单向依赖"| Core
+    PGExt -->|"单向依赖"| Core
 ```
 
 ### 关键架构收益
