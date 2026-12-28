@@ -99,6 +99,82 @@ mod dogpaddle {
             Err(err) => pgrx::error!("dogpaddle.refresh_streaming_table failed: {err}"),
         }
     }
+
+    /// Return a single-row global health & lag snapshot for DogPaddle.
+    #[allow(clippy::type_complexity)]
+    #[pg_extern]
+    fn status() -> TableIterator<
+        'static,
+        (
+            name!(supervisor_pid, i32),
+            name!(catalog_epoch, i64),
+            name!(journal_flushed_lsn, Option<String>),
+            name!(active_views, i64),
+            name!(initializing_views, i64),
+            name!(error_views, i64),
+            name!(invalid_views, i64),
+            name!(slot_lag_bytes, Option<i64>),
+            name!(current_wal_lsn, String),
+        ),
+    > {
+        let supervisor_pid = shmem::supervisor_pid();
+        let catalog_epoch = shmem::catalog_epoch() as i64;
+        let raw_flushed = shmem::journal_flushed_lsn();
+        let journal_flushed_lsn = (raw_flushed > 0)
+            .then(|| dogpaddle_core::types::Lsn(raw_flushed).to_string());
+
+        let counts = Spi::connect(|client| {
+            let mut active = 0i64;
+            let mut initializing = 0i64;
+            let mut error = 0i64;
+            let mut invalid = 0i64;
+            let mut rows = client.select(
+                "SELECT
+                    count(*) FILTER (WHERE status = 'active')::bigint,
+                    count(*) FILTER (WHERE status IN ('initializing', 'refresh_requested', 'resyncing'))::bigint,
+                    count(*) FILTER (WHERE status = 'error')::bigint,
+                    count(*) FILTER (WHERE status = 'invalid')::bigint
+                 FROM dogpaddle.views",
+                Some(1),
+                &[],
+            )?;
+            if let Some(row) = rows.next() {
+                active = row.get::<i64>(1)?.unwrap_or(0);
+                initializing = row.get::<i64>(2)?.unwrap_or(0);
+                error = row.get::<i64>(3)?.unwrap_or(0);
+                invalid = row.get::<i64>(4)?.unwrap_or(0);
+            }
+            let slot_lag = client
+                .select(
+                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
+                     FROM pg_replication_slots
+                     WHERE slot_name = 'dogpaddle_slot_shared'",
+                    Some(1),
+                    &[],
+                )?
+                .next()
+                .and_then(|r| r.get::<i64>(1).ok().flatten());
+            let current_wal = client
+                .select("SELECT pg_current_wal_lsn()::text", Some(1), &[])?
+                .next()
+                .and_then(|r| r.get::<String>(1).ok().flatten())
+                .unwrap_or_default();
+            Ok::<_, spi::Error>((active, initializing, error, invalid, slot_lag, current_wal))
+        })
+        .unwrap_or_else(|e| pgrx::error!("dogpaddle.status failed: {e}"));
+
+        TableIterator::once((
+            supervisor_pid,
+            catalog_epoch,
+            journal_flushed_lsn,
+            counts.0,
+            counts.1,
+            counts.2,
+            counts.3,
+            counts.4,
+            counts.5,
+        ))
+    }
 }
 
 #[cfg(any(test, feature = "pg_test"))]

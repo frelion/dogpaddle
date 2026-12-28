@@ -66,11 +66,13 @@ flowchart LR
     Journal -->|"保留 >= min(cp) 或按容量滚动"| View
 ```
 
-- **PG ↔ 本地日志**：Decoder 只有在事务帧带 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`；Decoder 崩溃重启会自动截断半截尾帧并由 PG 重放去重。
+- **PG ↔ 本地日志**：Decoder 只有在事务帧带查表加速 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`。超大事务按 4 MiB / 16,384 条消息分块流式写入未提交 `DPJC` 帧，提交时才写 `DPJF` 帧并 `fsync`；重启尾恢复或断线会截断孤立 `DPJC` 尾帧并由 PG 重放去重。
 - **本地日志两轮 GC（Supervisor 每 ~150ms 触发，永不删活跃尾段）**：
   - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
-  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_journal_mb` 时，按 FIFO 删最老段并原子更新 `trimmed_lsn`；慢视图下次读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
+  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_journal_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
+- **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
 - **单视图两阶段 Checkpoint**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP。即使目录提交失败，旧 CP 仍完好无损。
+- **运行态观测**：`dogpaddle.status()` 输出全局健康快照（Supervisor PID、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；`dogpaddle.view_status` 输出单视图 `wal_lag_bytes` 与 `uncheckpointed_bytes`。
 
 ---
 

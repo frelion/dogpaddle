@@ -179,3 +179,80 @@ def get_backend_pid(sock_dir: str, port: int, backend_type: str, timeout: float 
             return int(out)
         time.sleep(0.05)
     raise TimeoutError(f"backend '{backend_type}' not running")
+
+
+class PgCluster:
+    """Throw-away PG18 cluster with dogpaddle preloaded (context manager).
+
+    Single source of truth for cluster bootstrap: tests only add extra GUCs.
+    """
+
+    def __init__(self, prefix: str, port: int, extra_conf: str = "") -> None:
+        import tempfile
+
+        self.port = port
+        self.tmp = Path(tempfile.mkdtemp(prefix=prefix))
+        self.data = self.tmp / "data"
+        self.sock = str(self.tmp / "sock")
+        self.log = self.tmp / "pg.log"
+        self.storage = self.tmp / "dp_state"
+        self.extra_conf = extra_conf
+        self._started = False
+
+    def __enter__(self) -> "PgCluster":
+        Path(self.sock).mkdir(parents=True, exist_ok=True)
+        run([str(PG_BIN / "initdb"), "-D", str(self.data), "--auth=trust", "--encoding=UTF8", "--locale=C"])
+        with (self.data / "postgresql.conf").open("a", encoding="utf-8") as f:
+            f.write(
+                f"listen_addresses = ''\nunix_socket_directories = '{self.sock}'\nport = {self.port}\n"
+                "wal_level = logical\nmax_replication_slots = 10\nmax_wal_senders = 10\n"
+                "max_worker_processes = 16\nshared_preload_libraries = 'dogpaddle'\n"
+                f"dogpaddle.database = '{DBNAME}'\ndogpaddle.storage_dir = '{self.storage}'\n"
+                f"{self.extra_conf}\n"
+            )
+        run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-l", str(self.log), "-w", "start"])
+        self._started = True
+        wait_for_pg(self.sock, self.port)
+        self.sql("CREATE EXTENSION dogpaddle")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        import shutil
+
+        if self._started:
+            run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-m", "immediate", "stop"], check=False)
+        if exc_type is not None and self.log.exists():
+            print(self.log.read_text(encoding="utf-8", errors="replace")[-4000:])
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def sql(self, sql: str, **kw) -> str:
+        return psql(self.sock, self.port, sql, **kw)
+
+    def wait_active(self, view: str, timeout: float = 120.0) -> None:
+        wait_for_active(self.sock, self.port, view, timeout=timeout)
+
+    def catchup(self, views: list[str], timeout: float = 120.0) -> dict[str, str]:
+        return wait_for_catchup(self.sock, self.port, views, timeout=timeout)
+
+    def assert_equal(self, target: str, ref_sql: str, label: str) -> None:
+        assert_multiset_equal(self.sock, self.port, target, ref_sql, label, dump_on_fail=False)
+
+    def peak_rss_mb(self) -> dict[str, float]:
+        """VmHWM (MB) of every postmaster child, keyed by `pid:cmdline`."""
+        pm = int((self.data / "postmaster.pid").read_text().splitlines()[0])
+        out: dict[str, float] = {}
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                stat = (p / "status").read_text()
+                ppid = int(next(l for l in stat.splitlines() if l.startswith("PPid:")).split()[1])
+                if ppid != pm:
+                    continue
+                hwm = next((l for l in stat.splitlines() if l.startswith("VmHWM:")), None)
+                cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+                if hwm:
+                    out[f"{p.name}:{cmd[:40]}"] = int(hwm.split()[1]) / 1024
+            except (OSError, StopIteration, ValueError):
+                continue
+        return out

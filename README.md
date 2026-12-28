@@ -73,9 +73,12 @@ SELECT dogpaddle.create_streaming_table('sales_summary', $$
     GROUP BY c.id, c.name
 $$);
 
--- 查看增量同步状态、已应用位点与 Checkpoint 位点
-SELECT view_name, status, applied_lsn, checkpoint_lsn, checkpoint_uuid, last_error
-FROM dogpaddle.views;
+-- 查看全局健康快照（Supervisor PID、日志位点、视图计数、共享槽滞后字节）
+SELECT * FROM dogpaddle.status();
+
+-- 查看各视图同步状态、已应用位点、Checkpoint 位点与 WAL 滞后字节
+SELECT view_name, status, applied_lsn, checkpoint_lsn, wal_lag_bytes, uncheckpointed_bytes, last_error
+FROM dogpaddle.view_status;
 
 -- 手动全量重同步 / 删除
 SELECT dogpaddle.refresh_streaming_table('sales_summary');

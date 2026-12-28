@@ -121,6 +121,27 @@ DROP EVENT TRIGGER IF EXISTS dogpaddle_sql_drop_trigger;
 CREATE EVENT TRIGGER dogpaddle_sql_drop_trigger
     ON sql_drop
     EXECUTE FUNCTION dogpaddle._on_sql_drop();
+
+CREATE OR REPLACE VIEW dogpaddle.view_status AS
+SELECT
+    view_id,
+    view_name,
+    target_schema,
+    target_table,
+    status,
+    applied_lsn,
+    checkpoint_lsn,
+    CASE
+        WHEN applied_lsn IS NOT NULL
+        THEN pg_wal_lsn_diff(pg_current_wal_lsn(), applied_lsn)::bigint
+    END AS wal_lag_bytes,
+    CASE
+        WHEN applied_lsn IS NOT NULL AND checkpoint_lsn IS NOT NULL
+        THEN pg_wal_lsn_diff(applied_lsn, checkpoint_lsn)::bigint
+    END AS uncheckpointed_bytes,
+    last_error,
+    updated_at
+FROM dogpaddle.views;
 "#,
     name = "dogpaddle_catalog_schema",
     bootstrap

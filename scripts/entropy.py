@@ -31,9 +31,10 @@ UNSAFE_ALLOWLIST = (
     "crates/core/src/types/",
 )
 KNOWN_NON_GUC = {
-    "views", "view_sources", "internal_apply", "create_streaming_table",
-    "drop_streaming_table", "refresh_streaming_table", "version", "_block_direct_dml",
-    "_block_direct_truncate", "_on_ddl_command_end", "_on_sql_drop",
+    "views", "view_sources", "view_status", "status", "internal_apply",
+    "create_streaming_table", "drop_streaming_table", "refresh_streaming_table",
+    "version", "_block_direct_dml", "_block_direct_truncate", "_on_ddl_command_end",
+    "_on_sql_drop",
 }
 RATCHET_KEYS = (
     "propagation_cost_pct",

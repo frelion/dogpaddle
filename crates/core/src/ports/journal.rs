@@ -1,7 +1,7 @@
 //! Ports for the local segmented Change Journal and shared Publication management.
 
 use crate::types::Lsn;
-use crate::wire::JournalTxRecord;
+use crate::wire::{JournalTxChunk, JournalTxRecord};
 
 /// Shared logical replication slot name (one per database).
 pub const SHARED_SLOT_NAME: &str = "dogpaddle_slot_shared";
@@ -46,6 +46,19 @@ pub trait JournalWriter {
         active_relations: &[Vec<u8>],
         txs: &[JournalTxRecord],
     ) -> Result<Lsn, String>;
+
+    /// Append an intermediate chunk of a large in-flight transaction to the
+    /// current segment WITHOUT advancing `flushed_lsn` or fsyncing.
+    fn append_tx_chunk(
+        &mut self,
+        begin_lsn: Lsn,
+        active_relations: &[Vec<u8>],
+        chunk: &JournalTxChunk,
+    ) -> Result<(), String>;
+
+    /// Truncate any uncommitted chunks written by `append_tx_chunk` (e.g. on
+    /// reconnect mid-transaction or duplicate commit `<= flushed_lsn`).
+    fn abort_tx_chunks(&mut self) -> Result<(), String>;
 }
 
 /// Independent cursor-based journal reader used by each mounted view.

@@ -5,7 +5,9 @@
 //!    and stream from the shared publication (`dogpaddle_pub_shared`).
 //! 2. Buffer committed transactions in batches, track active `Relation` metadata
 //!    for self-contained segment headers, deduplicate `commit_lsn <= flushed_lsn`.
-//! 3. Flush batches to the local [`JournalWriter`] (`fsync` once per batch) and
+//! 3. Stream huge in-flight transactions to the local [`JournalWriter`] in
+//!    bounded uncommitted chunks (`DPJC`) so Decoder RAM stays bounded.
+//! 4. Flush batches to the local [`JournalWriter`] (`fsync` once per batch) and
 //!    **immediately** ACK PostgreSQL `confirmed_flush_lsn` so `pg_wal` is never
 //!    pinned by slow views.
 
@@ -14,9 +16,14 @@ use std::collections::BTreeMap;
 use crate::ports::{
     JournalWriter, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME, WalClient, WalClientFactory, WalEvent,
 };
-use crate::wire::{JournalTxRecord, PgOutputHeader, peek_pgoutput_header};
+use crate::wire::{JournalTxChunk, JournalTxRecord, PgOutputHeader, peek_pgoutput_header};
 
 use super::Lsn;
+
+/// Flush an uncommitted chunk once buffered payloads reach 4 MiB.
+const DECODER_TX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Flush an uncommitted chunk once buffered messages reach 16,384.
+const DECODER_TX_CHUNK_MSGS: usize = 16_384;
 
 /// Outcome of a Decoder session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +42,22 @@ pub trait DecoderObserver {
     fn warn(&self, msg: &str);
 }
 
+/// Chunking thresholds for streaming large in-flight transactions.
+#[derive(Debug, Clone, Copy)]
+struct ChunkLimits {
+    max_bytes: usize,
+    max_msgs: usize,
+}
+
 /// Explicit per-transaction accumulator inside the Decoder.
 enum DecoderTx {
     Idle,
     InTx {
+        begin_lsn: Lsn,
         rel_ids: Vec<u32>,
         payloads: Vec<Vec<u8>>,
+        payload_bytes: usize,
+        streamed_chunks: bool,
     },
 }
 
@@ -49,88 +66,224 @@ impl DecoderTx {
         matches!(self, Self::InTx { .. })
     }
 
-    fn begin(&mut self) {
+    const fn has_streamed_chunks(&self) -> bool {
+        matches!(
+            self,
+            Self::InTx {
+                streamed_chunks: true,
+                ..
+            }
+        )
+    }
+
+    fn begin(&mut self, begin_lsn: Lsn) {
         *self = Self::InTx {
+            begin_lsn,
             rel_ids: Vec::new(),
             payloads: Vec::new(),
+            payload_bytes: 0,
+            streamed_chunks: false,
         };
     }
 
     fn push(&mut self, rel_id: Option<u32>, payload: Vec<u8>) {
-        if let Self::InTx { rel_ids, payloads } = self {
+        if let Self::InTx {
+            rel_ids,
+            payloads,
+            payload_bytes,
+            ..
+        } = self
+        {
             if let Some(rid) = rel_id
                 && !rel_ids.contains(&rid)
             {
                 rel_ids.push(rid);
             }
+            *payload_bytes += payload.len();
             payloads.push(payload);
         }
     }
 
     fn push_rel_ids(&mut self, ids: &[u32], payload: Vec<u8>) {
-        if let Self::InTx { rel_ids, payloads } = self {
+        if let Self::InTx {
+            rel_ids,
+            payloads,
+            payload_bytes,
+            ..
+        } = self
+        {
             for &rid in ids {
                 if !rel_ids.contains(&rid) {
                     rel_ids.push(rid);
                 }
             }
+            *payload_bytes += payload.len();
             payloads.push(payload);
         }
     }
 
-    fn finish(&mut self, commit_lsn: Lsn) -> JournalTxRecord {
+    fn should_flush_chunk(&self, limits: ChunkLimits) -> bool {
+        matches!(
+            self,
+            Self::InTx {
+                payloads,
+                payload_bytes,
+                ..
+            } if !payloads.is_empty()
+                && (*payload_bytes >= limits.max_bytes || payloads.len() >= limits.max_msgs)
+        )
+    }
+
+    fn take_chunk(&mut self) -> Option<(Lsn, JournalTxChunk)> {
+        let Self::InTx {
+            begin_lsn,
+            rel_ids,
+            payloads,
+            payload_bytes,
+            streamed_chunks,
+        } = self
+        else {
+            return None;
+        };
+        if payloads.is_empty() {
+            return None;
+        }
+        let mut drained_ids = std::mem::take(rel_ids);
+        drained_ids.sort_unstable();
+        drained_ids.dedup();
+        let drained_payloads = std::mem::take(payloads);
+        *payload_bytes = 0;
+        *streamed_chunks = true;
+        Some((
+            *begin_lsn,
+            JournalTxChunk {
+                rel_ids: drained_ids,
+                payloads: drained_payloads,
+            },
+        ))
+    }
+
+    fn finish(&mut self, commit_lsn: Lsn) -> (JournalTxRecord, bool) {
         match std::mem::replace(self, Self::Idle) {
             Self::InTx {
                 mut rel_ids,
                 payloads,
+                streamed_chunks,
+                ..
             } => {
                 rel_ids.sort_unstable();
+                rel_ids.dedup();
+                (
+                    JournalTxRecord {
+                        commit_lsn,
+                        rel_ids,
+                        payloads,
+                    },
+                    streamed_chunks,
+                )
+            }
+            Self::Idle => (
                 JournalTxRecord {
                     commit_lsn,
-                    rel_ids,
-                    payloads,
-                }
-            }
-            Self::Idle => JournalTxRecord {
-                commit_lsn,
-                rel_ids: Vec::new(),
-                payloads: Vec::new(),
-            },
+                    rel_ids: Vec::new(),
+                    payloads: Vec::new(),
+                },
+                false,
+            ),
         }
     }
 }
 
-fn process_xlog_payload(
-    payload: Vec<u8>,
-    tx: &mut DecoderTx,
-    active_relations: &mut BTreeMap<u32, Vec<u8>>,
+struct XlogCtx<'a, W: WalClient, J: JournalWriter> {
+    wal: &'a W,
+    journal: &'a mut J,
+    tx: &'a mut DecoderTx,
+    active_relations: &'a mut BTreeMap<u32, Vec<u8>>,
+    pending_batch: &'a mut Vec<JournalTxRecord>,
+    limits: ChunkLimits,
+}
+
+fn flush_pending_batch<W: WalClient, J: JournalWriter>(
+    wal: &W,
+    journal: &mut J,
+    active_relations: &BTreeMap<u32, Vec<u8>>,
     pending_batch: &mut Vec<JournalTxRecord>,
-    flushed_lsn: Lsn,
+) -> Result<(), String> {
+    if pending_batch.is_empty() {
+        return Ok(());
+    }
+    let rel_snapshot: Vec<Vec<u8>> = active_relations.values().cloned().collect();
+    let new_flushed = journal.append_batch(&rel_snapshot, pending_batch)?;
+    pending_batch.clear();
+    // Immediately ACK PG once durably fsynced to local journal!
+    wal.send_standby_status(new_flushed, false)
+}
+
+fn abort_chunks_if_any<J: JournalWriter>(tx: &DecoderTx, journal: &mut J) -> Result<(), String> {
+    if tx.has_streamed_chunks() {
+        journal.abort_tx_chunks()?;
+    }
+    Ok(())
+}
+
+fn maybe_flush_chunk<W: WalClient, J: JournalWriter>(
+    ctx: &mut XlogCtx<'_, W, J>,
+) -> Result<(), String> {
+    if !ctx.tx.should_flush_chunk(ctx.limits) {
+        return Ok(());
+    }
+    // Commit any earlier complete transactions before writing uncommitted chunks
+    // for the new in-flight transaction.
+    flush_pending_batch(ctx.wal, ctx.journal, ctx.active_relations, ctx.pending_batch)?;
+    let Some((begin_lsn, chunk)) = ctx.tx.take_chunk() else {
+        return Ok(());
+    };
+    let rel_snapshot: Vec<Vec<u8>> = ctx.active_relations.values().cloned().collect();
+    ctx.journal
+        .append_tx_chunk(begin_lsn, &rel_snapshot, &chunk)
+}
+
+fn process_xlog_payload<W: WalClient, J: JournalWriter>(
+    payload: Vec<u8>,
+    ctx: &mut XlogCtx<'_, W, J>,
 ) -> Result<bool, String> {
     let hdr = peek_pgoutput_header(&payload)
         .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
     match hdr {
-        PgOutputHeader::Begin => tx.begin(),
+        PgOutputHeader::Begin { final_lsn } => {
+            abort_chunks_if_any(ctx.tx, ctx.journal)?;
+            ctx.tx.begin(Lsn(final_lsn));
+        }
         PgOutputHeader::Commit { end_lsn } => {
-            let rec = tx.finish(Lsn(end_lsn));
-            if rec.commit_lsn <= flushed_lsn {
+            let (rec, was_streamed) = ctx.tx.finish(Lsn(end_lsn));
+            let dup_flushed = rec.commit_lsn <= ctx.journal.flushed_lsn();
+            let dup_pending = ctx
+                .pending_batch
+                .last()
+                .is_some_and(|last| rec.commit_lsn <= last.commit_lsn);
+            if dup_flushed || dup_pending {
+                if was_streamed {
+                    ctx.journal.abort_tx_chunks()?;
+                }
                 return Ok(false);
             }
-            if let Some(last) = pending_batch.last()
-                && rec.commit_lsn <= last.commit_lsn
-            {
-                return Ok(false);
-            }
-            pending_batch.push(rec);
-            // Bound per-fsync batch size so readers see updates promptly.
-            return Ok(pending_batch.len() >= 128);
+            ctx.pending_batch.push(rec);
+            // Streamed txs commit & fsync immediately; normal txs batch up to 128.
+            return Ok(was_streamed || ctx.pending_batch.len() >= 128);
         }
         PgOutputHeader::Relation { rel_id } => {
-            active_relations.insert(rel_id, payload.clone());
-            tx.push(None, payload);
+            ctx.active_relations.insert(rel_id, payload.clone());
+            ctx.tx.push(None, payload);
+            maybe_flush_chunk(ctx)?;
         }
-        PgOutputHeader::Dml { rel_id } => tx.push(Some(rel_id), payload),
-        PgOutputHeader::Truncate { ref rel_ids } => tx.push_rel_ids(rel_ids, payload),
+        PgOutputHeader::Dml { rel_id } => {
+            ctx.tx.push(Some(rel_id), payload);
+            maybe_flush_chunk(ctx)?;
+        }
+        PgOutputHeader::Truncate { ref rel_ids } => {
+            ctx.tx.push_rel_ids(rel_ids, payload);
+            maybe_flush_chunk(ctx)?;
+        }
         PgOutputHeader::Ignore => {}
     }
     Ok(false)
@@ -141,6 +294,28 @@ pub fn run_decoder_session<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
     observer: &O,
+) -> Result<DecoderOutcome, String>
+where
+    W: WalClientFactory,
+    J: JournalWriter,
+    O: DecoderObserver,
+{
+    run_decoder_session_with_limits(
+        wal_factory,
+        journal,
+        observer,
+        ChunkLimits {
+            max_bytes: DECODER_TX_CHUNK_BYTES,
+            max_msgs: DECODER_TX_CHUNK_MSGS,
+        },
+    )
+}
+
+fn run_decoder_session_with_limits<W, J, O>(
+    wal_factory: &W,
+    journal: &mut J,
+    observer: &O,
+    limits: ChunkLimits,
 ) -> Result<DecoderOutcome, String>
 where
     W: WalClientFactory,
@@ -169,6 +344,7 @@ where
 
     loop {
         if observer.should_shutdown() {
+            abort_chunks_if_any(&tx, journal)?;
             return Ok(DecoderOutcome::Shutdown);
         }
         observer.poll_signals();
@@ -193,13 +369,15 @@ where
                     }
                 }
                 WalEvent::XLogData(payload) => {
-                    if process_xlog_payload(
-                        payload,
-                        &mut tx,
-                        &mut active_relations,
-                        &mut pending_batch,
-                        journal.flushed_lsn(),
-                    )? {
+                    let mut ctx = XlogCtx {
+                        wal: &wal,
+                        journal,
+                        tx: &mut tx,
+                        active_relations: &mut active_relations,
+                        pending_batch: &mut pending_batch,
+                        limits,
+                    };
+                    if process_xlog_payload(payload, &mut ctx)? {
                         break;
                     }
                 }
@@ -207,14 +385,12 @@ where
         }
 
         if !pending_batch.is_empty() {
-            let rel_snapshot: Vec<Vec<u8>> = active_relations.values().cloned().collect();
-            let new_flushed = journal.append_batch(&rel_snapshot, &pending_batch)?;
-            // Immediately ACK PG once durably fsynced to local journal!
-            wal.send_standby_status(new_flushed, false)?;
+            flush_pending_batch(&wal, journal, &active_relations, &mut pending_batch)?;
             continue;
         }
 
         if copy_ended {
+            abort_chunks_if_any(&tx, journal)?;
             return Ok(DecoderOutcome::Reconnect);
         }
 
@@ -230,6 +406,7 @@ where
         }
 
         if !wal.wait_readable_or_shutdown(observer.wait_timeout_ms()) {
+            abort_chunks_if_any(&tx, journal)?;
             return Ok(DecoderOutcome::Shutdown);
         }
     }
@@ -294,9 +471,12 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeJournal {
         flushed: Lsn,
         batches: Vec<(Vec<Vec<u8>>, Vec<JournalTxRecord>)>,
+        chunks: Vec<(Lsn, JournalTxChunk)>,
+        aborts: usize,
     }
 
     impl JournalWriter for FakeJournal {
@@ -313,6 +493,19 @@ mod tests {
             }
             self.batches.push((active_relations.to_vec(), txs.to_vec()));
             Ok(self.flushed)
+        }
+        fn append_tx_chunk(
+            &mut self,
+            begin_lsn: Lsn,
+            _active_relations: &[Vec<u8>],
+            chunk: &JournalTxChunk,
+        ) -> Result<(), String> {
+            self.chunks.push((begin_lsn, chunk.clone()));
+            Ok(())
+        }
+        fn abort_tx_chunks(&mut self) -> Result<(), String> {
+            self.aborts += 1;
+            Ok(())
         }
     }
 
@@ -376,7 +569,7 @@ mod tests {
         let factory = FakeWalFactory(RefCell::new(Some(wal)));
         let mut journal = FakeJournal {
             flushed: Lsn(100),
-            batches: Vec::new(),
+            ..FakeJournal::default()
         };
         let obs = FakeObs {
             slot_exists: Cell::new(true),
@@ -391,5 +584,55 @@ mod tests {
         assert_eq!(journal.batches[0].1[0].rel_ids, vec![16384]);
         assert_eq!(journal.batches[0].1[1].commit_lsn, Lsn(300));
         assert!(journal.batches[0].1[1].rel_ids.is_empty());
+        assert!(journal.chunks.is_empty());
+        assert_eq!(journal.aborts, 0);
+    }
+
+    #[test]
+    fn decoder_streams_large_tx_chunks_and_aborts_orphans_on_copy_ended() {
+        let wal = FakeWal::new(vec![
+            // Prior small tx committed before streamed chunks
+            WalEvent::XLogData(begin_bytes(150)),
+            WalEvent::XLogData(insert_bytes(10)),
+            WalEvent::XLogData(commit_bytes(150)),
+            // Large tx (5 inserts with max_msgs=2 -> 2 chunks + 1 tail commit)
+            WalEvent::XLogData(begin_bytes(200)),
+            WalEvent::XLogData(insert_bytes(20)),
+            WalEvent::XLogData(insert_bytes(20)),
+            WalEvent::XLogData(insert_bytes(21)),
+            WalEvent::XLogData(insert_bytes(20)),
+            WalEvent::XLogData(insert_bytes(21)),
+            WalEvent::XLogData(commit_bytes(250)),
+            // Interrupted large tx -> must abort orphan chunks without advancing flushed_lsn
+            WalEvent::XLogData(begin_bytes(300)),
+            WalEvent::XLogData(insert_bytes(30)),
+            WalEvent::XLogData(insert_bytes(30)),
+            WalEvent::CopyEnded,
+        ]);
+        let factory = FakeWalFactory(RefCell::new(Some(wal)));
+        let mut journal = FakeJournal::default();
+        let obs = FakeObs {
+            slot_exists: Cell::new(true),
+        };
+        let limits = ChunkLimits {
+            max_bytes: usize::MAX,
+            max_msgs: 2,
+        };
+
+        let out = run_decoder_session_with_limits(&factory, &mut journal, &obs, limits).unwrap();
+        assert_eq!(out, DecoderOutcome::Reconnect);
+        // Committed LSN stopped at 250; interrupted tx at 300 must not advance flushed_lsn.
+        assert_eq!(journal.flushed, Lsn(250));
+        // 3 chunks emitted total: 2 for tx 200->250, 1 orphan for interrupted tx 300.
+        assert_eq!(journal.chunks.len(), 3);
+        assert_eq!(journal.chunks[0].0, Lsn(200));
+        assert_eq!(journal.chunks[1].0, Lsn(200));
+        assert_eq!(journal.chunks[2].0, Lsn(300));
+        // First batch flushed tx 150 BEFORE tx 200 chunks; second batch committed tx 250 tail.
+        assert_eq!(journal.batches.len(), 2);
+        assert_eq!(journal.batches[0].1[0].commit_lsn, Lsn(150));
+        assert_eq!(journal.batches[1].1[0].commit_lsn, Lsn(250));
+        assert_eq!(journal.batches[1].1[0].payloads.len(), 1);
+        assert_eq!(journal.aborts, 1);
     }
 }

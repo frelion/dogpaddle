@@ -77,7 +77,14 @@ struct MountedView<E: ComputeEngine, R: JournalReader> {
     relations: HashMap<u32, MappedSourceRelation>,
     tx_since_checkpoint: u64,
     last_checkpoint_at: Instant,
+    /// Latest unrelated/empty commit LSN not yet persisted to `dogpaddle.views.applied_lsn`.
+    pending_empty_lsn: Option<Lsn>,
+    skipped_empty_batches: u32,
+    last_applied_flush_at: Instant,
 }
+
+const EMPTY_BATCH_FLUSH_INTERVAL: u32 = 16;
+const EMPTY_BATCH_FLUSH_MAX_AGE: Duration = Duration::from_millis(500);
 
 enum StepResult {
     Idle,
@@ -319,6 +326,9 @@ where
         relations: HashMap::new(),
         tx_since_checkpoint: 0,
         last_checkpoint_at: Instant::now(),
+        pending_empty_lsn: None,
+        skipped_empty_batches: 0,
+        last_applied_flush_at: Instant::now(),
     })
 }
 
@@ -347,6 +357,22 @@ fn decode_tx_payloads(
     Ok(TxDecodeOutcome::Mutations(muts))
 }
 
+fn flush_pending_empty_lsn<E, R, D>(mv: &mut MountedView<E, R>, sink: &D) -> Result<(), String>
+where
+    E: ComputeEngine,
+    R: JournalReader,
+    D: DeltaSink,
+{
+    let Some(lsn) = mv.pending_empty_lsn.take() else {
+        return Ok(());
+    };
+    sink.apply_deltas_tx(&mv.view, &[], lsn)?;
+    mv.watermark.advance_applied(lsn);
+    mv.skipped_empty_batches = 0;
+    mv.last_applied_flush_at = Instant::now();
+    Ok(())
+}
+
 fn step_mounted_view<E, R, K, D, O>(
     mv: &mut MountedView<E, R>,
     catalog: &K,
@@ -371,6 +397,9 @@ where
             return Ok(StepResult::NeedsResync);
         }
         JournalRead::Empty => {
+            // Flush any deferred unrelated-batch LSN immediately once caught up so
+            // barrier waits (`wait_for_catchup`) incur zero added latency.
+            flush_pending_empty_lsn(mv, sink)?;
             if mv.watermark.has_uncheckpointed()
                 && cfg.checkpoint_interval_sec > 0
                 && mv.last_checkpoint_at.elapsed() >= Duration::from_secs(cfg.checkpoint_interval_sec)
@@ -433,14 +462,25 @@ where
     }
 
     if let Some(batch_end) = live_last_lsn {
-        let deltas = if live_mutations.is_empty() {
-            Vec::new()
-        } else {
-            mv.engine.step(live_mutations)?
-        };
+        if live_mutations.is_empty() {
+            mv.cursor_lsn = batch_end;
+            mv.pending_empty_lsn = Some(batch_end);
+            mv.skipped_empty_batches += 1;
+            if mv.skipped_empty_batches >= EMPTY_BATCH_FLUSH_INTERVAL
+                || mv.last_applied_flush_at.elapsed() >= EMPTY_BATCH_FLUSH_MAX_AGE
+            {
+                flush_pending_empty_lsn(mv, sink)?;
+            }
+            return Ok(StepResult::Progressed);
+        }
+
+        let deltas = mv.engine.step(live_mutations)?;
         sink.apply_deltas_tx(&mv.view, &deltas, batch_end)?;
         mv.watermark.advance_applied(batch_end);
         mv.cursor_lsn = batch_end;
+        mv.pending_empty_lsn = None;
+        mv.skipped_empty_batches = 0;
+        mv.last_applied_flush_at = Instant::now();
         mv.tx_since_checkpoint += live_mut_txs;
         if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg) {
             persist_checkpoint_and_gc(mv, catalog, observer)?;

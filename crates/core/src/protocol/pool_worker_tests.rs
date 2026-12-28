@@ -558,3 +558,64 @@ fn bootstrap_view_creates_and_immediately_drops_temp_slot() {
         vec!["dogpaddle_snap_v7", "dogpaddle_snap_v7"]
     );
 }
+
+#[test]
+fn pool_worker_throttles_unrelated_applied_lsn_writes() {
+    fn run_unrelated_batches(count: u64) -> Vec<(i64, Lsn, usize)> {
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let v1 = sample_view(
+            1,
+            REL_A,
+            ViewStatus::Active,
+            Some(Lsn(100)),
+            Some(Lsn(100)),
+            Some(Uuid::from_u128(1)),
+        );
+        let batches: VecDeque<JournalRead> = (1..=count)
+            .map(|i| JournalRead::Batch {
+                relations: vec![],
+                txs: vec![JournalTxRecord {
+                    commit_lsn: Lsn(100 + i * 10),
+                    rel_ids: vec![REL_UNRELATED],
+                    payloads: vec![],
+                }],
+            })
+            .collect();
+        let deps = PoolWorkerDeps {
+            engine_factory: &FakeEngineFactory {
+                trace: trace.clone(),
+                next_cp: Rc::new(RefCell::new(1)),
+            },
+            journal_factory: &FakeJournalFactory {
+                per_open: RefCell::new(VecDeque::from([Rc::new(RefCell::new(batches))])),
+            },
+            catalog: &FakeCatalog {
+                views: RefCell::new(vec![v1]),
+                trace: trace.clone(),
+                fail_update_cp: false,
+            },
+            sink: &FakeSink {
+                trace: trace.clone(),
+            },
+            state_store: &FakeStore {
+                present: HashMap::new(),
+            },
+            observer: &FakeObserver {
+                trace: trace.clone(),
+                cfg: default_cfg(100),
+                shutdown: Cell::new(false),
+            },
+        };
+        run_pool_worker(0, 1, &deps).unwrap();
+        let out = trace.borrow().sink_deltas.clone();
+        drop(trace);
+        out
+    }
+
+    assert_eq!(run_unrelated_batches(5), vec![(1, Lsn(150), 0)]);
+    assert_eq!(
+        run_unrelated_batches(20),
+        vec![(1, Lsn(260), 0), (1, Lsn(300), 0)]
+    );
+}
+

@@ -121,7 +121,7 @@ pub enum PgOutputMessage {
 /// Minimal header extracted from a `pgoutput` v1 payload without decoding row tuples.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgOutputHeader {
-    Begin,
+    Begin { final_lsn: u64 },
     Commit { end_lsn: u64 },
     Relation { rel_id: u32 },
     Dml { rel_id: u32 },
@@ -138,7 +138,8 @@ pub fn peek_pgoutput_header(bytes: &[u8]) -> Result<PgOutputHeader, PgOutputErro
             if bytes.len() < 21 {
                 return Err(PgOutputError::Truncated("begin"));
             }
-            Ok(PgOutputHeader::Begin)
+            let final_lsn = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+            Ok(PgOutputHeader::Begin { final_lsn })
         }
         b'C' => {
             if bytes.len() < 26 {
@@ -521,7 +522,10 @@ mod tests {
         begin.extend_from_slice(&0x01u64.to_be_bytes());
         begin.extend_from_slice(&0i64.to_be_bytes());
         begin.extend_from_slice(&7u32.to_be_bytes());
-        assert_eq!(peek_pgoutput_header(&begin).unwrap(), PgOutputHeader::Begin);
+        assert_eq!(
+            peek_pgoutput_header(&begin).unwrap(),
+            PgOutputHeader::Begin { final_lsn: 0x01 }
+        );
         assert!(peek_pgoutput_header(&begin[..20]).is_err());
 
         let mut commit = vec![b'C', 0u8];
