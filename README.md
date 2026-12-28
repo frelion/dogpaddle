@@ -80,6 +80,8 @@ SELECT dogpaddle.drop_streaming_table('sales_summary');
 | `dogpaddle.max_slot_lag_kb` | `1048576` (1 GiB) | `SIGHUP` | 共享复制槽 WAL 积压兜底熔断阈值（KiB，`0` 禁用） |
 | `dogpaddle.max_journal_mb` | `1024` (1 GiB) | `SIGHUP` | 本地变更日志总大小滚动上限（MiB，超限按 FIFO 淘汰最老段，落后视图自动冷启动自愈） |
 | `dogpaddle.journal_segment_mb` | `64` | `SIGHUP` | 单个本地变更日志分段文件的切段目标大小（MiB） |
+| `dogpaddle.worker_pool_size` | `4` | 重启 | 固定常驻 View Pool Worker 进程数（`active` 视图按 `view_id % K` 分片托管） |
+| `dogpaddle.max_bootstrap_workers` | `2` | `SIGHUP` | 并发冷启动/重同步 Bootstrap 短进程上限 |
 
 ## 开发与测试（PG 18）
 

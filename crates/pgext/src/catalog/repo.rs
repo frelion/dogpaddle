@@ -264,6 +264,86 @@ impl PgCatalogRepo {
 }
 
 impl ViewCatalog for PgCatalogRepo {
+    fn list_active_views_for_shard(
+        &self,
+        shard_id: usize,
+        pool_size: usize,
+    ) -> Result<Vec<ViewRecord>, String> {
+        let pool_i64 = pool_size.max(1) as i64;
+        let shard_i64 = shard_id as i64;
+        let raw_rows = run_bgw_tx_fallible(|| {
+            if !catalog_exists().map_err(|e| e.to_string())? {
+                return Ok(Vec::new());
+            }
+            Spi::connect(|client| {
+                let rows = client.select(
+                    "SELECT view_id, view_name, target_schema, target_table,
+                            definition_json::text, status,
+                            applied_lsn::text, checkpoint_lsn::text, checkpoint_uuid
+                     FROM dogpaddle.views
+                     WHERE status = 'active' AND mod(view_id, $1) = $2
+                     ORDER BY view_id",
+                    None,
+                    &[DatumWithOid::from(pool_i64), DatumWithOid::from(shard_i64)],
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push((
+                        row.get::<i64>(1)?.unwrap(),
+                        row.get::<String>(2)?.unwrap(),
+                        row.get::<String>(3)?.unwrap(),
+                        row.get::<String>(4)?.unwrap(),
+                        row.get::<String>(5)?.unwrap(),
+                        row.get::<String>(6)?.unwrap(),
+                        row.get::<String>(7)?,
+                        row.get::<String>(8)?,
+                        row.get::<String>(9)?,
+                    ));
+                }
+                Ok::<_, spi::Error>(out)
+            })
+            .map_err(|e| e.to_string())
+        })?;
+
+        let mut views = Vec::with_capacity(raw_rows.len());
+        for (
+            view_id,
+            view_name,
+            target_schema,
+            target_table,
+            def_str,
+            status_str,
+            applied_lsn_str,
+            cp_lsn_str,
+            cp_uuid_str,
+        ) in raw_rows
+        {
+            let plan: LogicalPlan = serde_json::from_str(&def_str)
+                .map_err(|e| format!("invalid LogicalPlan JSON for view {view_id}: {e}"))?;
+            let status = ViewStatus::parse(&status_str)?;
+            let applied_lsn = applied_lsn_str.as_deref().map(Lsn::parse).transpose()?;
+            let checkpoint_lsn = cp_lsn_str.as_deref().map(Lsn::parse).transpose()?;
+            let checkpoint_uuid = cp_uuid_str
+                .as_deref()
+                .map(|u| {
+                    Uuid::parse_str(u).map_err(|e| format!("invalid checkpoint UUID '{u}': {e}"))
+                })
+                .transpose()?;
+            views.push(ViewRecord {
+                view_id,
+                view_name,
+                target_schema,
+                target_table,
+                plan,
+                status,
+                applied_lsn,
+                checkpoint_lsn,
+                checkpoint_uuid,
+            });
+        }
+        Ok(views)
+    }
+
     fn clear_checkpoint_for_resync(&self, view_id: i64) -> Result<(), String> {
         Self::clear_cp_in_tx(view_id)
     }
@@ -295,6 +375,15 @@ impl ViewCatalog for PgCatalogRepo {
             })
             .map_err(|e| e.to_string())
         })
+    }
+
+    fn set_view_status(
+        &self,
+        view_id: i64,
+        status: ViewStatus,
+        last_error: Option<&str>,
+    ) -> Result<(), String> {
+        <Self as SupervisorCatalog>::set_view_status(self, view_id, status, last_error)
     }
 }
 

@@ -167,7 +167,7 @@ def get_view_worker_pid(sock_dir: str, view_name: str, timeout: float = 10.0) ->
         out = psql(
             sock_dir,
             "SELECT pid FROM pg_stat_activity "
-            "WHERE backend_type = 'dogpaddle view worker' LIMIT 1",
+            "WHERE backend_type = 'dogpaddle pool worker' LIMIT 1",
         )
         if out:
             return int(out)

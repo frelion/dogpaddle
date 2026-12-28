@@ -459,21 +459,16 @@ log_min_messages = log
         assert status == "invalid", f"expected st_join3 invalid after ALTER TABLE DROP COLUMN, got {status_row}"
         assert "DDL" in last_err and "refunds" in last_err, f"unexpected last_error: {last_err}"
 
-        # Wait for Supervisor BGW to stop st_join3's worker while keeping the shared slot alive
-        # for the other 5 unrelated streaming tables.
+        # Wait for Supervisor/Pool Worker to unmount st_join3 and remove its storage dir
+        # while keeping the shared slot and pool workers alive for the other 5 views.
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            worker_cnt = int(
-                psql(
-                    sock_dir,
-                    "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker'",
-                )
-            )
-            if worker_cnt == 5:
+            log_text = server_log.read_text(encoding="utf-8", errors="replace")
+            if "unmounted from pool worker" in log_text:
                 break
             time.sleep(0.1)
         else:
-            raise AssertionError("invalidated view worker was not stopped by Supervisor")
+            raise AssertionError("invalidated view was not unmounted from pool worker")
 
         shared_slot_cnt = int(
             psql(
@@ -513,7 +508,7 @@ log_min_messages = log
         victim_pid = int(
             psql(
                 sock_dir,
-                "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker' LIMIT 1",
+                "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker' LIMIT 1",
             )
         )
         os.kill(victim_pid, signal.SIGKILL)

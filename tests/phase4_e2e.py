@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Phase 4 end-to-end suite for Shared Replication Slot + Local Change Journal:
-1. Multiple streaming tables share a SINGLE PG logical replication slot & publication.
-2. Dynamic view creation while existing views run under concurrent DML (zero interruption).
-3. Hard crash (`kill -9`) on both the shared Decoder BGW and View Worker BGWs.
+"""Phase 4 end-to-end suite for Shared Replication Slot + Local Change Journal +
+Fixed Resident View Worker Pool + One-Shot Bootstrap Workers:
+1. 6 streaming tables share 1 PG replication slot, 1 publication, and EXACTLY 2
+   resident `dogpaddle pool worker` processes (`worker_pool_size = 2`).
+2. Dynamic view addition on a new table without restarting the Decoder BGW.
+3. Hard crash (`kill -9`) on the shared Decoder BGW -> recovery with 0 diffs.
 4. Kafka-style rolling local journal trim (`max_journal_mb=1`, `journal_segment_mb=1`):
-   a paused slow view falls outside the rolling window and auto-resyncs via cold-start
-   snapshot with zero manual intervention while fast views stay unaffected.
-5. Dropping one view keeps the shared slot; dropping the last view cleans up slot,
-   publication, and local journal directory.
+   pause ONE pool worker (shard 0) while generating >2.5 MiB of WAL; views on the
+   other pool worker (shard 1) stay caught up & unaffected, and when resumed the
+   paused shard's views auto-detect `Trimmed`, hand off to Bootstrap Workers, and
+   self-heal to 0 diffs.
+5. Dropping 1 view keeps shared slot & pool; dropping all views cleans up slot,
+   publication, pool workers, Decoder, and local journal directory.
 """
 
 from __future__ import annotations
@@ -143,6 +147,14 @@ def get_backend_pid(sock_dir: str, backend_type: str, timeout: float = 15.0) -> 
     raise TimeoutError(f"backend '{backend_type}' not running")
 
 
+def find_latest_pool_pid(server_log: Path, shard_id: int) -> int:
+    needle = f"pool worker started (shard={shard_id}/"
+    for line in reversed(server_log.read_text(encoding="utf-8", errors="replace").splitlines()):
+        if needle in line:
+            return int(line.split("pid=")[1].split(",")[0])
+    raise RuntimeError(f"could not find PID for pool worker shard={shard_id}")
+
+
 def main() -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="dogpaddle-p4-e2e."))
     pgdata = tmp_root / "pgdata"
@@ -170,6 +182,8 @@ dogpaddle.checkpoint_interval_tx = 5
 dogpaddle.checkpoint_interval_sec = 60
 dogpaddle.max_journal_mb = 1
 dogpaddle.journal_segment_mb = 1
+dogpaddle.worker_pool_size = 2
+dogpaddle.max_bootstrap_workers = 2
 """
             )
         run([str(PG_BIN / "pg_ctl"), "-D", str(pgdata), "-l", str(server_log), "start", "-w"])
@@ -189,39 +203,45 @@ dogpaddle.journal_segment_mb = 1
         )
 
         # ------------------------------------------------------------------
-        # Test 1: 3 concurrent views share a SINGLE PG replication slot
+        # Test 1: 5 views share 1 slot, 1 pub, and EXACTLY 2 pool workers
         # ------------------------------------------------------------------
-        print("[test 1] Three streaming tables share a single PG replication slot & publication...")
-        sql_v1 = "SELECT c.tier, COUNT(*) AS cnt, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.tier"
-        sql_v2 = "SELECT id, name, tier FROM customers WHERE tier = 'gold'"
-        sql_v3 = "SELECT tag, SUM(val) AS s FROM events GROUP BY tag"
-
-        psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('st_tier_sum', $${sql_v1}$$);")
-        psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('st_gold_cust', $${sql_v2}$$);")
-        psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('st_evt_sum', $${sql_v3}$$);")
-        wait_for_catchup(sock_dir, ["st_tier_sum", "st_gold_cust", "st_evt_sum"])
+        print("[test 1] Five streaming tables share 1 slot, 1 pub, and exactly 2 pool workers...")
+        views = [
+            ("st_tier_sum", "SELECT c.tier, COUNT(*) AS cnt, SUM(o.amount) AS total FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.tier"),
+            ("st_gold_cust", "SELECT id, name, tier FROM customers WHERE tier = 'gold'"),
+            ("st_evt_sum", "SELECT tag, SUM(val) AS s FROM events GROUP BY tag"),
+            ("st_cust_cnt", "SELECT tier, COUNT(*) AS cnt FROM customers GROUP BY tier"),
+            ("st_evt_cnt", "SELECT COUNT(*) AS cnt FROM events"),
+        ]
+        for name, sql in views:
+            psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('{name}', $${sql}$$);")
+        wait_for_catchup(sock_dir, [n for n, _ in views])
 
         slots = psql(sock_dir, "SELECT slot_name FROM pg_replication_slots ORDER BY slot_name")
-        assert slots == "dogpaddle_slot_shared", f"expected exactly 1 shared slot, got: {slots!r}"
+        assert slots == "dogpaddle_slot_shared", f"expected 1 shared slot, got: {slots!r}"
         pubs = psql(sock_dir, "SELECT pubname FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")
-        assert pubs == "dogpaddle_pub_shared", f"expected exactly 1 shared pub, got: {pubs!r}"
+        assert pubs == "dogpaddle_pub_shared", f"expected 1 shared pub, got: {pubs!r}"
+        pool_cnt = int(
+            psql(sock_dir, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")
+        )
+        assert pool_cnt == 2, f"expected EXACTLY 2 resident pool workers for 5 views, got {pool_cnt}"
 
-        assert_multiset_equal(sock_dir, "st_tier_sum", sql_v1, "t1-v1")
-        assert_multiset_equal(sock_dir, "st_gold_cust", sql_v2, "t1-v2")
-        assert_multiset_equal(sock_dir, "st_evt_sum", sql_v3, "t1-v3")
-        print("  -> PASS (3 views sharing 1 PG slot + 1 publication, 0 diffs)")
+        for name, sql in views:
+            assert_multiset_equal(sock_dir, name, sql, f"t1-{name}")
+        print("  -> PASS (5 views on 1 PG slot + 1 pub + exactly 2 pool workers, 0 diffs)")
 
         # ------------------------------------------------------------------
-        # Test 2: Dynamic 4th view added while existing views run (no Decoder reconnect)
+        # Test 2: Dynamic 6th view added on new table without restarting Decoder
         # ------------------------------------------------------------------
-        print("[test 2] Dynamic 4th view added on new table without interrupting Decoder...")
+        print("[test 2] Dynamic 6th view added on new table without interrupting Decoder...")
         psql(sock_dir, "CREATE TABLE audit (id BIGINT PRIMARY KEY, kind TEXT, score INT);")
         psql(sock_dir, "INSERT INTO audit VALUES (1, 'login', 5), (2, 'pay', 9);")
         decoder_pid_before = get_backend_pid(sock_dir, "dogpaddle decoder")
 
-        sql_v4 = "SELECT kind, SUM(score) AS total_score FROM audit GROUP BY kind"
-        psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('st_audit', $${sql_v4}$$);")
-        wait_for_catchup(sock_dir, ["st_tier_sum", "st_gold_cust", "st_evt_sum", "st_audit"])
+        sql_v6 = "SELECT kind, SUM(score) AS total_score FROM audit GROUP BY kind"
+        views.append(("st_audit", sql_v6))
+        psql(sock_dir, f"SELECT dogpaddle.create_streaming_table('st_audit', $${sql_v6}$$);")
+        wait_for_catchup(sock_dir, [n for n, _ in views])
 
         psql(
             sock_dir,
@@ -232,21 +252,21 @@ dogpaddle.journal_segment_mb = 1
             INSERT INTO events VALUES (3, 'click', 30);
             """,
         )
-        wait_for_catchup(sock_dir, ["st_tier_sum", "st_gold_cust", "st_evt_sum", "st_audit"])
+        wait_for_catchup(sock_dir, [n for n, _ in views])
 
         decoder_pid_after = get_backend_pid(sock_dir, "dogpaddle decoder")
         assert decoder_pid_before == decoder_pid_after, "Decoder should not restart when adding a view"
-        slots = psql(sock_dir, "SELECT slot_name FROM pg_replication_slots ORDER BY slot_name")
-        assert slots == "dogpaddle_slot_shared", f"expected still 1 shared slot, got: {slots!r}"
+        pool_cnt = int(
+            psql(sock_dir, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")
+        )
+        assert pool_cnt == 2, f"expected STILL 2 pool workers for 6 views, got {pool_cnt}"
 
-        assert_multiset_equal(sock_dir, "st_tier_sum", sql_v1, "t2-v1")
-        assert_multiset_equal(sock_dir, "st_gold_cust", sql_v2, "t2-v2")
-        assert_multiset_equal(sock_dir, "st_evt_sum", sql_v3, "t2-v3")
-        assert_multiset_equal(sock_dir, "st_audit", sql_v4, "t2-v4")
-        print("  -> PASS (dynamic 4th view joined live Decoder, all 4 views 0 diffs)")
+        for name, sql in views:
+            assert_multiset_equal(sock_dir, name, sql, f"t2-{name}")
+        print("  -> PASS (6 views on 2 pool workers, live Decoder uninterrupted, 0 diffs)")
 
         # ------------------------------------------------------------------
-        # Test 3: Hard crash (`kill -9`) on Decoder BGW -> recovery with 0 diffs
+        # Test 3: Hard crash (`kill -9`) on shared Decoder BGW -> recovery
         # ------------------------------------------------------------------
         print("[test 3] Hard crash (kill -9) on shared Decoder BGW...")
         dec_pid = get_backend_pid(sock_dir, "dogpaddle decoder")
@@ -261,72 +281,55 @@ dogpaddle.journal_segment_mb = 1
             INSERT INTO events VALUES (4, 'buy', 40);
             """,
         )
-        wait_for_catchup(sock_dir, ["st_tier_sum", "st_gold_cust", "st_evt_sum", "st_audit"])
-        assert_multiset_equal(sock_dir, "st_tier_sum", sql_v1, "t3-v1")
-        assert_multiset_equal(sock_dir, "st_gold_cust", sql_v2, "t3-v2")
-        assert_multiset_equal(sock_dir, "st_evt_sum", sql_v3, "t3-v3")
-        assert_multiset_equal(sock_dir, "st_audit", sql_v4, "t3-v4")
-        print("  -> PASS (survived kill -9 on shared Decoder BGW, all 4 views 0 diffs)")
+        wait_for_catchup(sock_dir, [n for n, _ in views])
+        for name, sql in views:
+            assert_multiset_equal(sock_dir, name, sql, f"t3-{name}")
+        print("  -> PASS (survived kill -9 on shared Decoder BGW, all 6 views 0 diffs)")
 
         # ------------------------------------------------------------------
-        # Test 4: Kafka-style rolling journal trim + automatic cold-start self-heal
+        # Test 4: Pause shard 0 pool worker -> rolling trim -> auto-resync
         # ------------------------------------------------------------------
-        print("[test 4] Rolling local journal trim (max_journal_mb=1) + auto-resync self-heal...")
-        # Pause ONE view worker (st_audit) while generating >2.5 MiB of changes in `orders`
-        # so the local journal rotates and FIFO-trims old segments past st_audit's cursor.
-        audit_pid = int(
-            psql(
-                sock_dir,
-                "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker' "
-                "ORDER BY pid DESC LIMIT 1",
-            )
-        )
-        # Identify the exact PID for st_audit from server.log ("view worker started (view_id=4, pid=...)")
-        log_text = server_log.read_text(encoding="utf-8", errors="replace")
-        for line in reversed(log_text.splitlines()):
-            if "view worker started (view_id=4, pid=" in line:
-                audit_pid = int(line.split("pid=")[1].split(")")[0])
-                break
+        print("[test 4] Rolling local journal trim (max_journal_mb=1) + shard auto-resync...")
+        # `st_audit` has view_id=6 -> shard 0 (6 % 2 == 0).
+        # `st_tier_sum` (id=1), `st_evt_sum` (id=3), `st_evt_cnt` (id=5) -> shard 1.
+        shard0_pid = find_latest_pool_pid(server_log, 0)
+        shard1_views = ["st_tier_sum", "st_evt_sum", "st_evt_cnt"]
+        shard0_views = ["st_gold_cust", "st_cust_cnt", "st_audit"]
 
         log_offset = server_log.stat().st_size
-        os.kill(audit_pid, signal.SIGSTOP)
+        os.kill(shard0_pid, signal.SIGSTOP)
         try:
-            # Write ~2.6 MiB of order payloads across 30 transactions -> rotates >=2 segments
-            # and forces rolling GC to trim the oldest segment(s).
             for i in range(30):
                 oid = 100 + i
                 psql(
                     sock_dir,
                     f"INSERT INTO orders VALUES ({oid}, 1, 1.00, repeat('X', 90000));",
                 )
-            # Also mutate `audit` while st_audit is paused!
             psql(sock_dir, "INSERT INTO audit VALUES (10, 'trimmed_test', 99);")
-            # Fast views must stay 100% caught up and unaffected!
-            wait_for_catchup(sock_dir, ["st_tier_sum", "st_gold_cust", "st_evt_sum"])
-            assert_multiset_equal(sock_dir, "st_tier_sum", sql_v1, "t4-fast-v1")
+            wait_for_catchup(sock_dir, shard1_views)
+            assert_multiset_equal(sock_dir, "st_tier_sum", views[0][1], "t4-shard1-v1")
 
-            # Wait briefly for Supervisor rolling GC to trim old segments and write trimmed_lsn.
             trimmed_file = storage_dir / "journal" / "trimmed_lsn"
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline and not trimmed_file.exists():
                 time.sleep(0.1)
             assert trimmed_file.exists(), "expected rolling journal GC to trim oldest segment"
         finally:
-            os.kill(audit_pid, signal.SIGCONT)
+            os.kill(shard0_pid, signal.SIGCONT)
 
-        # Paused view (st_audit) must auto-detect Trimmed and self-heal via cold-start snapshot!
-        wait_for_catchup(sock_dir, ["st_audit"])
-        assert_multiset_equal(sock_dir, "st_audit", sql_v4, "t4-auto-resynced-v4")
+        wait_for_catchup(sock_dir, shard0_views)
+        for name, sql in views:
+            assert_multiset_equal(sock_dir, name, sql, f"t4-after-{name}")
         new_log = server_log.read_text(encoding="utf-8", errors="replace")[log_offset:]
         assert "auto-resyncing via cold-start snapshot" in new_log, (
-            f"expected automatic Trimmed resync log for st_audit, got:\n{new_log}"
+            f"expected automatic Trimmed resync log, got:\n{new_log}"
         )
-        print("  -> PASS (rolling trim bounded disk, fast views untouched, paused view auto-resynced to 0 diffs)")
+        print("  -> PASS (rolling trim bounded disk, shard 1 untouched, shard 0 auto-resynced to 0 diffs)")
 
         # ------------------------------------------------------------------
-        # Test 5: Drop 1 view keeps shared slot; drop all views cleans up everything
+        # Test 5: Drop 1 view keeps shared slot & pools; drop last cleans all
         # ------------------------------------------------------------------
-        print("[test 5] Drop 1 view keeps shared slot; drop last view cleans slot + pub + journal...")
+        print("[test 5] Drop 1 view keeps shared slot & pools; drop last cleans everything...")
         psql(sock_dir, "SELECT dogpaddle.drop_streaming_table('st_audit');")
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
@@ -336,25 +339,28 @@ dogpaddle.journal_segment_mb = 1
 
         assert psql(sock_dir, "SELECT slot_name FROM pg_replication_slots") == "dogpaddle_slot_shared"
         assert psql(sock_dir, "SELECT pubname FROM pg_publication WHERE pubname = 'dogpaddle_pub_shared'") == "dogpaddle_pub_shared"
+        assert int(psql(sock_dir, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
 
-        for name in ("st_tier_sum", "st_gold_cust", "st_evt_sum"):
+        for name, _ in views[:-1]:
             psql(sock_dir, f"SELECT dogpaddle.drop_streaming_table('{name}');")
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             rem = int(psql(sock_dir, "SELECT count(*) FROM dogpaddle.views"))
             slots_rem = int(psql(sock_dir, "SELECT count(*) FROM pg_replication_slots"))
-            if rem == 0 and slots_rem == 0:
+            pools_rem = int(psql(sock_dir, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'"))
+            if rem == 0 and slots_rem == 0 and pools_rem == 0:
                 break
             time.sleep(0.05)
 
         assert int(psql(sock_dir, "SELECT count(*) FROM dogpaddle.views")) == 0
         assert int(psql(sock_dir, "SELECT count(*) FROM pg_replication_slots")) == 0
+        assert int(psql(sock_dir, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
         assert int(psql(sock_dir, "SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
         assert not (storage_dir / "journal").exists(), "expected journal dir removed after last view dropped"
 
         run([str(PG_BIN / "pg_ctl"), "-D", str(pgdata), "-m", "fast", "-w", "stop"])
-        print("  -> PASS (shared slot/pub/journal cleaned cleanly on last drop + fast stop)")
-        print("\nALL PHASE 4 SHARED-SLOT & LOCAL-JOURNAL E2E TESTS PASSED!")
+        print("  -> PASS (shared slot/pub/pools/journal cleaned cleanly + fast stop)")
+        print("\nALL PHASE 4 SHARED-SLOT, LOCAL-JOURNAL & WORKER-POOL E2E TESTS PASSED!")
     except Exception:
         if server_log.exists():
             print("\n=== PostgreSQL server.log (tail) ===", file=sys.stderr)

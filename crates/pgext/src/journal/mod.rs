@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dogpaddle_core::ports::{
-    JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalWriter,
+    JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalReaderFactory, JournalWriter,
 };
 use dogpaddle_core::protocol::Lsn;
 use dogpaddle_core::wire::{JournalTxRecord, SegmentHeader};
@@ -342,6 +342,34 @@ impl JournalReader for FsJournalReader {
 
     fn wait_for_data_or_shutdown(&self, known_lsn: Lsn, timeout_ms: i64) -> bool {
         if shmem::journal_flushed_lsn() > known_lsn.0 {
+            return !BackgroundWorker::sigterm_received();
+        }
+        let ms = timeout_ms.clamp(10, 50) as u64;
+        BackgroundWorker::wait_latch(Some(Duration::from_millis(ms)))
+    }
+}
+
+/// Factory opening independent [`FsJournalReader`] cursors inside a Pool Worker.
+#[derive(Debug, Clone)]
+pub struct FsJournalReaderFactory {
+    dir: PathBuf,
+}
+
+impl FsJournalReaderFactory {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+impl JournalReaderFactory for FsJournalReaderFactory {
+    type Reader = FsJournalReader;
+
+    fn open_reader(&self) -> Self::Reader {
+        FsJournalReader::new(self.dir.clone())
+    }
+
+    fn wait_for_data_or_shutdown(&self, min_known_lsn: Lsn, timeout_ms: i64) -> bool {
+        if shmem::journal_flushed_lsn() > min_known_lsn.0 {
             return !BackgroundWorker::sigterm_received();
         }
         let ms = timeout_ms.clamp(10, 50) as u64;

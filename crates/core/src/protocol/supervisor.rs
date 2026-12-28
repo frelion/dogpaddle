@@ -1,8 +1,8 @@
-//! Pure-Rust Supervisor reconciliation state machine:
+//! Pure-Rust Sans-I/O Supervisor reconciliation state machine:
 //! - Shared Publication synchronization across all runnable streaming tables.
 //! - Single shared Decoder BGW lifecycle + PG shared-slot lag safety net.
-//! - Independent per-view Worker BGW lifecycle (`Initializing`, `Active`,
-//!   `RefreshRequested`, `Invalid`, `Error`, `Dropping`).
+//! - Fixed `K` resident View Pool Workers (`0..pool_size`, sharded by `view_id % K`).
+//! - Bounded one-shot Bootstrap Workers (`0..max_bootstrap_workers`) for cold-start/resync.
 //! - Kafka-style rolling local Journal GC (zero slow-view eviction logic).
 
 use std::collections::{BTreeSet, HashSet};
@@ -40,6 +40,8 @@ where
     pub observer: &'a O,
     pub max_slot_lag_bytes: Option<i64>,
     pub max_journal_bytes: u64,
+    pub pool_size: usize,
+    pub max_bootstrap_workers: usize,
 }
 
 /// Run a single deterministic Supervisor reconciliation pass.
@@ -63,12 +65,11 @@ where
     };
 
     let active_ids: HashSet<i64> = entries.iter().map(|e| e.view_id).collect();
-    for stale_id in deps.workers.stale_ids(&active_ids) {
-        deps.workers.terminate(stale_id);
+    for stale_id in deps.workers.stale_bootstrap_ids(&active_ids) {
+        deps.workers.terminate_bootstrap(stale_id);
     }
 
-    // Step 1: Collect the union of source tables and minimum checkpoint LSN across
-    // all runnable views (`Initializing | Active | Resyncing | RefreshRequested`).
+    // Step 1: Collect source-table union and minimum checkpoint LSN across runnable views.
     let mut union_tables: BTreeSet<(String, String)> = BTreeSet::new();
     let mut runnable_count = 0usize;
     let mut min_checkpoint_lsn: Option<Lsn> = None;
@@ -95,8 +96,8 @@ where
         }
     }
 
-    // Step 2: Synchronize the shared publication BEFORE spawning Decoder or View Workers
-    // so any cold-start snapshot consistent_point is guaranteed to see future commits.
+    // Step 2: Sync shared publication, check PG slot lag safety net, and keep
+    // Decoder + fixed Pool Workers alive while any view is runnable.
     let mut slot_fuse_tripped = false;
     if runnable_count > 0 {
         let tables_vec: Vec<(String, String)> = union_tables.into_iter().collect();
@@ -109,8 +110,6 @@ where
             ));
         }
 
-        // Safety net: if the shared PG slot itself lags past `max_slot_lag_bytes`
-        // (e.g. Decoder stuck/unhealthy), trip the circuit breaker to protect `pg_wal`.
         if let Some(limit_bytes) = deps.max_slot_lag_bytes
             && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(SHARED_SLOT_NAME)
             && lag_bytes > limit_bytes
@@ -121,6 +120,7 @@ where
                 limit_bytes / 1024
             );
             deps.observer.warn(&format!("dogpaddle: {reason}"));
+            // Update catalog status BEFORE blocking on worker/decoder termination.
             for entry in &entries {
                 if entry.status.is_runnable() {
                     let _ = deps
@@ -129,9 +129,10 @@ where
                 }
             }
             deps.workers.terminate_decoder();
+            deps.workers.terminate_all_pool_workers();
             for entry in &entries {
-                if entry.status.is_runnable() {
-                    deps.workers.terminate(entry.view_id);
+                if deps.workers.is_bootstrap_running(entry.view_id) {
+                    deps.workers.terminate_bootstrap(entry.view_id);
                 }
             }
             if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
@@ -139,17 +140,25 @@ where
                     "dogpaddle: failed to drop lagging shared slot '{SHARED_SLOT_NAME}': {err}"
                 ));
             }
-        } else if !deps.workers.is_decoder_running() {
-            deps.workers.spawn_decoder();
+        } else {
+            if !deps.workers.is_decoder_running() {
+                deps.workers.spawn_decoder();
+            }
+            for shard_id in 0..deps.pool_size.max(1) {
+                if !deps.workers.is_pool_worker_running(shard_id) {
+                    deps.workers.spawn_pool_worker(shard_id);
+                }
+            }
         }
     }
 
-    // Step 3: Reconcile each view's independent Worker lifecycle.
+    // Step 3: Reconcile per-view one-shot Bootstrap Workers, drops, and cleanup.
     let mut remaining_after_drops = 0usize;
+    let bootstrap_cap = deps.max_bootstrap_workers.max(1);
     for entry in &entries {
         match entry.status {
             ViewStatus::Dropping => {
-                deps.workers.terminate(entry.view_id);
+                deps.workers.terminate_bootstrap(entry.view_id);
                 deps.state_store.remove_dir(entry.view_id);
                 match deps.catalog.finalize_drop_view_sql(entry) {
                     Ok(()) => deps
@@ -169,29 +178,37 @@ where
                 if slot_fuse_tripped {
                     continue;
                 }
-                deps.workers.terminate(entry.view_id);
+                deps.workers.terminate_bootstrap(entry.view_id);
                 deps.state_store.remove_dir(entry.view_id);
                 let _ = deps.catalog.clear_checkpoint_for_resync(entry.view_id);
-                deps.workers.spawn(entry);
+                if deps.workers.running_bootstrap_count() < bootstrap_cap {
+                    deps.workers.spawn_bootstrap(entry);
+                }
             }
-            ViewStatus::Initializing | ViewStatus::Active | ViewStatus::Resyncing => {
+            ViewStatus::Initializing | ViewStatus::Resyncing => {
                 remaining_after_drops += 1;
                 if slot_fuse_tripped {
                     continue;
                 }
-                if !deps.workers.is_running(entry.view_id) {
-                    deps.workers.spawn(entry);
+                if !deps.workers.is_bootstrap_running(entry.view_id)
+                    && deps.workers.running_bootstrap_count() < bootstrap_cap
+                {
+                    deps.workers.spawn_bootstrap(entry);
                 }
+            }
+            ViewStatus::Active => {
+                remaining_after_drops += 1;
+                // Handled automatically by its shard's resident Pool Worker.
             }
             ViewStatus::Invalid | ViewStatus::Error => {
                 remaining_after_drops += 1;
-                if deps.workers.is_running(entry.view_id) {
+                if deps.workers.is_bootstrap_running(entry.view_id) {
                     deps.observer.log(&format!(
-                        "dogpaddle: stopping worker for {} streaming table '{}'",
+                        "dogpaddle: stopping bootstrap worker for {} streaming table '{}'",
                         entry.status.as_str(),
                         entry.view_name
                     ));
-                    deps.workers.terminate(entry.view_id);
+                    deps.workers.terminate_bootstrap(entry.view_id);
                 }
                 if entry.status == ViewStatus::Invalid {
                     deps.state_store.remove_dir(entry.view_id);
@@ -200,9 +217,9 @@ where
         }
     }
 
-    // Step 4: Clean up shared resources when no runnable views remain, or run
-    // Kafka-style rolling Journal GC while views are active.
+    // Step 4: Clean up shared resources when no runnable views remain, or run rolling GC.
     if runnable_count == 0 {
+        deps.workers.terminate_all_pool_workers();
         if deps.workers.is_decoder_running() {
             deps.workers.terminate_decoder();
         }
@@ -215,13 +232,9 @@ where
                 .drop_shared_publication(SHARED_PUBLICATION_NAME);
             let _ = deps.journal.remove_all();
         } else if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
-            // All remaining views are Invalid/Error: release the shared PG slot so
-            // `pg_wal` is never pinned while no runnable views exist.
             let _ = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME);
         }
     } else if !slot_fuse_tripped {
-        // When a view is initializing/resyncing, don't eagerly trim by checkpoint_lsn,
-        // only enforce the hard rolling `max_journal_bytes` cap.
         let retain_lsn = if any_uninitialized {
             None
         } else {
@@ -238,304 +251,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::ports::{JournalGcReport, ViewScheduleEntry};
-
-    #[derive(Default)]
-    struct FakeCatalog {
-        entries: Vec<ViewScheduleEntry>,
-        lag: Option<i64>,
-        shared_slot_exists: Option<Lsn>,
-        events: RefCell<Vec<String>>,
-    }
-
-    impl SupervisorCatalog for FakeCatalog {
-        fn list_schedule_entries(&self) -> Result<Vec<ViewScheduleEntry>, String> {
-            Ok(self.entries.clone())
-        }
-        fn clear_checkpoint_for_resync(&self, view_id: i64) -> Result<(), String> {
-            self.events.borrow_mut().push(format!("clear:{view_id}"));
-            Ok(())
-        }
-        fn set_view_status(
-            &self,
-            view_id: i64,
-            status: ViewStatus,
-            err: Option<&str>,
-        ) -> Result<(), String> {
-            self.events
-                .borrow_mut()
-                .push(format!("status:{view_id}:{}:{}", status.as_str(), err.unwrap_or("")));
-            Ok(())
-        }
-        fn query_slot_confirmed_flush(&self, _slot: &str) -> Result<Option<Lsn>, String> {
-            Ok(self.shared_slot_exists)
-        }
-        fn query_slot_lag_bytes(&self, _slot: &str) -> Result<Option<i64>, String> {
-            Ok(self.lag)
-        }
-        fn finalize_drop_view_sql(&self, entry: &ViewScheduleEntry) -> Result<(), String> {
-            self.events
-                .borrow_mut()
-                .push(format!("finalize_drop:{}", entry.view_id));
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeWorkers {
-        decoder: bool,
-        running: HashSet<i64>,
-        log: Vec<String>,
-    }
-
-    impl WorkerHost for FakeWorkers {
-        fn is_decoder_running(&mut self) -> bool {
-            self.decoder
-        }
-        fn spawn_decoder(&mut self) {
-            self.decoder = true;
-            self.log.push("spawn_decoder".to_string());
-        }
-        fn terminate_decoder(&mut self) {
-            if self.decoder {
-                self.decoder = false;
-                self.log.push("term_decoder".to_string());
-            }
-        }
-        fn stale_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64> {
-            self.running.difference(active_ids).copied().collect()
-        }
-        fn is_running(&mut self, view_id: i64) -> bool {
-            self.running.contains(&view_id)
-        }
-        fn spawn(&mut self, entry: &ViewScheduleEntry) {
-            self.running.insert(entry.view_id);
-            self.log.push(format!("spawn:{}", entry.view_id));
-        }
-        fn terminate(&mut self, view_id: i64) {
-            if self.running.remove(&view_id) {
-                self.log.push(format!("term:{view_id}"));
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeSlots {
-        dropped: RefCell<Vec<String>>,
-    }
-    impl SlotAdmin for FakeSlots {
-        fn drop_slot_if_exists(&self, slot: &str) -> Result<(), String> {
-            self.dropped.borrow_mut().push(slot.to_string());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakePubs {
-        synced: RefCell<Vec<Vec<(String, String)>>>,
-        dropped: RefCell<Vec<String>>,
-    }
-    impl PublicationAdmin for FakePubs {
-        fn ensure_shared_publication(
-            &self,
-            _pub_name: &str,
-            tables: &[(String, String)],
-        ) -> Result<(), String> {
-            self.synced.borrow_mut().push(tables.to_vec());
-            Ok(())
-        }
-        fn drop_shared_publication(&self, pub_name: &str) -> Result<(), String> {
-            self.dropped.borrow_mut().push(pub_name.to_string());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeJournalAdmin {
-        gc_calls: RefCell<Vec<(Option<Lsn>, u64)>>,
-        removed_all: RefCell<bool>,
-    }
-    impl JournalAdmin for FakeJournalAdmin {
-        fn gc_segments(
-            &self,
-            min_retained_lsn: Option<Lsn>,
-            max_journal_bytes: u64,
-        ) -> Result<JournalGcReport, String> {
-            self.gc_calls
-                .borrow_mut()
-                .push((min_retained_lsn, max_journal_bytes));
-            Ok(JournalGcReport::default())
-        }
-        fn remove_all(&self) -> Result<(), String> {
-            *self.removed_all.borrow_mut() = true;
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeStore {
-        removed: RefCell<Vec<i64>>,
-    }
-    impl StateStore for FakeStore {
-        fn view_dir(&self, view_id: i64) -> PathBuf {
-            PathBuf::from(format!("/fake/view_{view_id}"))
-        }
-        fn dir_exists(&self, _view_id: i64) -> bool {
-            true
-        }
-        fn prepare_clean_dir(&self, view_id: i64) -> Result<PathBuf, String> {
-            Ok(self.view_dir(view_id))
-        }
-        fn remove_dir(&self, view_id: i64) {
-            self.removed.borrow_mut().push(view_id);
-        }
-    }
-
-    struct NoopObs;
-    impl SupervisorObserver for NoopObs {
-        fn log(&self, _msg: &str) {}
-        fn warn(&self, _msg: &str) {}
-    }
-
-    fn entry(id: i64, status: ViewStatus, cp: Option<Lsn>, tables: &[&str]) -> ViewScheduleEntry {
-        ViewScheduleEntry {
-            view_id: id,
-            view_name: format!("v{id}"),
-            status,
-            target_schema: "public".to_string(),
-            target_table: format!("v{id}"),
-            checkpoint_lsn: cp,
-            source_tables: tables
-                .iter()
-                .map(|t| ("public".to_string(), (*t).to_string()))
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn shared_decoder_publication_and_rolling_journal_gc() {
-        let cat = FakeCatalog {
-            entries: vec![
-                entry(1, ViewStatus::Active, Some(Lsn(300)), &["orders"]),
-                entry(2, ViewStatus::Active, Some(Lsn(200)), &["customers", "orders"]),
-            ],
-            ..Default::default()
-        };
-        let mut workers = FakeWorkers::default();
-        let slots = FakeSlots::default();
-        let pubs = FakePubs::default();
-        let journal = FakeJournalAdmin::default();
-        let store = FakeStore::default();
-        let obs = NoopObs;
-
-        let mut deps = SupervisorDeps {
-            catalog: &cat,
-            workers: &mut workers,
-            slots: &slots,
-            publications: &pubs,
-            journal: &journal,
-            state_store: &store,
-            observer: &obs,
-            max_slot_lag_bytes: None,
-            max_journal_bytes: 64 * 1024 * 1024,
-        };
-        reconcile_once(&mut deps);
-
-        assert_eq!(
-            pubs.synced.borrow()[0],
-            vec![
-                ("public".to_string(), "customers".to_string()),
-                ("public".to_string(), "orders".to_string()),
-            ]
-        );
-        assert!(workers.decoder);
-        assert!(workers.running.contains(&1));
-        assert!(workers.running.contains(&2));
-        // Rolling GC retains min(300, 200) = 200
-        assert_eq!(
-            journal.gc_calls.borrow().as_slice(),
-            &[(Some(Lsn(200)), 64 * 1024 * 1024)]
-        );
-    }
-
-    #[test]
-    fn drop_last_view_cleans_shared_slot_publication_and_journal() {
-        let cat = FakeCatalog {
-            entries: vec![entry(1, ViewStatus::Dropping, Some(Lsn(100)), &["orders"])],
-            shared_slot_exists: Some(Lsn(100)),
-            ..Default::default()
-        };
-        let mut workers = FakeWorkers {
-            decoder: true,
-            running: HashSet::from([1]),
-            log: Vec::new(),
-        };
-        let slots = FakeSlots::default();
-        let pubs = FakePubs::default();
-        let journal = FakeJournalAdmin::default();
-        let store = FakeStore::default();
-        let obs = NoopObs;
-
-        let mut deps = SupervisorDeps {
-            catalog: &cat,
-            workers: &mut workers,
-            slots: &slots,
-            publications: &pubs,
-            journal: &journal,
-            state_store: &store,
-            observer: &obs,
-            max_slot_lag_bytes: None,
-            max_journal_bytes: 1024,
-        };
-        reconcile_once(&mut deps);
-
-        assert!(!workers.decoder);
-        assert!(workers.running.is_empty());
-        assert_eq!(slots.dropped.borrow().as_slice(), &[SHARED_SLOT_NAME]);
-        assert_eq!(pubs.dropped.borrow().as_slice(), &[SHARED_PUBLICATION_NAME]);
-        assert!(*journal.removed_all.borrow());
-        assert_eq!(store.removed.borrow().as_slice(), &[1]);
-    }
-
-    #[test]
-    fn wal_lag_fuse_trips_on_shared_slot() {
-        let cat = FakeCatalog {
-            entries: vec![entry(1, ViewStatus::Active, Some(Lsn(100)), &["orders"])],
-            lag: Some(8 * 1024 * 1024),
-            ..Default::default()
-        };
-        let mut workers = FakeWorkers {
-            decoder: true,
-            running: HashSet::from([1]),
-            log: Vec::new(),
-        };
-        let slots = FakeSlots::default();
-        let pubs = FakePubs::default();
-        let journal = FakeJournalAdmin::default();
-        let store = FakeStore::default();
-        let obs = NoopObs;
-
-        let mut deps = SupervisorDeps {
-            catalog: &cat,
-            workers: &mut workers,
-            slots: &slots,
-            publications: &pubs,
-            journal: &journal,
-            state_store: &store,
-            observer: &obs,
-            max_slot_lag_bytes: Some(1024 * 1024),
-            max_journal_bytes: 64 * 1024 * 1024,
-        };
-        reconcile_once(&mut deps);
-
-        assert!(!workers.decoder);
-        assert!(workers.running.is_empty());
-        assert_eq!(slots.dropped.borrow().as_slice(), &[SHARED_SLOT_NAME]);
-        assert!(cat.events.borrow().iter().any(|e| e.starts_with("status:1:error:")));
-    }
-}
+#[path = "supervisor_tests.rs"]
+mod tests;

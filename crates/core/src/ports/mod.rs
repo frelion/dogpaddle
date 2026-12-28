@@ -11,8 +11,8 @@ mod wal;
 pub use catalog::{SupervisorCatalog, ViewCatalog, ViewRecord, ViewScheduleEntry, ViewStatus};
 pub use engine::{CheckpointInfo, ComputeEngine, ComputeEngineFactory, EngineLaunchConfig, StorageSpec};
 pub use journal::{
-    JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalWriter, PublicationAdmin,
-    SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME,
+    JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalReaderFactory, JournalWriter,
+    PublicationAdmin, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME,
 };
 pub use sink::DeltaSink;
 pub use storage::{SlotAdmin, StateStore, WorkerHost};

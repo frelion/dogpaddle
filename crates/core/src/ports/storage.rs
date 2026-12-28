@@ -13,16 +13,24 @@ pub trait StateStore {
     fn remove_dir(&self, view_id: i64);
 }
 
-/// Supervisor-side handle for launching and stopping the shared Decoder and per-view workers.
+/// Supervisor-side handle for launching and stopping:
+/// - the single shared Decoder BGW,
+/// - the fixed `K` resident View Pool Workers (sharded by `view_id % K`), and
+/// - bounded one-shot Bootstrap Workers for cold-start/resync views.
 pub trait WorkerHost {
     fn is_decoder_running(&mut self) -> bool;
     fn spawn_decoder(&mut self);
     fn terminate_decoder(&mut self);
 
-    fn stale_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64>;
-    fn is_running(&mut self, view_id: i64) -> bool;
-    fn spawn(&mut self, entry: &ViewScheduleEntry);
-    fn terminate(&mut self, view_id: i64);
+    fn is_pool_worker_running(&mut self, shard_id: usize) -> bool;
+    fn spawn_pool_worker(&mut self, shard_id: usize);
+    fn terminate_all_pool_workers(&mut self);
+
+    fn stale_bootstrap_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64>;
+    fn running_bootstrap_count(&mut self) -> usize;
+    fn is_bootstrap_running(&mut self, view_id: i64) -> bool;
+    fn spawn_bootstrap(&mut self, entry: &ViewScheduleEntry);
+    fn terminate_bootstrap(&mut self, view_id: i64);
 }
 
 /// Administrative replication slot cleanup port used by the Supervisor.

@@ -15,7 +15,8 @@ use pgrx::prelude::*;
 use crate::catalog::PgCatalogRepo;
 use crate::journal::FsJournalAdmin;
 use crate::kernel::config::{
-    configured_database, configured_max_journal_bytes, configured_max_slot_lag_bytes,
+    configured_database, configured_max_bootstrap_workers, configured_max_journal_bytes,
+    configured_max_slot_lag_bytes, configured_worker_pool_size,
 };
 use crate::kernel::latch::{my_proc_pid, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
@@ -27,16 +28,22 @@ use super::storage::FsStateStore;
 #[derive(Default)]
 struct PgWorkerHost {
     decoder: Option<DynamicBackgroundWorker>,
-    workers: HashMap<i64, DynamicBackgroundWorker>,
+    pool_workers: HashMap<usize, DynamicBackgroundWorker>,
+    bootstrap_workers: HashMap<i64, DynamicBackgroundWorker>,
 }
 
 impl PgWorkerHost {
     fn drain_all(&mut self) {
-        for (view_id, worker) in self.workers.drain() {
-            pgrx::log!("dogpaddle: terminating view worker for view_id={view_id}");
+        for (view_id, worker) in self.bootstrap_workers.drain() {
+            pgrx::log!("dogpaddle: terminating bootstrap worker for view_id={view_id}");
             let _ = worker.terminate().wait_for_shutdown();
         }
+        self.terminate_all_pool_workers();
         self.terminate_decoder();
+    }
+
+    fn is_handle_alive(handle: &DynamicBackgroundWorker) -> bool {
+        matches!(handle.pid(), Ok(_) | Err(BackgroundWorkerStatus::NotYetStarted))
     }
 }
 
@@ -44,13 +51,11 @@ impl WorkerHost for PgWorkerHost {
     fn is_decoder_running(&mut self) -> bool {
         match self.decoder.as_ref() {
             None => false,
-            Some(w) => match w.pid() {
-                Ok(_) | Err(BackgroundWorkerStatus::NotYetStarted) => true,
-                Err(_) => {
-                    self.decoder = None;
-                    false
-                }
-            },
+            Some(w) if Self::is_handle_alive(w) => true,
+            Some(_) => {
+                self.decoder = None;
+                false
+            }
         }
     }
 
@@ -81,33 +86,79 @@ impl WorkerHost for PgWorkerHost {
         }
     }
 
-    fn stale_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64> {
-        self.workers
+    fn is_pool_worker_running(&mut self, shard_id: usize) -> bool {
+        match self.pool_workers.get(&shard_id) {
+            None => false,
+            Some(w) if Self::is_handle_alive(w) => true,
+            Some(_) => {
+                self.pool_workers.remove(&shard_id);
+                false
+            }
+        }
+    }
+
+    fn spawn_pool_worker(&mut self, shard_id: usize) {
+        let name = format!("dogpaddle pool {shard_id}");
+        match BackgroundWorkerBuilder::new(&name)
+            .set_type("dogpaddle pool worker")
+            .set_library("dogpaddle")
+            .set_function("dogpaddle_pool_worker_main")
+            .enable_spi_access()
+            .set_restart_time(None)
+            .set_argument((shard_id as i64).into_datum())
+            .set_notify_pid(my_proc_pid())
+            .load_dynamic()
+        {
+            Ok(handle) => {
+                pgrx::log!("dogpaddle: launched pool worker shard={shard_id}");
+                self.pool_workers.insert(shard_id, handle);
+            }
+            Err(err) => {
+                pgrx::warning!(
+                    "dogpaddle: failed to launch pool worker shard={shard_id}: {err:?}"
+                );
+            }
+        }
+    }
+
+    fn terminate_all_pool_workers(&mut self) {
+        for (shard_id, worker) in self.pool_workers.drain() {
+            pgrx::log!("dogpaddle: terminating pool worker shard={shard_id}");
+            let _ = worker.terminate().wait_for_shutdown();
+        }
+    }
+
+    fn stale_bootstrap_ids(&self, active_ids: &HashSet<i64>) -> Vec<i64> {
+        self.bootstrap_workers
             .keys()
             .copied()
             .filter(|id| !active_ids.contains(id))
             .collect()
     }
 
-    fn is_running(&mut self, view_id: i64) -> bool {
-        match self.workers.get(&view_id) {
+    fn running_bootstrap_count(&mut self) -> usize {
+        self.bootstrap_workers
+            .retain(|_, w| Self::is_handle_alive(w));
+        self.bootstrap_workers.len()
+    }
+
+    fn is_bootstrap_running(&mut self, view_id: i64) -> bool {
+        match self.bootstrap_workers.get(&view_id) {
             None => false,
-            Some(w) => match w.pid() {
-                Ok(_) | Err(BackgroundWorkerStatus::NotYetStarted) => true,
-                Err(_) => {
-                    self.workers.remove(&view_id);
-                    false
-                }
-            },
+            Some(w) if Self::is_handle_alive(w) => true,
+            Some(_) => {
+                self.bootstrap_workers.remove(&view_id);
+                false
+            }
         }
     }
 
-    fn spawn(&mut self, entry: &ViewScheduleEntry) {
-        let worker_name = format!("dogpaddle view {}", entry.view_name);
-        match BackgroundWorkerBuilder::new(&worker_name)
-            .set_type("dogpaddle view worker")
+    fn spawn_bootstrap(&mut self, entry: &ViewScheduleEntry) {
+        let name = format!("dogpaddle bootstrap {}", entry.view_name);
+        match BackgroundWorkerBuilder::new(&name)
+            .set_type("dogpaddle bootstrap worker")
             .set_library("dogpaddle")
-            .set_function("dogpaddle_view_worker_main")
+            .set_function("dogpaddle_bootstrap_worker_main")
             .enable_spi_access()
             .set_restart_time(None)
             .set_argument(entry.view_id.into_datum())
@@ -116,23 +167,23 @@ impl WorkerHost for PgWorkerHost {
         {
             Ok(handle) => {
                 pgrx::log!(
-                    "dogpaddle: launched dynamic view worker for '{}' (id={})",
+                    "dogpaddle: launched bootstrap worker for '{}' (id={})",
                     entry.view_name,
                     entry.view_id
                 );
-                self.workers.insert(entry.view_id, handle);
+                self.bootstrap_workers.insert(entry.view_id, handle);
             }
             Err(err) => {
                 pgrx::warning!(
-                    "dogpaddle: failed to launch view worker for '{}': {err:?}",
+                    "dogpaddle: failed to launch bootstrap worker for '{}': {err:?}",
                     entry.view_name
                 );
             }
         }
     }
 
-    fn terminate(&mut self, view_id: i64) {
-        if let Some(worker) = self.workers.remove(&view_id) {
+    fn terminate_bootstrap(&mut self, view_id: i64) {
+        if let Some(worker) = self.bootstrap_workers.remove(&view_id) {
             let _ = worker.terminate().wait_for_shutdown();
         }
     }
@@ -161,7 +212,10 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
 
     let pid = std::process::id() as i32;
     shmem::set_supervisor_started(pid);
-    pgrx::log!("dogpaddle: supervisor BGW started (pid={pid}, database={dbname})");
+    pgrx::log!(
+        "dogpaddle: supervisor BGW started (pid={pid}, database={dbname}, pool_size={})",
+        configured_worker_pool_size()
+    );
 
     let conn_infos = match query_local_conninfos(&dbname) {
         Ok(info) => Some(info),
@@ -200,6 +254,8 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 observer: &observer,
                 max_slot_lag_bytes: configured_max_slot_lag_bytes(),
                 max_journal_bytes: configured_max_journal_bytes(),
+                pool_size: configured_worker_pool_size(),
+                max_bootstrap_workers: configured_max_bootstrap_workers(),
             };
             reconcile_once(&mut deps);
         }

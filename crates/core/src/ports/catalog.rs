@@ -74,14 +74,25 @@ pub struct ViewScheduleEntry {
     pub source_tables: Vec<(String, String)>,
 }
 
-/// Catalog operations required by a single View Worker session.
+/// Catalog operations required by Pool Workers and Bootstrap Workers.
 pub trait ViewCatalog {
+    fn list_active_views_for_shard(
+        &self,
+        shard_id: usize,
+        pool_size: usize,
+    ) -> Result<Vec<ViewRecord>, String>;
     fn clear_checkpoint_for_resync(&self, view_id: i64) -> Result<(), String>;
     fn update_checkpoint(
         &self,
         view_id: i64,
         checkpoint_lsn: Lsn,
         checkpoint_uuid: Uuid,
+    ) -> Result<(), String>;
+    fn set_view_status(
+        &self,
+        view_id: i64,
+        status: ViewStatus,
+        last_error: Option<&str>,
     ) -> Result<(), String>;
 }
 

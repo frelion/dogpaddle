@@ -151,12 +151,12 @@ def get_view_worker_pid(sock_dir: str, timeout: float = 10.0) -> int:
     while time.monotonic() < deadline:
         pid_str = psql(
             sock_dir,
-            "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker' LIMIT 1",
+            "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker' LIMIT 1",
         )
         if pid_str:
             return int(pid_str)
         time.sleep(0.05)
-    raise TimeoutError("no dogpaddle view worker found in pg_stat_activity")
+    raise TimeoutError("no dogpaddle pool worker found in pg_stat_activity")
 
 
 def get_view_checkpoint_info(sock_dir: str, view_name: str) -> tuple[int, str, str, str, str]:
@@ -210,6 +210,7 @@ max_wal_senders = 16
 max_worker_processes = 20
 log_min_messages = log
 dogpaddle.storage_dir = '{storage_dir}'
+dogpaddle.worker_pool_size = 1
 include = 'dogpaddle_test.conf'
 """
             )
@@ -506,10 +507,10 @@ include = 'dogpaddle_test.conf'
         worker_cnt = int(
             psql(
                 sock_dir,
-                "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle view worker'",
+                "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'",
             )
         )
-        assert worker_cnt == 0, f"expected 0 view workers after circuit breaker, got {worker_cnt}"
+        assert worker_cnt == 0, f"expected 0 pool workers after circuit breaker, got {worker_cnt}"
 
         # Restore normal GUC limits and verify refresh_streaming_table recovers cleanly!
         write_guc_override(

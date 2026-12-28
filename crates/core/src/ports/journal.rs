@@ -48,7 +48,7 @@ pub trait JournalWriter {
     ) -> Result<Lsn, String>;
 }
 
-/// Independent cursor-based journal reader used by each View Worker BGW.
+/// Independent cursor-based journal reader used by each mounted view.
 pub trait JournalReader {
     /// Read up to `max_txs` committed transactions with `commit_lsn > after_lsn`.
     fn read_after(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String>;
@@ -56,6 +56,14 @@ pub trait JournalReader {
     /// Block until the Decoder flushes past `known_lsn`, `timeout_ms` elapses,
     /// or the host receives shutdown. Returns `false` on shutdown.
     fn wait_for_data_or_shutdown(&self, known_lsn: Lsn, timeout_ms: i64) -> bool;
+}
+
+/// Factory opening independent [`JournalReader`] cursors for views hosted in a Pool Worker.
+pub trait JournalReaderFactory {
+    type Reader: JournalReader;
+
+    fn open_reader(&self) -> Self::Reader;
+    fn wait_for_data_or_shutdown(&self, min_known_lsn: Lsn, timeout_ms: i64) -> bool;
 }
 
 /// Rolling journal garbage-collection port used by the Supervisor.

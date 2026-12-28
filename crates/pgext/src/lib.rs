@@ -5,7 +5,7 @@
 //! - `frontend/` — safe Rust SQL validation and `PgQuery -> LogicalPlan` lowering
 //! - `catalog/`  — `dogpaddle.views` schema, DDL guards, Event Trigger fuse, repo
 //! - `sink/`     — target-table `DeltaSink` adapter (SPI)
-//! - `control/`  — Supervisor & View Worker BGW composition roots
+//! - `control/`  — Supervisor, Decoder, Pool Worker & Bootstrap Worker BGW composition roots
 
 mod catalog;
 mod control;
@@ -15,7 +15,8 @@ mod kernel;
 mod sink;
 
 pub use control::{
-    dogpaddle_decoder_main, dogpaddle_supervisor_main, dogpaddle_view_worker_main,
+    dogpaddle_bootstrap_worker_main, dogpaddle_decoder_main, dogpaddle_pool_worker_main,
+    dogpaddle_supervisor_main,
 };
 
 use pgrx::prelude::*;
