@@ -9,6 +9,7 @@ use dbsp::circuit::{CircuitConfig, CircuitStorageConfig};
 use dogpaddle_core::plan::SourceMutation;
 use dogpaddle_core::ports::{CheckpointInfo, EngineLaunchConfig};
 use dogpaddle_core::types::Row;
+use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, DevTweaks};
 use feldera_types::config::{
     StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageOptions,
 };
@@ -154,9 +155,25 @@ pub(super) fn worker_main(
     let _ = dbsp_handle.kill();
 }
 
+const MIN_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const FBUF_SLAB_BYTES_PER_CLASS: u64 = 512 * 1024;
+
 fn build_circuit_config(config: &EngineLaunchConfig) -> Result<CircuitConfig, String> {
-    let mut cfg =
-        CircuitConfig::with_workers(config.workers.max(1)).with_max_rss_bytes(config.max_rss_bytes);
+    let cache_bytes = config
+        .max_rss_bytes
+        .map_or(DEFAULT_CACHE_BYTES, |max_rss| {
+            (max_rss / 32).clamp(MIN_CACHE_BYTES, MAX_CACHE_BYTES)
+        });
+    let dev_tweaks = DevTweaks {
+        buffer_cache_allocation_strategy: Some(BufferCacheAllocationStrategy::Global),
+        fbuf_slab_size_per_class: Some(ConfigSize::from_bytes(FBUF_SLAB_BYTES_PER_CLASS)),
+        ..DevTweaks::default()
+    };
+    let mut cfg = CircuitConfig::with_workers(config.workers.max(1))
+        .with_max_rss_bytes(config.max_rss_bytes)
+        .with_dev_tweaks(dev_tweaks);
 
     if let Some(spec) = &config.storage {
         std::fs::create_dir_all(&spec.dir)
@@ -168,6 +185,7 @@ fn build_circuit_config(config: &EngineLaunchConfig) -> Result<CircuitConfig, St
             },
             StorageOptions {
                 min_spill_size: Some(ConfigSize::from_bytes(spec.min_spill_bytes)),
+                cache_size: Some(ConfigSize::from_bytes(cache_bytes)),
                 backend: StorageBackendConfig::File(Box::default()),
                 ..StorageOptions::default()
             },

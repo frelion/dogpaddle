@@ -28,8 +28,116 @@ const SINK_BATCH_SIZE: usize = 4000;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpiDeltaSink;
 
-fn text_array_oids(count: usize) -> Vec<PgOid> {
-    vec![PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID); count]
+fn array_oid_for_type(pg_type: PgType) -> PgOid {
+    let oid = match pg_type {
+        PgType::Bool => PgBuiltInOids::BOOLARRAYOID,
+        PgType::Int2 => PgBuiltInOids::INT2ARRAYOID,
+        PgType::Int4 => PgBuiltInOids::INT4ARRAYOID,
+        PgType::Int8 => PgBuiltInOids::INT8ARRAYOID,
+        PgType::Text | PgType::Numeric | PgType::Bytea => PgBuiltInOids::TEXTARRAYOID,
+    };
+    PgOid::BuiltIn(oid)
+}
+
+fn values_to_array_datum<'a>(
+    pg_type: PgType,
+    vals: impl Iterator<Item = &'a Value>,
+) -> Result<DatumWithOid<'a>, String> {
+    match pg_type {
+        PgType::Bool => {
+            let mut out = Vec::with_capacity(vals.size_hint().0);
+            for v in vals {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Bool(b) => out.push(Some(*b)),
+                    other => return Err(format!("expected bool value, got {other:?}")),
+                }
+            }
+            Ok(DatumWithOid::from(out))
+        }
+        PgType::Int2 => {
+            let mut out = Vec::with_capacity(vals.size_hint().0);
+            for v in vals {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Int16(x) => out.push(Some(*x)),
+                    other => return Err(format!("expected int2 value, got {other:?}")),
+                }
+            }
+            Ok(DatumWithOid::from(out))
+        }
+        PgType::Int4 => {
+            let mut out = Vec::with_capacity(vals.size_hint().0);
+            for v in vals {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Int32(x) => out.push(Some(*x)),
+                    other => return Err(format!("expected int4 value, got {other:?}")),
+                }
+            }
+            Ok(DatumWithOid::from(out))
+        }
+        PgType::Int8 => {
+            let mut out = Vec::with_capacity(vals.size_hint().0);
+            for v in vals {
+                match v {
+                    Value::Null => out.push(None),
+                    Value::Int64(x) => out.push(Some(*x)),
+                    other => return Err(format!("expected int8 value, got {other:?}")),
+                }
+            }
+            Ok(DatumWithOid::from(out))
+        }
+        PgType::Text | PgType::Numeric | PgType::Bytea => {
+            let out: Vec<Option<String>> = vals.map(Value::to_pg_text).collect();
+            Ok(DatumWithOid::from(out))
+        }
+    }
+}
+
+fn build_row_args<'a>(
+    cols: &[ColumnSpec],
+    col_indices: &[usize],
+    rows: &[&'a Row],
+) -> Result<Vec<DatumWithOid<'a>>, String> {
+    let mut args = Vec::with_capacity(col_indices.len());
+    for &col_i in col_indices {
+        args.push(values_to_array_datum(
+            cols[col_i].pg_type,
+            rows.iter().map(|r| r.get(col_i)),
+        )?);
+    }
+    Ok(args)
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum KeyRef<'a> {
+    One(&'a Value),
+    Many(Vec<&'a Value>),
+}
+
+impl<'a> KeyRef<'a> {
+    fn from_row(row: &'a Row, key_cols: &[usize]) -> Self {
+        if key_cols.len() == 1 {
+            Self::One(row.get(key_cols[0]))
+        } else {
+            Self::Many(key_cols.iter().map(|&i| row.get(i)).collect())
+        }
+    }
+
+    fn get(&self, pos: usize) -> &'a Value {
+        match self {
+            Self::One(v) => v,
+            Self::Many(vs) => vs[pos],
+        }
+    }
+
+    fn null_mask(&self) -> Vec<bool> {
+        match self {
+            Self::One(v) => vec![v.is_null()],
+            Self::Many(vs) => vs.iter().map(|v| v.is_null()).collect(),
+        }
+    }
 }
 
 impl DeltaSink for SpiDeltaSink {
@@ -135,6 +243,9 @@ fn apply_deltas_with_client(
     if deltas.is_empty() {
         return Ok(());
     }
+    if !deltas.iter().any(|(_, w)| *w < 0) {
+        return exec_batch_insert(client, target_q, cols, deltas);
+    }
     if let Some(keys) = key_cols
         && try_apply_keyed_deltas(client, target_q, cols, keys, deltas)?
     {
@@ -155,12 +266,13 @@ fn try_apply_keyed_deltas(
     key_cols: &[usize],
     deltas: &[(Row, i64)],
 ) -> Result<bool, String> {
-    let mut grouped: HashMap<Vec<&Value>, (bool, Option<&Row>)> = HashMap::with_capacity(deltas.len());
+    let mut grouped: HashMap<KeyRef<'_>, (bool, Option<&Row>)> =
+        HashMap::with_capacity(deltas.len());
     for (row, weight) in deltas {
         if *weight != 1 && *weight != -1 {
             return Ok(false);
         }
-        let key: Vec<&Value> = key_cols.iter().map(|&i| row.get(i)).collect();
+        let key = KeyRef::from_row(row, key_cols);
         let entry = grouped.entry(key).or_insert((false, None));
         if *weight == -1 {
             if entry.0 {
@@ -175,7 +287,7 @@ fn try_apply_keyed_deltas(
         entry.1 = Some(row);
     }
 
-    let mut delete_keys: Vec<Vec<&Value>> = Vec::new();
+    let mut delete_keys: Vec<KeyRef<'_>> = Vec::new();
     let mut upsert_rows: Vec<&Row> = Vec::new();
     for (key, (has_del, ins_row)) in grouped {
         match (has_del, ins_row) {
@@ -194,24 +306,26 @@ fn try_apply_keyed_deltas(
     Ok(true)
 }
 
+fn non_null_positions(mask: &[bool]) -> Vec<usize> {
+    mask.iter()
+        .enumerate()
+        .filter_map(|(i, is_null)| (!*is_null).then_some(i))
+        .collect()
+}
+
 fn exec_keyed_deletes(
     client: &mut spi::SpiClient<'_>,
     target_q: &str,
     cols: &[ColumnSpec],
     key_cols: &[usize],
-    delete_keys: Vec<Vec<&Value>>,
+    delete_keys: Vec<KeyRef<'_>>,
 ) -> Result<(), String> {
-    let mut by_mask: HashMap<Vec<bool>, Vec<Vec<&Value>>> = HashMap::new();
+    let mut by_mask: HashMap<Vec<bool>, Vec<KeyRef<'_>>> = HashMap::new();
     for key in delete_keys {
-        let mask: Vec<bool> = key.iter().map(|v| v.is_null()).collect();
-        by_mask.entry(mask).or_default().push(key);
+        by_mask.entry(key.null_mask()).or_default().push(key);
     }
     for (mask, group_keys) in by_mask {
-        let non_null_pos: Vec<usize> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, is_null)| (!*is_null).then_some(i))
-            .collect();
+        let non_null_pos = non_null_positions(&mask);
         let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
         if non_null_pos.is_empty() {
             client
@@ -219,19 +333,21 @@ fn exec_keyed_deletes(
                 .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
             continue;
         }
+        let arg_oids: Vec<PgOid> = non_null_pos
+            .iter()
+            .map(|&pos| array_oid_for_type(cols[key_cols[pos]].pg_type))
+            .collect();
         let stmt = client
-            .prepare_mut(&sql, &text_array_oids(non_null_pos.len()))
+            .prepare_mut(&sql, &arg_oids)
             .map_err(|e| format!("prepare keyed delete on {target_q} failed: {e}"))?;
         for chunk in group_keys.chunks(SINK_BATCH_SIZE) {
-            let mut col_vecs: Vec<Vec<Option<String>>> =
-                vec![Vec::with_capacity(chunk.len()); non_null_pos.len()];
-            for key in chunk {
-                for (out_i, &src_i) in non_null_pos.iter().enumerate() {
-                    col_vecs[out_i].push(key[src_i].to_pg_text());
-                }
+            let mut args = Vec::with_capacity(non_null_pos.len());
+            for &pos in &non_null_pos {
+                args.push(values_to_array_datum(
+                    cols[key_cols[pos]].pg_type,
+                    chunk.iter().map(|k| k.get(pos)),
+                )?);
             }
-            let args: Vec<DatumWithOid<'_>> =
-                col_vecs.into_iter().map(DatumWithOid::from).collect();
             let table = client
                 .update(&stmt, None, &args)
                 .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
@@ -255,12 +371,13 @@ fn exec_keyed_upserts(
     upsert_rows: &[&Row],
 ) -> Result<(), String> {
     let sql = build_keyed_upsert_sql(target_q, cols, key_cols);
+    let arg_oids: Vec<PgOid> = cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect();
+    let all_cols: Vec<usize> = (0..cols.len()).collect();
     let stmt = client
-        .prepare_mut(&sql, &text_array_oids(cols.len()))
+        .prepare_mut(&sql, &arg_oids)
         .map_err(|e| format!("prepare keyed upsert on {target_q} failed: {e}"))?;
     for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
-        let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), cols.len());
-        let args: Vec<DatumWithOid<'_>> = col_vecs.into_iter().map(DatumWithOid::from).collect();
+        let args = build_row_args(cols, &all_cols, chunk)?;
         client
             .update(&stmt, None, &args)
             .map_err(|e| format!("keyed batch upsert on {target_q} failed: {e}"))?;
@@ -285,31 +402,21 @@ fn exec_batch_delete_bag(
         return Ok(());
     }
     for (mask, neg) in by_mask {
-        let non_null_cols: Vec<usize> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, is_null)| (!*is_null).then_some(i))
-            .collect();
+        let non_null_cols = non_null_positions(&mask);
         let sql = build_bag_delete_sql(target_q, cols, &mask, &non_null_cols);
-        let mut arg_oids = text_array_oids(non_null_cols.len());
+        let mut arg_oids: Vec<PgOid> = non_null_cols
+            .iter()
+            .map(|&col_i| array_oid_for_type(cols[col_i].pg_type))
+            .collect();
         arg_oids.push(PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID));
         let stmt = client
             .prepare_mut(&sql, &arg_oids)
             .map_err(|e| format!("prepare bag delete on {target_q} failed: {e}"))?;
         for chunk in neg.chunks(SINK_BATCH_SIZE) {
-            let mut col_vecs: Vec<Vec<Option<String>>> =
-                vec![Vec::with_capacity(chunk.len()); non_null_cols.len()];
-            let mut cnt_vec: Vec<i64> = Vec::with_capacity(chunk.len());
-            let mut expected: usize = 0;
-            for (r, c) in chunk {
-                for (out_i, &col_i) in non_null_cols.iter().enumerate() {
-                    col_vecs[out_i].push(r.get(col_i).to_pg_text());
-                }
-                cnt_vec.push(*c);
-                expected += *c as usize;
-            }
-            let mut args: Vec<DatumWithOid<'_>> =
-                col_vecs.into_iter().map(DatumWithOid::from).collect();
+            let chunk_rows: Vec<&Row> = chunk.iter().map(|(r, _)| *r).collect();
+            let mut args = build_row_args(cols, &non_null_cols, &chunk_rows)?;
+            let cnt_vec: Vec<i64> = chunk.iter().map(|(_, c)| *c).collect();
+            let expected: usize = cnt_vec.iter().map(|&c| c as usize).sum();
             args.push(DatumWithOid::from(cnt_vec));
             let table = client
                 .update(&stmt, None, &args)
@@ -332,8 +439,10 @@ fn exec_batch_insert(
     deltas: &[(Row, i64)],
 ) -> Result<(), String> {
     let sql = build_batch_insert_sql(target_q, cols);
+    let arg_oids: Vec<PgOid> = cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect();
+    let all_cols: Vec<usize> = (0..cols.len()).collect();
     let stmt = client
-        .prepare_mut(&sql, &text_array_oids(cols.len()))
+        .prepare_mut(&sql, &arg_oids)
         .map_err(|e| format!("prepare batch insert on {target_q} failed: {e}"))?;
     let mut batch: Vec<&Row> = Vec::with_capacity(SINK_BATCH_SIZE);
     for (row, weight) in deltas {
@@ -343,13 +452,13 @@ fn exec_batch_insert(
         for _ in 0..*weight {
             batch.push(row);
             if batch.len() == SINK_BATCH_SIZE {
-                flush_insert_chunk(client, target_q, &stmt, cols.len(), &batch)?;
+                flush_insert_chunk(client, target_q, &stmt, cols, &all_cols, &batch)?;
                 batch.clear();
             }
         }
     }
     if !batch.is_empty() {
-        flush_insert_chunk(client, target_q, &stmt, cols.len(), &batch)?;
+        flush_insert_chunk(client, target_q, &stmt, cols, &all_cols, &batch)?;
     }
     Ok(())
 }
@@ -358,37 +467,25 @@ fn flush_insert_chunk<'a>(
     client: &mut spi::SpiClient<'a>,
     target_q: &str,
     stmt: &spi::PreparedStatement<'a>,
-    ncols: usize,
+    cols: &[ColumnSpec],
+    all_cols: &[usize],
     chunk: &[&Row],
 ) -> Result<(), String> {
-    let col_vecs = transpose_rows_to_text_vecs(chunk.iter().copied(), ncols);
-    let args: Vec<DatumWithOid<'_>> = col_vecs.into_iter().map(DatumWithOid::from).collect();
+    let args = build_row_args(cols, all_cols, chunk)?;
     client
         .update(stmt, None, &args)
         .map_err(|e| format!("batch insert on {target_q} failed: {e}"))?;
     Ok(())
 }
 
-fn transpose_rows_to_text_vecs<'a>(
-    rows: impl Iterator<Item = &'a Row> + Clone,
-    ncols: usize,
-) -> Vec<Vec<Option<String>>> {
-    let cap = rows.size_hint().0;
-    let mut col_vecs: Vec<Vec<Option<String>>> = (0..ncols)
-        .map(|_| Vec::with_capacity(cap))
-        .collect();
-    for row in rows {
-        for (i, v) in row.0.iter().enumerate() {
-            col_vecs[i].push(v.to_pg_text());
-        }
-    }
-    col_vecs
-}
-
 fn unnest_param_expr(param_idx: usize, pg_type: PgType) -> String {
     match pg_type {
-        PgType::Text => format!("${param_idx}::text[]"),
-        other => format!("${param_idx}::text[]::{}[]", other.sql_name()),
+        PgType::Bool | PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Text => {
+            format!("${param_idx}::{}[]", pg_type.sql_name())
+        }
+        PgType::Numeric | PgType::Bytea => {
+            format!("${param_idx}::text[]::{}[]", pg_type.sql_name())
+        }
     }
 }
 

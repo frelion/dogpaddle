@@ -20,33 +20,108 @@ impl LogicalPlan {
     /// Return output column indices forming a proven unique key under
     /// `NULLS NOT DISTINCT` semantics, or `None` when duplicates may exist.
     pub fn unique_key_columns(&self) -> Option<Vec<usize>> {
-        match &self.root {
-            PlanNode::Aggregate {
-                group_by,
-                output_exprs,
-                ..
-            } => {
-                if group_by.is_empty() {
-                    return None;
-                }
-                let mut key_cols = Vec::with_capacity(group_by.len());
-                for g in 0..group_by.len() {
-                    let out_idx = output_exprs
-                        .iter()
-                        .position(|e| matches!(e, Expr::Column(c) if *c == g))?;
-                    key_cols.push(out_idx);
-                }
-                Some(key_cols)
-            }
-            PlanNode::Distinct { .. } => {
-                if self.output_columns.is_empty() {
-                    None
-                } else {
-                    Some((0..self.output_columns.len()).collect())
-                }
-            }
-            _ => None,
+        if let PlanNode::Distinct { input } = &self.root {
+            let n = node_arity(input, &self.sources).unwrap_or(self.output_columns.len());
+            return (n > 0).then(|| (0..n).collect());
         }
+        node_unique_key(&self.root, &self.sources)
+    }
+}
+
+fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
+    match node {
+        PlanNode::Scan { source_id } => sources.get(*source_id).map(|s| s.columns.len()),
+        PlanNode::Filter { input, .. } | PlanNode::Distinct { input } => node_arity(input, sources),
+        PlanNode::Project { exprs, .. }
+        | PlanNode::Aggregate {
+            output_exprs: exprs,
+            ..
+        } => Some(exprs.len()),
+        PlanNode::Join {
+            left, right_arity, ..
+        } => Some(node_arity(left, sources)? + right_arity),
+        PlanNode::UnionAll { inputs } => inputs.first().and_then(|n| node_arity(n, sources)),
+    }
+}
+
+fn all_equated(cols: &[usize], keys: &[Expr]) -> bool {
+    cols.iter()
+        .all(|c| keys.iter().any(|e| matches!(e, Expr::Column(kc) if kc == c)))
+}
+
+fn project_key_positions(in_key: &[usize], exprs: &[Expr]) -> Option<Vec<usize>> {
+    let mut out = Vec::with_capacity(in_key.len());
+    for &k in in_key {
+        let pos = exprs
+            .iter()
+            .position(|e| matches!(e, Expr::Column(c) if *c == k))?;
+        out.push(pos);
+    }
+    Some(out)
+}
+
+fn join_unique_key(
+    kind: JoinKind,
+    left: &PlanNode,
+    right: &PlanNode,
+    left_keys: &[Expr],
+    right_keys: &[Expr],
+    sources: &[SourceTableSpec],
+) -> Option<Vec<usize>> {
+    let left_arity = node_arity(left, sources)?;
+    let l_pk = node_unique_key(left, sources)?;
+    let r_pk = node_unique_key(right, sources)?;
+    // N:1 (FK -> PK): left key stays unique for both INNER and LEFT JOIN.
+    if all_equated(&r_pk, right_keys) {
+        return Some(l_pk);
+    }
+    // 1:N (PK -> FK): right key stays unique for INNER JOIN only.
+    if kind == JoinKind::Inner && all_equated(&l_pk, left_keys) {
+        return Some(r_pk.into_iter().map(|c| c + left_arity).collect());
+    }
+    // M:N (or 1:N LEFT JOIN): composite key is unique under NULLS NOT DISTINCT.
+    let mut composite = l_pk;
+    composite.extend(r_pk.into_iter().map(|c| c + left_arity));
+    Some(composite)
+}
+
+fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<usize>> {
+    match node {
+        PlanNode::Scan { source_id } => sources
+            .get(*source_id)?
+            .pk_col_indices
+            .as_ref()
+            .filter(|pk| !pk.is_empty())
+            .cloned(),
+        PlanNode::Filter { input, .. } => node_unique_key(input, sources),
+        PlanNode::Project { input, exprs } => {
+            let in_key = node_unique_key(input, sources)?;
+            project_key_positions(&in_key, exprs)
+        }
+        PlanNode::Join {
+            kind,
+            left,
+            right,
+            left_keys,
+            right_keys,
+            ..
+        } => join_unique_key(*kind, left, right, left_keys, right_keys, sources),
+        PlanNode::Aggregate {
+            group_by,
+            output_exprs,
+            ..
+        } => {
+            if group_by.is_empty() {
+                return None;
+            }
+            let group_indices: Vec<usize> = (0..group_by.len()).collect();
+            project_key_positions(&group_indices, output_exprs)
+        }
+        PlanNode::Distinct { input } => {
+            let n = node_arity(input, sources)?;
+            (n > 0).then(|| (0..n).collect())
+        }
+        PlanNode::UnionAll { .. } => None,
     }
 }
 
@@ -203,5 +278,104 @@ mod tests {
             root: PlanNode::Scan { source_id: 0 },
         };
         assert_eq!(scan_plan.unique_key_columns(), None);
+    }
+
+    fn src(id: usize, ncols: usize, pk: Option<Vec<usize>>) -> SourceTableSpec {
+        SourceTableSpec {
+            source_id: id,
+            relid: (id + 1) as u32,
+            schema: "public".into(),
+            table: format!("t{id}"),
+            columns: (0..ncols).map(|i| col(&format!("c{i}"), PgType::Int8)).collect(),
+            pk_col_indices: pk,
+        }
+    }
+
+    #[test]
+    fn unique_key_columns_inductive_scan_filter_project_join_union() {
+        let sources = vec![
+            src(0, 3, Some(vec![0])), // fact(id, k, v)
+            src(1, 2, Some(vec![0])), // dim(k, name)
+            src(2, 2, None),          // bag(a, b)
+        ];
+        let plan_of = |root: PlanNode| LogicalPlan {
+            sources: sources.clone(),
+            output_columns: Vec::new(),
+            root,
+        };
+
+        // PK Scan vs non-PK Scan vs Filter
+        assert_eq!(plan_of(PlanNode::Scan { source_id: 0 }).unique_key_columns(), Some(vec![0]));
+        assert_eq!(plan_of(PlanNode::Scan { source_id: 2 }).unique_key_columns(), None);
+        let filt = PlanNode::Filter {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            predicate: Expr::Literal(crate::types::Value::Bool(true)),
+        };
+        assert_eq!(plan_of(filt.clone()).unique_key_columns(), Some(vec![0]));
+
+        // Project preserving PK (reordered) vs dropping PK
+        let proj_keep = PlanNode::Project {
+            input: Box::new(filt.clone()),
+            exprs: vec![Expr::Column(2), Expr::Column(0)],
+        };
+        assert_eq!(plan_of(proj_keep).unique_key_columns(), Some(vec![1]));
+        let proj_drop = PlanNode::Project {
+            input: Box::new(filt),
+            exprs: vec![Expr::Column(1), Expr::Column(2)],
+        };
+        assert_eq!(plan_of(proj_drop).unique_key_columns(), None);
+
+        // N:1 (FK -> PK): left key alone for both INNER and LEFT JOIN
+        for kind in [JoinKind::Inner, JoinKind::Left] {
+            let j = PlanNode::Join {
+                kind,
+                left: Box::new(PlanNode::Scan { source_id: 0 }),
+                right: Box::new(PlanNode::Scan { source_id: 1 }),
+                left_keys: vec![Expr::Column(1)],
+                right_keys: vec![Expr::Column(0)],
+                right_arity: 2,
+            };
+            assert_eq!(plan_of(j).unique_key_columns(), Some(vec![0]));
+        }
+
+        // 1:N (PK -> FK): right key shifted for INNER, composite for LEFT
+        let one_to_many = |kind| PlanNode::Join {
+            kind,
+            left: Box::new(PlanNode::Scan { source_id: 1 }),
+            right: Box::new(PlanNode::Scan { source_id: 0 }),
+            left_keys: vec![Expr::Column(0)],
+            right_keys: vec![Expr::Column(1)],
+            right_arity: 3,
+        };
+        assert_eq!(plan_of(one_to_many(JoinKind::Inner)).unique_key_columns(), Some(vec![2]));
+        assert_eq!(plan_of(one_to_many(JoinKind::Left)).unique_key_columns(), Some(vec![0, 2]));
+
+        // M:N join -> composite key
+        let mn = PlanNode::Join {
+            kind: JoinKind::Inner,
+            left: Box::new(PlanNode::Scan { source_id: 0 }),
+            right: Box::new(PlanNode::Scan { source_id: 1 }),
+            left_keys: vec![Expr::Column(2)],
+            right_keys: vec![Expr::Column(1)],
+            right_arity: 2,
+        };
+        assert_eq!(plan_of(mn).unique_key_columns(), Some(vec![0, 3]));
+
+        // Join with non-PK source -> None
+        let bag_join = PlanNode::Join {
+            kind: JoinKind::Inner,
+            left: Box::new(PlanNode::Scan { source_id: 0 }),
+            right: Box::new(PlanNode::Scan { source_id: 2 }),
+            left_keys: vec![Expr::Column(1)],
+            right_keys: vec![Expr::Column(0)],
+            right_arity: 2,
+        };
+        assert_eq!(plan_of(bag_join).unique_key_columns(), None);
+
+        // UnionAll -> None
+        let union = PlanNode::UnionAll {
+            inputs: vec![PlanNode::Scan { source_id: 0 }, PlanNode::Scan { source_id: 0 }],
+        };
+        assert_eq!(plan_of(union).unique_key_columns(), None);
     }
 }

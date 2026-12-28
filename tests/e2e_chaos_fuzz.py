@@ -265,6 +265,7 @@ def run_soak_curve(
             )
             assert int(err) == 0 and int(inv) == 0, f"unexpected error/invalid views: {err}/{inv}"
             assert jmb <= 64.0, f"journal exceeded 64 MB cap: {jmb:.2f} MB"
+            assert rss <= 128.0, f"worker RSS exceeded 128 MB cap: {rss:.1f} MB"
             next_sample += 3.0
         if elapsed >= SOAK_SEC:
             break
