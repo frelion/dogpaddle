@@ -195,7 +195,7 @@ pub fn snapshot_session_config() -> SessionConfig {
         max_rss_bytes: (max_rss_mb > 0).then_some((max_rss_mb as u64) * 1024 * 1024),
         checkpoint_interval_tx: GUC_CHECKPOINT_INTERVAL_TX.get().max(0) as u64,
         checkpoint_interval_sec: GUC_CHECKPOINT_INTERVAL_SEC.get().max(0) as u64,
-        wait_timeout_ms: 50,
+        wait_timeout_ms: 5,
         max_batch_txs: 256,
     }
 }

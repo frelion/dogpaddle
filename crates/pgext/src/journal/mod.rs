@@ -589,7 +589,7 @@ impl JournalReader for FsJournalReader {
         if shmem::journal_flushed_lsn() > known_lsn.0 {
             return !BackgroundWorker::sigterm_received();
         }
-        let ms = timeout_ms.clamp(10, 50) as u64;
+        let ms = timeout_ms.clamp(2, 50) as u64;
         BackgroundWorker::wait_latch(Some(Duration::from_millis(ms)))
     }
 }
@@ -617,7 +617,7 @@ impl JournalReaderFactory for FsJournalReaderFactory {
         if shmem::journal_flushed_lsn() > min_known_lsn.0 {
             return !BackgroundWorker::sigterm_received();
         }
-        let ms = timeout_ms.clamp(10, 50) as u64;
+        let ms = timeout_ms.clamp(2, 50) as u64;
         BackgroundWorker::wait_latch(Some(Duration::from_millis(ms)))
     }
 }

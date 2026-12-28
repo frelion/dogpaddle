@@ -46,6 +46,60 @@ def bench_bootstrap_and_fanout(c: PgCluster) -> None:
     c.assert_equal("public.st_events", join_sql, "10k_fanout_update")
 
 
+def bench_incremental_vs_refresh(c: PgCluster) -> None:
+    print("[bench 1b] SLA vs native PG query & REFRESH MATERIALIZED VIEW (100k rows)")
+    agg_sql = (
+        "SELECT r.region_name, COUNT(*) AS cnt, SUM(f.amount) AS total_amount "
+        "FROM public.fact_events f "
+        "JOIN public.dim_region r ON f.region_id = r.region_id "
+        "GROUP BY r.region_name"
+    )
+    c.sql(f"SELECT dogpaddle.create_streaming_table('public.st_region_agg', $q${agg_sql}$q$)")
+    c.sql(f"CREATE MATERIALIZED VIEW public.mv_region_agg AS {agg_sql}")
+    c.wait_active("st_region_agg", timeout=60.0)
+    c.assert_equal("public.st_region_agg", agg_sql, "sla_agg_init")
+
+    def avg_server_ms(sql: str, runs: int = 5) -> float:
+        import json
+
+        elapsed = []
+        for _ in range(runs):
+            raw = c.sql(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}")
+            plan = json.loads(raw)
+            elapsed.append(float(plan[0]["Execution Time"]))
+        return sum(elapsed) / len(elapsed)
+
+    live_ms = avg_server_ms(f"SELECT * FROM ({agg_sql}) t")
+    st_read_ms = avg_server_ms("SELECT * FROM public.st_region_agg")
+
+    refresh_samples = []
+    for i in range(5):
+        c.sql(f"UPDATE public.fact_events SET amount = amount + 1 WHERE id BETWEEN {i * 10 + 1} AND {i * 10 + 10}")
+        t0 = time.monotonic()
+        c.sql("REFRESH MATERIALIZED VIEW public.mv_region_agg")
+        refresh_samples.append((time.monotonic() - t0) * 1000.0)
+    refresh_ms = sum(refresh_samples) / len(refresh_samples)
+
+    dp_samples = []
+    for i in range(10):
+        base = 100 + i * 10
+        t0 = time.monotonic()
+        c.sql(f"UPDATE public.fact_events SET amount = amount + 1 WHERE id BETWEEN {base + 1} AND {base + 10}")
+        c.catchup("st_region_agg", poll_interval=0.005, timeout=30.0)
+        dp_samples.append((time.monotonic() - t0) * 1000.0)
+    dp_samples.sort()
+    dp_p50 = dp_samples[len(dp_samples) // 2]
+    dp_p95 = dp_samples[min(len(dp_samples) - 1, int(len(dp_samples) * 0.95))]
+    c.assert_equal("public.st_region_agg", agg_sql, "sla_agg")
+
+    read_speedup = live_ms / st_read_ms if st_read_ms > 0 else 0.0
+    upd_speedup = refresh_ms / dp_p50 if dp_p50 > 0 else 0.0
+    print(
+        f"  -> read (server Execution Time): native={live_ms:.2f}ms vs st={st_read_ms:.3f}ms ({read_speedup:.0f}x)\n"
+        f"  -> update (end-to-end): REFRESH MV={refresh_ms:.2f}ms vs dp p50={dp_p50:.2f}ms p95={dp_p95:.2f}ms ({upd_speedup:.1f}x, 0 diffs)"
+    )
+
+
 def bench_upsert_coalescing(c: PgCluster) -> None:
     print("[bench 2] GROUP BY UNIQUE NULLS NOT DISTINCT + UPSERT (NULL key + 2k burst)")
     c.sql(
@@ -156,6 +210,7 @@ def main() -> None:
     )
     with PgCluster("dogpaddle-bench-", PORT, conf) as c:
         bench_bootstrap_and_fanout(c)
+        bench_incremental_vs_refresh(c)
         bench_upsert_coalescing(c)
         bench_huge_single_tx(c)
         bench_hot_table_many_views(c)

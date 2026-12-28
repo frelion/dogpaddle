@@ -222,23 +222,33 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
             "dogpaddle.max_slot_lag_kb": "64",
         }
     )
-    dec_pid = c.backend_pid("dogpaddle decoder")
-    os.kill(dec_pid, signal.SIGSTOP)
-    resumed = False
+    # On fast --release runs the lag may already exceed 64 KiB right after reload,
+    # tripping the fuse immediately before we can SIGSTOP the Decoder.
+    dec_pid_str = c.sql(
+        "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle decoder' LIMIT 1"
+    )
+    dec_pid = int(dec_pid_str) if dec_pid_str else None
+    resumed = dec_pid is None
+    if dec_pid is not None:
+        try:
+            os.kill(dec_pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            resumed = True
     try:
-        for i in range(12):
-            oid = 500 + i
-            c.sql(
-                f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, "
-                f"(SELECT string_agg(md5(g::text || '{oid}'), '') FROM generate_series(1, 400) g));"
-            )
+        if not resumed:
+            for i in range(12):
+                oid = 500 + i
+                c.sql(
+                    f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, "
+                    f"(SELECT string_agg(md5(g::text || '{oid}'), '') FROM generate_series(1, 400) g));"
+                )
 
         def fuse_tripped() -> bool:
             nonlocal resumed
             status, last_err = c.sql(
                 "SELECT status, COALESCE(last_error, '') FROM dogpaddle.views WHERE view_name = 'sales_summary'"
             ).split("|", 1)
-            if not resumed and status == "error":
+            if not resumed and status == "error" and dec_pid is not None:
                 try:
                     os.kill(dec_pid, signal.SIGCONT)
                 except ProcessLookupError:
@@ -251,7 +261,7 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
 
         c.wait_until(fuse_tripped, timeout=20.0, interval=0.1, err_msg="WAL lag circuit breaker did not trip")
     finally:
-        if not resumed:
+        if not resumed and dec_pid is not None:
             try:
                 os.kill(dec_pid, signal.SIGCONT)
             except ProcessLookupError:

@@ -110,8 +110,9 @@ cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_
 python3 tests/e2e_correctness.py
 python3 tests/e2e_resilience.py
 
-# 5. 按需性能基线与极限边界（性能优化或 --release 验收时运行）
+# 5. 按需性能基线与极限边界 / 模糊混沌与 soak（性能优化或 --release 验收时运行）
 python3 tests/e2e_bench.py
+python3 tests/e2e_chaos_fuzz.py
 ```
 
 ### 协作约定

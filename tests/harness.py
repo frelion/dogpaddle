@@ -108,6 +108,7 @@ def wait_for_catchup(
     *,
     target_lsn: str | None = None,
     timeout: float = 25.0,
+    poll_interval: float = 0.05,
 ) -> dict[str, str]:
     names = [view_names] if isinstance(view_names, str) else list(view_names)
     if target_lsn is None:
@@ -144,7 +145,7 @@ def wait_for_catchup(
                 all_ok = False
         if all_ok:
             return applied
-        time.sleep(0.05)
+        time.sleep(poll_interval)
     raise TimeoutError(
         f"streaming tables {names} did not catch up to {target_lsn} (last={last_states})"
     )
@@ -275,10 +276,20 @@ class PgCluster:
         wait_for_active(self.sock, self.port, view, timeout=timeout)
 
     def catchup(
-        self, views: str | list[str], *, target_lsn: str | None = None, timeout: float = 120.0
+        self,
+        views: str | list[str],
+        *,
+        target_lsn: str | None = None,
+        timeout: float = 120.0,
+        poll_interval: float = 0.05,
     ) -> dict[str, str]:
         return wait_for_catchup(
-            self.sock, self.port, views, target_lsn=target_lsn, timeout=timeout
+            self.sock,
+            self.port,
+            views,
+            target_lsn=target_lsn,
+            timeout=timeout,
+            poll_interval=poll_interval,
         )
 
     def assert_equal(

@@ -219,13 +219,19 @@ impl WalClient for PgConn {
     }
 
     fn poll_event(&self) -> Result<Option<WalEvent>, String> {
-        // SAFETY: `self.raw` is valid.
-        if unsafe { PQconsumeInput(self.raw.as_ptr()) } == 0 {
-            return Err(format!("PQconsumeInput failed: {}", self.error_message()));
-        }
         let mut buf: *mut c_char = std::ptr::null_mut();
+        // Drain already-buffered COPY messages first to avoid O(N^2) memmove inside
+        // libpq's `pqReadData()` on huge transactions (e.g. 500k rows).
         // SAFETY: `self.raw` is valid and in COPY_BOTH mode.
-        let n = unsafe { PQgetCopyData(self.raw.as_ptr(), &mut buf, 1) };
+        let mut n = unsafe { PQgetCopyData(self.raw.as_ptr(), &mut buf, 1) };
+        if n == 0 {
+            // SAFETY: `self.raw` is valid.
+            if unsafe { PQconsumeInput(self.raw.as_ptr()) } == 0 {
+                return Err(format!("PQconsumeInput failed: {}", self.error_message()));
+            }
+            // SAFETY: `self.raw` is valid and in COPY_BOTH mode.
+            n = unsafe { PQgetCopyData(self.raw.as_ptr(), &mut buf, 1) };
+        }
         let _guard = PqMemGuard(buf.cast::<c_void>());
         if n == 0 {
             return Ok(None);

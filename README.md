@@ -121,6 +121,7 @@ cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_
 python3 tests/e2e_correctness.py
 python3 tests/e2e_resilience.py
 
-# 5. 按需性能基线与极限边界（可通过 DOGPADDLE_BIG_TX_ROWS=500000 放大压测）
+# 5. 按需性能基线与极限边界 / 差分模糊与混沌 soak（可通过 DOGPADDLE_BIG_TX_ROWS=500000 放大压测）
 python3 tests/e2e_bench.py
+python3 tests/e2e_chaos_fuzz.py
 ```

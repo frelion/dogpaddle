@@ -311,6 +311,27 @@ where
     )
 }
 
+fn handle_keepalive<W: WalClient, J: JournalWriter>(
+    wal: &W,
+    journal: &J,
+    tx: &DecoderTx,
+    pending_batch: &[JournalTxRecord],
+    wal_end: Lsn,
+    reply_requested: bool,
+) -> Result<(), String> {
+    if !reply_requested {
+        return Ok(());
+    }
+    // Advance PG's confirmed_flush_lsn only when idle with no buffered commits;
+    // mid-tx replies keep walsender alive at the last durably flushed LSN.
+    let ack = if !tx.is_in_tx() && pending_batch.is_empty() && wal_end > journal.flushed_lsn() {
+        wal_end
+    } else {
+        journal.flushed_lsn()
+    };
+    wal.send_standby_status(ack, false)
+}
+
 fn run_decoder_session_with_limits<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
@@ -350,7 +371,6 @@ where
         observer.poll_signals();
 
         let mut pending_batch: Vec<JournalTxRecord> = Vec::new();
-        let mut keepalive_ack: Option<Lsn> = None;
         let mut copy_ended = false;
 
         // Drain all immediately ready WAL events into a single fsync batch.
@@ -363,11 +383,7 @@ where
                 WalEvent::Keepalive {
                     wal_end,
                     reply_requested,
-                } => {
-                    if reply_requested {
-                        keepalive_ack = Some(wal_end);
-                    }
-                }
+                } => handle_keepalive(&wal, journal, &tx, &pending_batch, wal_end, reply_requested)?,
                 WalEvent::XLogData(payload) => {
                     let mut ctx = XlogCtx {
                         wal: &wal,
@@ -394,17 +410,6 @@ where
             return Ok(DecoderOutcome::Reconnect);
         }
 
-        if let Some(wal_end) = keepalive_ack {
-            // When idle (not mid-transaction) with no pending batch, advance PG's
-            // confirmed_flush_lsn over unrelated-table WAL as well.
-            let ack = if !tx.is_in_tx() && wal_end > journal.flushed_lsn() {
-                wal_end
-            } else {
-                journal.flushed_lsn()
-            };
-            wal.send_standby_status(ack, false)?;
-        }
-
         if !wal.wait_readable_or_shutdown(observer.wait_timeout_ms()) {
             abort_chunks_if_any(&tx, journal)?;
             return Ok(DecoderOutcome::Shutdown);
@@ -422,7 +427,7 @@ mod tests {
 
     struct FakeWal {
         events: RefCell<VecDeque<WalEvent>>,
-        acks: RefCell<Vec<Lsn>>,
+        acks: std::rc::Rc<RefCell<Vec<Lsn>>>,
         created: RefCell<Vec<String>>,
     }
 
@@ -430,7 +435,7 @@ mod tests {
         fn new(events: Vec<WalEvent>) -> Self {
             Self {
                 events: RefCell::new(events.into()),
-                acks: RefCell::new(Vec::new()),
+                acks: std::rc::Rc::new(RefCell::new(Vec::new())),
                 created: RefCell::new(Vec::new()),
             }
         }
@@ -634,5 +639,32 @@ mod tests {
         assert_eq!(journal.batches[1].1[0].commit_lsn, Lsn(250));
         assert_eq!(journal.batches[1].1[0].payloads.len(), 1);
         assert_eq!(journal.aborts, 1);
+    }
+
+    #[test]
+    fn decoder_replies_to_keepalive_mid_tx_without_advancing_lsn() {
+        let wal = FakeWal::new(vec![
+            WalEvent::XLogData(begin_bytes(500)),
+            WalEvent::XLogData(insert_bytes(16384)),
+            WalEvent::Keepalive {
+                wal_end: Lsn(500),
+                reply_requested: true,
+            },
+            WalEvent::XLogData(insert_bytes(16384)),
+            WalEvent::XLogData(commit_bytes(500)),
+        ]);
+        let acks = std::rc::Rc::clone(&wal.acks);
+        let factory = FakeWalFactory(RefCell::new(Some(wal)));
+        let mut journal = FakeJournal {
+            flushed: Lsn(100),
+            ..FakeJournal::default()
+        };
+        let obs = FakeObs {
+            slot_exists: Cell::new(true),
+        };
+
+        let out = run_decoder_session(&factory, &mut journal, &obs).unwrap();
+        assert_eq!(out, DecoderOutcome::Shutdown);
+        assert_eq!(*acks.borrow(), vec![Lsn(100), Lsn(500)]);
     }
 }

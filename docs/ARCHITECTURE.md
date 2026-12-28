@@ -128,4 +128,5 @@ flowchart TB
 - **正交 PG 18 端到端套件（统一复用 `tests/harness.py` 的 `PgCluster`，由 `entropy.py` 硬门禁约束）**：
   - `tests/e2e_correctness.py`（日常门禁 1，1 次 `initdb`）：15 类 Fail-Closed、TOAST/高精度 `NUMERIC`/`UNIQUE NULLS NOT DISTINCT`/PK 变更/回滚/`TRUNCATE`、3 表 JOIN + 聚合/`DISTINCT`/`UNION ALL`/非 PK Bag、动态加视图不中断 Decoder、50 随机事务、防直写 Guard、DDL 熔断、`status()`/`view_status`、Drop 清理与 `fast stop`。
   - `tests/e2e_resilience.py`（日常门禁 2，1 次 `initdb`）：Spill/初始 CP、CP 轮换与 `SIGTERM` 热恢复静默重放、单次 `kill -9` 共享 Decoder 全库崩溃恢复、删 CP 目录自愈、`max_journal_mb=1` 滚动淘汰跨分片自愈、`max_slot_lag_kb` 熔断与恢复。
-  - `tests/e2e_bench.py`（按需性能/极限边界，1 次 `initdb`）：10 万行流式冷启动、万行 fan-out UPDATE、GROUP BY UPSERT 2k 突发、5 万/50 万行单事务（峰值 RSS）、20 视图热点表混写。
+  - `tests/e2e_bench.py`（按需性能/极限边界，1 次 `initdb`）：10 万行流式冷启动、万行 fan-out UPDATE、原生 MV `REFRESH` 对比 SLA、GROUP BY UPSERT 2k 突发、5 万/50 万行单事务（峰值 RSS）、20 视图热点表混写。
+  - `tests/e2e_chaos_fuzz.py`（按需模糊/混沌/soak，1 次 `initdb`）：Mini-SQLancer（8 类生成查询 × 随机多语句事务）、Mini-Jepsen（损毁尾帧 `.dpj` + `SIGKILL`、原地损毁 CP 文件自愈、双波并发 `kill -9`）及持续混写资源曲线。
