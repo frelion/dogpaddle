@@ -6,6 +6,25 @@
 
 工程准则见 [`AGENTS.md`](AGENTS.md)，详细架构设计见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
+## 实操演示
+
+![DogPaddle tmux 实操演示](docs/demo/demo.svg)
+
+一个真实的 PostgreSQL 18 + tmux 三分屏会话（约 36 秒，循环播放）：
+
+- **左：写入端** — 在 `psql` 中创建 `revenue_by_tier`（`JOIN + WHERE + GROUP BY`），随后对源表执行 `INSERT`、`UPDATE`（客户升级，行在分组间迁移）、`DELETE`（撤销），最后演示不支持的 SQL（`ORDER BY`）被明确拒绝（Fail-Closed）。
+- **右上：DogPaddle 流式表** — 每次提交后由 WAL → `dbsp` 增量更新，无需 `REFRESH`。
+- **右下：原生 PG 全量重算** — 同一查询直接对源表实时执行，作为 ground truth 逐步对账。
+
+动画不是手绘：由 [`docs/demo/record_demo.py`](docs/demo/record_demo.py) 驱动真实的 PG 18 与 tmux，录制 tmux 客户端的原始终端输出（[`demo.cast`](docs/demo/demo.cast)，asciicast v2），再用 `svg-term-cli` 渲染为 SVG。重新生成：
+
+```bash
+python3 docs/demo/record_demo.py docs/demo/demo.cast
+npx svg-term-cli --in docs/demo/demo.cast --out docs/demo/demo.svg --window --width 110 --height 32 --no-cursor --padding 12
+```
+
+> **说明**：增量结果中的 `NUMERIC` 以规范形式存储，显示为 `120.5`，而原生 `SUM` 保留输入标度显示为 `120.50`。两者数值相等（多重集对账 `EXCEPT ALL` 为 0 差异），仅文本显示的小数位不同。
+
 ## 核心能力
 
 - **纯血 DBSP 增量计算**：所有多表 `INNER/LEFT JOIN`、`WHERE`、`GROUP BY` / 全局聚合（`COUNT(*)`、`COUNT/SUM/AVG/MIN/MAX`、`COUNT/SUM/AVG DISTINCT`）、`DISTINCT`、`UNION ALL` 与撤销全部在 `dbsp` 内完成，不做 Delta SQL 改写。
