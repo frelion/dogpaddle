@@ -8,13 +8,64 @@ Tune scale via DOGPADDLE_BIG_TX_ROWS (e.g. 500000 on --release) and DOGPADDLE_HO
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 
-from harness import PgCluster
+from harness import DBNAME, PG_BIN, PgCluster
 
 PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55435"))
 BIG_TX_ROWS = int(os.environ.get("DOGPADDLE_BIG_TX_ROWS", "50000"))
 HOT_VIEWS = int(os.environ.get("DOGPADDLE_HOT_VIEWS", "20"))
+
+
+class _PsqlSession:
+    """Persistent psql subprocess avoiding ~5ms fork/exec overhead per query."""
+
+    def __init__(self, c: PgCluster) -> None:
+        self._proc = subprocess.Popen(
+            [
+                str(PG_BIN / "psql"),
+                "-h",
+                c.sock,
+                "-p",
+                str(c.port),
+                "-d",
+                DBNAME,
+                "-X",
+                "-q",
+                "-A",
+                "-t",
+                "-F",
+                "|",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def __enter__(self) -> _PsqlSession:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.close()
+        self._proc.wait(timeout=5)
+
+    def query(self, sql: str) -> str:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(f"{sql};\nSELECT '__DP_END__';\n")
+        self._proc.stdin.flush()
+        lines: list[str] = []
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                err = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(f"psql session closed unexpectedly: {err}")
+            stripped = line.rstrip("\n")
+            if stripped == "__DP_END__":
+                return "\n".join(lines)
+            lines.append(stripped)
 
 
 def bench_bootstrap_and_fanout(c: PgCluster) -> None:
@@ -72,21 +123,42 @@ def bench_incremental_vs_refresh(c: PgCluster) -> None:
     live_ms = avg_server_ms(f"SELECT * FROM ({agg_sql}) t")
     st_read_ms = avg_server_ms("SELECT * FROM public.st_region_agg")
 
-    refresh_samples = []
-    for i in range(5):
-        c.sql(f"UPDATE public.fact_events SET amount = amount + 1 WHERE id BETWEEN {i * 10 + 1} AND {i * 10 + 10}")
-        t0 = time.monotonic()
-        c.sql("REFRESH MATERIALIZED VIEW public.mv_region_agg")
-        refresh_samples.append((time.monotonic() - t0) * 1000.0)
-    refresh_ms = sum(refresh_samples) / len(refresh_samples)
+    with _PsqlSession(c) as sess:
+        refresh_samples = []
+        for i in range(5):
+            sess.query(
+                f"UPDATE public.fact_events SET amount = amount + 1 "
+                f"WHERE id BETWEEN {i * 10 + 1} AND {i * 10 + 10}"
+            )
+            t0 = time.monotonic()
+            sess.query("REFRESH MATERIALIZED VIEW public.mv_region_agg")
+            refresh_samples.append((time.monotonic() - t0) * 1000.0)
+        refresh_ms = sum(refresh_samples) / len(refresh_samples)
 
-    dp_samples = []
-    for i in range(10):
-        base = 100 + i * 10
-        t0 = time.monotonic()
-        c.sql(f"UPDATE public.fact_events SET amount = amount + 1 WHERE id BETWEEN {base + 1} AND {base + 10}")
-        c.catchup("st_region_agg", poll_interval=0.005, timeout=30.0)
-        dp_samples.append((time.monotonic() - t0) * 1000.0)
+        dp_samples = []
+        for i in range(10):
+            base = 100 + i * 10
+            t0 = time.monotonic()
+            sess.query(
+                f"UPDATE public.fact_events SET amount = amount + 1 "
+                f"WHERE id BETWEEN {base + 1} AND {base + 10}"
+            )
+            target_lsn = sess.query(
+                "SELECT pg_logical_emit_message(true, 'dogpaddle_barrier', '')::text"
+            )
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                done = sess.query(
+                    f"SELECT (applied_lsn IS NOT NULL AND applied_lsn >= '{target_lsn}'::pg_lsn)::text "
+                    "FROM dogpaddle.views WHERE view_name = 'st_region_agg'"
+                )
+                if done in ("t", "true"):
+                    break
+                time.sleep(0.001)
+            else:
+                raise TimeoutError(f"st_region_agg did not catch up to {target_lsn}")
+            dp_samples.append((time.monotonic() - t0) * 1000.0)
+
     dp_samples.sort()
     dp_p50 = dp_samples[len(dp_samples) // 2]
     dp_p95 = dp_samples[min(len(dp_samples) - 1, int(len(dp_samples) * 0.95))]
@@ -96,7 +168,7 @@ def bench_incremental_vs_refresh(c: PgCluster) -> None:
     upd_speedup = refresh_ms / dp_p50 if dp_p50 > 0 else 0.0
     print(
         f"  -> read (server Execution Time): native={live_ms:.2f}ms vs st={st_read_ms:.3f}ms ({read_speedup:.0f}x)\n"
-        f"  -> update (end-to-end): REFRESH MV={refresh_ms:.2f}ms vs dp p50={dp_p50:.2f}ms p95={dp_p95:.2f}ms ({upd_speedup:.1f}x, 0 diffs)"
+        f"  -> update (end-to-end, persistent psql): REFRESH MV={refresh_ms:.2f}ms vs dp p50={dp_p50:.2f}ms p95={dp_p95:.2f}ms ({upd_speedup:.1f}x, 0 diffs)"
     )
 
 
@@ -160,7 +232,10 @@ def bench_huge_single_tx(c: PgCluster) -> None:
     c.assert_equal("public.b_join", join_sql, "huge-tx join")
     c.assert_equal("public.b_agg", agg_sql, "huge-tx agg")
     peak = max(c.peak_rss_mb().values())
-    print(f"  -> {BIG_TX_ROWS} rows INSERT: {dt:.2f}s (0 diffs, peak worker RSS {peak:.0f} MB)")
+    live = max(c.current_rss_mb().values())
+    print(
+        f"  -> {BIG_TX_ROWS} rows INSERT: {dt:.2f}s (0 diffs, peak VmHWM {peak:.0f} MB, live VmRSS {live:.0f} MB)"
+    )
 
     t1 = time.monotonic()
     c.sql("UPDATE public.b_fact SET v = v + 1, k = ((k + 1) % 100) + 1 WHERE id % 2 = 0")

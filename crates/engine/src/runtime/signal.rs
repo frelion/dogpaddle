@@ -66,3 +66,19 @@ where
 {
     Ok(thread::Builder::new().name(name.to_string()).spawn(f)?)
 }
+
+/// Ask glibc to release free arena pages back to the OS after a large bulk step.
+#[cfg(all(unix, target_env = "gnu"))]
+pub(super) fn trim_heap_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
+    unsafe {
+        // Return value is advisory (1 if pages were released, 0 otherwise).
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(unix, target_env = "gnu")))]
+pub(super) fn trim_heap_memory() {}

@@ -96,22 +96,49 @@ fn send_output_stream(
     snapshot: SpineSnapshot<OrdZSet<DbspRow>>,
     mode: OutputChunkMode,
     evt_tx: &Sender<EngineEvent>,
-) -> bool {
+) -> (bool, usize) {
     let mut chunk: Vec<(Row, i64)> = Vec::new();
+    let mut emitted = 0usize;
     for (row, (), w) in snapshot.iter().filter(|(_, (), w)| *w != 0) {
         let inner = row.into_inner();
         if mode.should_flush(&chunk, &inner) {
             let batch = std::mem::take(&mut chunk);
+            emitted += batch.len();
             if evt_tx.send(EngineEvent::DeltaChunk(batch)).is_err() {
-                return false;
+                return (false, emitted);
             }
         }
         chunk.push((inner, w));
     }
-    if !chunk.is_empty() && evt_tx.send(EngineEvent::DeltaChunk(chunk)).is_err() {
+    if !chunk.is_empty() {
+        emitted += chunk.len();
+        if evt_tx.send(EngineEvent::DeltaChunk(chunk)).is_err() {
+            return (false, emitted);
+        }
+    }
+    (evt_tx.send(EngineEvent::StepDone).is_ok(), emitted)
+}
+
+fn run_commit_stream(
+    dbsp_handle: &mut dbsp::DBSPHandle,
+    handles: &crate::compiler::DynamicCircuitHandles,
+    chunk_mode: OutputChunkMode,
+    evt_tx: &Sender<EngineEvent>,
+    always_trim: bool,
+) -> bool {
+    if let Err(err) = dbsp_handle.transaction() {
+        return evt_tx
+            .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
+            .is_ok();
+    }
+    let (ok, emitted) = send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx);
+    if !ok {
         return false;
     }
-    evt_tx.send(EngineEvent::StepDone).is_ok()
+    if always_trim || emitted >= OUTPUT_CHUNK_ROWS {
+        super::signal::trim_heap_memory();
+    }
+    true
 }
 
 pub(super) fn worker_main(
@@ -176,16 +203,7 @@ pub(super) fn worker_main(
                     }
                     continue;
                 }
-                if let Err(err) = dbsp_handle.transaction() {
-                    if evt_tx
-                        .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                if !send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx) {
+                if !run_commit_stream(&mut dbsp_handle, &handles, chunk_mode, evt_tx, false) {
                     break;
                 }
             }
@@ -208,22 +226,13 @@ pub(super) fn worker_main(
                 if evt_tx.send(evt).is_err() {
                     break;
                 }
+                super::signal::trim_heap_memory();
             }
-            EngineCommand::CommitStepStream => match dbsp_handle.transaction() {
-                Ok(()) => {
-                    if !send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx) {
-                        break;
-                    }
+            EngineCommand::CommitStepStream => {
+                if !run_commit_stream(&mut dbsp_handle, &handles, chunk_mode, evt_tx, true) {
+                    break;
                 }
-                Err(err) => {
-                    if evt_tx
-                        .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            },
+            }
             EngineCommand::Checkpoint => {
                 let evt = match dbsp_handle.checkpoint().run() {
                     Ok(meta) => EngineEvent::Checkpointed(CheckpointInfo { uuid: meta.uuid }),

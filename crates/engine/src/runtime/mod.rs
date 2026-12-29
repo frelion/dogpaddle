@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use worker::{EngineCommand, EngineEvent, panic_payload_to_string, worker_main};
 
-const DEFAULT_CHANNEL_CAPACITY: usize = 64;
+const CMD_CHANNEL_CAPACITY: usize = 8;
+const EVT_CHANNEL_CAPACITY: usize = 2;
 
 /// Errors returned when spawning or communicating with the isolated DBSP worker.
 #[derive(Debug, Error)]
@@ -44,8 +45,8 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn spawn(config: EngineLaunchConfig) -> Result<Self, EngineError> {
-        let (cmd_tx, cmd_rx) = bounded(DEFAULT_CHANNEL_CAPACITY);
-        let (evt_tx, evt_rx) = bounded(DEFAULT_CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = bounded(CMD_CHANNEL_CAPACITY);
+        let (evt_tx, evt_rx) = bounded(EVT_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = bounded(1);
 
         let join_handle = signal::spawn_with_signals_blocked("dogpaddle-dbsp", move || {
