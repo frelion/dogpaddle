@@ -216,7 +216,7 @@ fn pool_workers_fixed_size_and_bootstrap_throttled() {
         pool_size: 2,
         max_bootstrap_workers: 2,
     };
-    reconcile_once(&mut deps);
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
     assert!(workers.decoder);
     assert_eq!(workers.pools, HashSet::from([0, 1]));
@@ -259,7 +259,7 @@ fn bootstrap_waits_for_shared_slot_before_spawning() {
         pool_size: 2,
         max_bootstrap_workers: 2,
     };
-    reconcile_once(&mut deps);
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
     assert!(workers.decoder);
     assert_eq!(workers.pools, HashSet::from([0, 1]));
@@ -279,7 +279,7 @@ fn bootstrap_waits_for_shared_slot_before_spawning() {
         pool_size: 2,
         max_bootstrap_workers: 2,
     };
-    reconcile_once(&mut deps);
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
     assert_eq!(workers.bootstraps.len(), 2);
 }
@@ -315,7 +315,7 @@ fn drop_last_view_cleans_pool_decoder_slot_pub_and_journal() {
         pool_size: 2,
         max_bootstrap_workers: 2,
     };
-    reconcile_once(&mut deps);
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
     assert!(!workers.decoder);
     assert!(workers.pools.is_empty());
@@ -360,7 +360,7 @@ fn wal_lag_fuse_stops_decoder_pools_and_bootstraps() {
         pool_size: 2,
         max_bootstrap_workers: 2,
     };
-    reconcile_once(&mut deps);
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
     assert!(!workers.decoder);
     assert!(workers.pools.is_empty());
@@ -369,3 +369,104 @@ fn wal_lag_fuse_stops_decoder_pools_and_bootstraps() {
     assert!(cat.events.borrow().iter().any(|e| e.starts_with("status:1:error:")));
     assert!(cat.events.borrow().iter().any(|e| e.starts_with("status:2:error:")));
 }
+
+#[test]
+fn resync_backoff_delays_retries_and_trips_error_after_five_failures() {
+    let cat = FakeCatalog {
+        entries: vec![entry(1, ViewStatus::Resyncing, None, &["orders"])],
+        shared_slot_exists: Some(Lsn(100)),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers::default();
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+    let mut backoff = ResyncBackoffState::default();
+    let t0 = Instant::now();
+
+    let tick = |workers: &mut FakeWorkers, backoff: &mut ResyncBackoffState, offset_ms: u64| {
+        let mut deps = SupervisorDeps {
+            catalog: &cat,
+            workers,
+            slots: &slots,
+            publications: &pubs,
+            journal: &journal,
+            state_store: &store,
+            observer: &obs,
+            max_slot_lag_bytes: None,
+            max_journal_bytes: 64 * 1024 * 1024,
+            pool_size: 2,
+            max_bootstrap_workers: 2,
+        };
+        reconcile_once_at(&mut deps, backoff, t0 + Duration::from_millis(offset_ms));
+    };
+
+    // Delays after attempts 1..=5 are 1s, 2s, 4s, 8s, 16s -> spawn times 0, 1, 3, 7, 15s; exhausts at 31s.
+    let mut spawns = Vec::new();
+    for &ms in &[0, 500, 1_000, 2_900, 3_000, 6_900, 7_000, 14_900, 15_000, 30_900] {
+        tick(&mut workers, &mut backoff, ms);
+        if workers.bootstraps.remove(&1) {
+            spawns.push(ms);
+        }
+    }
+    assert_eq!(spawns, vec![0, 1_000, 3_000, 7_000, 15_000]);
+    assert!(cat.events.borrow().is_empty());
+
+    tick(&mut workers, &mut backoff, 31_000);
+    assert!(workers.bootstraps.is_empty());
+    assert!(
+        cat.events
+            .borrow()
+            .iter()
+            .any(|e| e.starts_with("status:1:error:automatic resync failed after 5"))
+    );
+}
+
+#[test]
+fn manual_refresh_resets_resync_backoff_immediately() {
+    let mut cat = FakeCatalog {
+        entries: vec![entry(1, ViewStatus::Resyncing, None, &["orders"])],
+        shared_slot_exists: Some(Lsn(100)),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers::default();
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+    let mut backoff = ResyncBackoffState::default();
+    let t0 = Instant::now();
+
+    let run = |cat: &FakeCatalog, workers: &mut FakeWorkers, backoff: &mut ResyncBackoffState, ms: u64| {
+        let mut deps = SupervisorDeps {
+            catalog: cat,
+            workers,
+            slots: &slots,
+            publications: &pubs,
+            journal: &journal,
+            state_store: &store,
+            observer: &obs,
+            max_slot_lag_bytes: None,
+            max_journal_bytes: 64 * 1024 * 1024,
+            pool_size: 2,
+            max_bootstrap_workers: 2,
+        };
+        reconcile_once_at(&mut deps, backoff, t0 + Duration::from_millis(ms));
+    };
+
+    run(&cat, &mut workers, &mut backoff, 0);
+    assert!(workers.bootstraps.remove(&1));
+
+    // Still inside 1s cooldown: resync must NOT spawn.
+    run(&cat, &mut workers, &mut backoff, 200);
+    assert!(!workers.bootstraps.contains(&1));
+
+    // Manual refresh clears backoff and spawns immediately.
+    cat.entries = vec![entry(1, ViewStatus::RefreshRequested, None, &["orders"])];
+    run(&cat, &mut workers, &mut backoff, 250);
+    assert!(workers.bootstraps.contains(&1));
+}
+

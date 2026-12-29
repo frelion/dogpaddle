@@ -5,7 +5,8 @@
 //! - Bounded one-shot Bootstrap Workers (`0..max_bootstrap_workers`) for cold-start/resync.
 //! - Kafka-style rolling local Journal GC (zero slow-view eviction logic).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::ports::{
     JournalAdmin, PublicationAdmin, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME, SlotAdmin,
@@ -13,6 +14,68 @@ use crate::ports::{
 };
 
 use super::Lsn;
+
+const MAX_RESYNC_ATTEMPTS: u32 = 5;
+const BASE_BACKOFF_SECS: u64 = 1;
+const MAX_BACKOFF_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Copy)]
+struct BackoffEntry {
+    attempts: u32,
+    next_allowed_at: Instant,
+}
+
+enum BackoffDecision {
+    SpawnNow,
+    CoolingDown,
+    Exhausted(u32),
+}
+
+/// Per-view exponential backoff tracker preventing bootstrap/resync retry storms.
+#[derive(Debug, Default)]
+pub struct ResyncBackoffState {
+    entries: HashMap<i64, BackoffEntry>,
+}
+
+impl ResyncBackoffState {
+    pub fn clear(&mut self, view_id: i64) {
+        self.entries.remove(&view_id);
+    }
+
+    pub fn prune(&mut self, active_ids: &HashSet<i64>) {
+        self.entries.retain(|id, _| active_ids.contains(id));
+    }
+
+    fn delay_for(attempts: u32) -> Duration {
+        let shift = attempts.saturating_sub(1).min(5);
+        let secs = BASE_BACKOFF_SECS
+            .saturating_mul(1u64 << shift)
+            .min(MAX_BACKOFF_SECS);
+        Duration::from_secs(secs)
+    }
+
+    fn evaluate_spawn(&mut self, view_id: i64, now: Instant) -> BackoffDecision {
+        let Some(entry) = self.entries.get_mut(&view_id) else {
+            self.entries.insert(
+                view_id,
+                BackoffEntry {
+                    attempts: 1,
+                    next_allowed_at: now + Self::delay_for(1),
+                },
+            );
+            return BackoffDecision::SpawnNow;
+        };
+        if now < entry.next_allowed_at {
+            return BackoffDecision::CoolingDown;
+        }
+        if entry.attempts >= MAX_RESYNC_ATTEMPTS {
+            return BackoffDecision::Exhausted(entry.attempts);
+        }
+        entry.attempts += 1;
+        entry.next_allowed_at = now + Self::delay_for(entry.attempts);
+        BackoffDecision::SpawnNow
+    }
+}
 
 /// Observer hooks decoupling supervisor decisions from PG logging.
 pub trait SupervisorObserver {
@@ -160,12 +223,15 @@ fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
 }
 
 /// Reconcile a single view's one-shot bootstrap/drop lifecycle. Returns `true` if the view remains.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_view_entry<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
     entry: &crate::ports::ViewScheduleEntry,
     slot_fuse_tripped: bool,
     shared_slot_ready: bool,
     bootstrap_cap: usize,
+    backoff: &mut ResyncBackoffState,
+    now: Instant,
 ) -> bool
 where
     C: SupervisorCatalog,
@@ -178,6 +244,7 @@ where
 {
     match entry.status {
         ViewStatus::Dropping => {
+            backoff.clear(entry.view_id);
             deps.workers.terminate_bootstrap(entry.view_id);
             deps.state_store.remove_dir(entry.view_id);
             match deps.catalog.finalize_drop_view_sql(entry) {
@@ -197,6 +264,7 @@ where
         }
         ViewStatus::RefreshRequested => {
             if !slot_fuse_tripped {
+                backoff.clear(entry.view_id);
                 deps.workers.terminate_bootstrap(entry.view_id);
                 deps.state_store.remove_dir(entry.view_id);
                 let _ = deps.catalog.clear_checkpoint_for_resync(entry.view_id);
@@ -207,17 +275,44 @@ where
             true
         }
         ViewStatus::Initializing | ViewStatus::Resyncing => {
-            if !slot_fuse_tripped
+            let can_spawn = !slot_fuse_tripped
                 && shared_slot_ready
                 && !deps.workers.is_bootstrap_running(entry.view_id)
-                && deps.workers.running_bootstrap_count() < bootstrap_cap
-            {
-                deps.workers.spawn_bootstrap(entry);
+                && deps.workers.running_bootstrap_count() < bootstrap_cap;
+            if !can_spawn {
+                return true;
+            }
+            match backoff.evaluate_spawn(entry.view_id, now) {
+                BackoffDecision::SpawnNow => deps.workers.spawn_bootstrap(entry),
+                BackoffDecision::CoolingDown => {}
+                BackoffDecision::Exhausted(attempts) => {
+                    let reason = format!(
+                        "automatic resync failed after {attempts} consecutive attempts; circuit-broken to prevent retry storm (run dogpaddle.refresh_streaming_table to retry)"
+                    );
+                    deps.observer
+                        .warn(&format!("dogpaddle[view={}]: {reason}", entry.view_name));
+                    let res = deps.catalog.set_view_status(
+                        entry.view_id,
+                        ViewStatus::Error,
+                        Some(&reason),
+                    );
+                    if let Err(err) = res {
+                        deps.observer.warn(&format!(
+                            "dogpaddle[view={}]: failed to mark retry-exhausted view error: {err}",
+                            entry.view_name
+                        ));
+                    }
+                    backoff.clear(entry.view_id);
+                }
             }
             true
         }
-        ViewStatus::Active => true,
+        ViewStatus::Active => {
+            backoff.clear(entry.view_id);
+            true
+        }
         ViewStatus::Invalid | ViewStatus::Error => {
+            backoff.clear(entry.view_id);
             if deps.workers.is_bootstrap_running(entry.view_id) {
                 deps.observer.log(&format!(
                     "dogpaddle: stopping bootstrap worker for {} streaming table '{}'",
@@ -277,8 +372,26 @@ fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
 }
 
 /// Run a single deterministic Supervisor reconciliation pass.
-pub fn reconcile_once<C, H, A, P, J, S, O>(deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>)
-where
+pub fn reconcile_once<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    backoff: &mut ResyncBackoffState,
+) where
+    C: SupervisorCatalog,
+    H: WorkerHost,
+    A: SlotAdmin,
+    P: PublicationAdmin,
+    J: JournalAdmin,
+    S: StateStore,
+    O: SupervisorObserver,
+{
+    reconcile_once_at(deps, backoff, Instant::now());
+}
+
+fn reconcile_once_at<C, H, A, P, J, S, O>(
+    deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    backoff: &mut ResyncBackoffState,
+    now: Instant,
+) where
     C: SupervisorCatalog,
     H: WorkerHost,
     A: SlotAdmin,
@@ -297,6 +410,7 @@ where
     };
 
     let active_ids: HashSet<i64> = entries.iter().map(|e| e.view_id).collect();
+    backoff.prune(&active_ids);
     for stale_id in deps.workers.stale_bootstrap_ids(&active_ids) {
         deps.workers.terminate_bootstrap(stale_id);
     }
@@ -322,6 +436,8 @@ where
                 slot_fuse_tripped,
                 shared_slot_ready,
                 bootstrap_cap,
+                backoff,
+                now,
             )
         })
         .count();

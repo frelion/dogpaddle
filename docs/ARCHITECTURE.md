@@ -74,6 +74,8 @@ flowchart LR
 - **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
 - **单视图两阶段 Checkpoint 与错峰调度**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP；即使目录提交失败，旧 CP 仍完好无损。各视图挂载时按 `view_id` 确定性相位偏移（`tx` 与时间双维度）错开初始 Checkpoint 时机，避免多视图同毫秒齐刷刷写盘。
 - **Pool Worker 公平调度与自适应微批**：同分片多视图按 `vruntime_us` 最小优先调度（空闲视图对齐 `min_vruntime`），单步耗时超 `50ms` 自动减半 `read_after` 批上限（最低 `1 tx`），低于 `15ms` 倍增恢复，防止重视图饿死同组轻量视图。
+- **Pool Worker 内存主动回收与 OOM 前自保**：每 2s 采样 `/proc/self/statm` 对比 `dogpaddle.max_memory_mb`；达 **90%** 软红线主动触发脏视图 Checkpoint 并调用 `malloc_trim(0)` 归还堆页；回收后仍达 **120%** 硬红线时定向熔断当前分片最重视图（置 `status='error'` 并卸载释放 DBSP 状态），保住 PG 主进程与其他视图。
+- **Supervisor 重同步指数退避止损**：对持续失败的 `initializing` / `resyncing` 视图按 `1s → 2s → 4s → 8s → 16s → 30s` 指数退避；连续失败 **5 次** 自动置 `status='error'` 防止死循环扫表雪崩，恢复 `active` 或手动 `refresh_streaming_table()` 立即清零重置。
 - **运行态观测与同步屏障（零新表、零新公开 GUC、零额外写事务）**：
   - `dogpaddle.status()` 输出全局 16 列快照（Supervisor/Decoder PID、存活 Pool Worker 数、进程 RSS 总量 vs 内存预算、本地日志字节 vs 磁盘预算、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；
   - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；

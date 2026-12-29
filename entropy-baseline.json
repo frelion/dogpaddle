@@ -7,7 +7,7 @@
   "zero_test_single_impl_traits": 0,
   "test_harness_violations": 0,
   "propagation_cost_pct": 25.76,
-  "rust_clone_pct": 10.71,
+  "rust_clone_pct": 10.68,
   "py_clone_pct": 1.68,
   "pub_trait_count": 19,
   "public_guc_count": 5,

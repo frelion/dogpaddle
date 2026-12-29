@@ -860,3 +860,173 @@ fn fair_scheduler_prevents_heavy_view_from_starving_light_sibling() {
         "expected light view 2 to finish before heavy view 1, got order: {deltas:?}"
     );
 }
+
+struct RssObserver {
+    rss_seq: RefCell<VecDeque<u64>>,
+    trims: Cell<u32>,
+    cfg: SessionConfig,
+    trace: Rc<RefCell<Trace>>,
+}
+
+impl SessionObserver for RssObserver {
+    fn should_shutdown(&self) -> bool {
+        false
+    }
+    fn poll_signals(&self) {}
+    fn config(&self) -> SessionConfig {
+        self.cfg
+    }
+    fn process_rss_bytes(&self) -> Option<u64> {
+        self.rss_seq.borrow_mut().pop_front()
+    }
+    fn trim_heap(&self) {
+        self.trims.set(self.trims.get() + 1);
+    }
+    fn log(&self, msg: &str) {
+        self.trace.borrow_mut().logs.push(msg.to_string());
+    }
+    fn warn(&self, msg: &str) {
+        self.trace.borrow_mut().logs.push(msg.to_string());
+    }
+}
+
+fn make_mounted_view(
+    view_id: i64,
+    applied: u64,
+    cp: u64,
+    vruntime_us: u64,
+    trace: &Rc<RefCell<Trace>>,
+    next_cp: &Rc<RefCell<u128>>,
+) -> MountedView<FakeEngine, FakeJournalReader> {
+    let view = sample_view(
+        view_id,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(applied)),
+        Some(Lsn(cp)),
+        Some(Uuid::from_u128(view_id as u128)),
+    );
+    MountedView {
+        view,
+        engine: FakeEngine {
+            trace: trace.clone(),
+            next_cp: next_cp.clone(),
+        },
+        reader: FakeJournalReader {
+            reads: Rc::new(RefCell::new(VecDeque::new())),
+        },
+        watermark: LsnWatermark::from_persisted(Lsn(cp), Lsn(applied)).unwrap(),
+        cursor_lsn: Lsn(applied),
+        mounted_cp_uuid: Uuid::from_u128(view_id as u128),
+        view_rel_ids: HashSet::from([REL_A]),
+        relations: HashMap::new(),
+        tx_since_checkpoint: 0,
+        last_checkpoint_at: Instant::now(),
+        pending_empty_lsn: None,
+        skipped_empty_batches: 0,
+        last_applied_flush_at: Instant::now(),
+        staged_chunk_tx: None,
+        vruntime_us,
+        adaptive_batch_txs: 64,
+    }
+}
+
+#[test]
+fn memory_guard_soft_reclaims_via_checkpoint_and_trim() {
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let next_cp = Rc::new(RefCell::new(10));
+    let limit = 100 * 1024 * 1024;
+    let mut cfg = default_cfg(2000);
+    cfg.max_rss_bytes = Some(limit);
+
+    let obs = RssObserver {
+        rss_seq: RefCell::new(VecDeque::from([
+            limit * 95 / 100, // triggers soft checkpoint + trim
+            limit * 80 / 100, // dropped well below 120% hard line
+        ])),
+        trims: Cell::new(0),
+        cfg,
+        trace: trace.clone(),
+    };
+    let deps = PoolWorkerDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: next_cp.clone(),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::new()),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &obs,
+    };
+
+    let mut mounted = BTreeMap::new();
+    mounted.insert(1, make_mounted_view(1, 200, 100, 1_000, &trace, &next_cp));
+    step::enforce_memory_budget(&deps, cfg, &mut mounted);
+
+    assert_eq!(obs.trims.get(), 1);
+    assert_eq!(trace.borrow().checkpoints.len(), 1);
+    assert!(trace.borrow().statuses.is_empty());
+    assert!(mounted.contains_key(&1));
+}
+
+#[test]
+fn memory_guard_hard_circuit_breaks_heaviest_view_at_120_pct() {
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let next_cp = Rc::new(RefCell::new(20));
+    let limit = 100 * 1024 * 1024;
+    let mut cfg = default_cfg(2000);
+    cfg.max_rss_bytes = Some(limit);
+
+    let obs = RssObserver {
+        rss_seq: RefCell::new(VecDeque::from([
+            limit * 130 / 100, // above soft line
+            limit * 125 / 100, // still above 120% hard line after trim
+        ])),
+        trims: Cell::new(0),
+        cfg,
+        trace: trace.clone(),
+    };
+    let deps = PoolWorkerDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: next_cp.clone(),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::new()),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &obs,
+    };
+
+    let mut mounted = BTreeMap::new();
+    mounted.insert(1, make_mounted_view(1, 200, 100, 90_000, &trace, &next_cp));
+    mounted.insert(2, make_mounted_view(2, 200, 200, 5_000, &trace, &next_cp));
+    step::enforce_memory_budget(&deps, cfg, &mut mounted);
+
+    assert_eq!(obs.trims.get(), 2);
+    assert!(!mounted.contains_key(&1));
+    assert!(mounted.contains_key(&2));
+    assert_eq!(trace.borrow().statuses, vec![(1, ViewStatus::Error)]);
+}
+

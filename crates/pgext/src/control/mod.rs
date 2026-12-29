@@ -44,6 +44,14 @@ impl SessionObserver for PgSessionObserver {
         shmem::update_bootstrap_progress(view_id, phase, rows_done);
     }
 
+    fn process_rss_bytes(&self) -> Option<u64> {
+        crate::kernel::process_rss_bytes()
+    }
+
+    fn trim_heap(&self) {
+        crate::kernel::trim_heap();
+    }
+
     fn log(&self, msg: &str) {
         pgrx::log!("{msg}");
     }

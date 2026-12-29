@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use dogpaddle_core::ports::{ViewScheduleEntry, WorkerHost};
-use dogpaddle_core::protocol::{SupervisorDeps, SupervisorObserver, reconcile_once};
+use dogpaddle_core::protocol::{
+    ResyncBackoffState, SupervisorDeps, SupervisorObserver, reconcile_once,
+};
 use pgrx::bgworkers::{
     BackgroundWorker, BackgroundWorkerBuilder, BackgroundWorkerStatus, DynamicBackgroundWorker,
     SignalWakeFlags,
@@ -233,6 +235,7 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
     let mut host = PgWorkerHost::default();
     let catalog = PgCatalogRepo;
     let observer = PgSupervisorObserver;
+    let mut backoff = ResyncBackoffState::default();
     let mut last_epoch = shmem::catalog_epoch();
 
     while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
@@ -279,7 +282,7 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 pool_size: configured_worker_pool_size(),
                 max_bootstrap_workers: configured_max_bootstrap_workers(),
             };
-            reconcile_once(&mut deps);
+            reconcile_once(&mut deps, &mut backoff);
         }
     }
 

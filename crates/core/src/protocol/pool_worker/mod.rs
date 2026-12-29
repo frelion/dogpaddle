@@ -43,6 +43,10 @@ pub trait SessionObserver {
         0
     }
     fn on_bootstrap_progress(&self, _view_id: i64, _phase: &str, _rows_done: u64) {}
+    fn process_rss_bytes(&self) -> Option<u64> {
+        None
+    }
+    fn trim_heap(&self) {}
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
 }
@@ -152,8 +156,10 @@ where
 {
     let mut mounted: BTreeMap<i64, MountedView<C::Engine, J::Reader>> = BTreeMap::new();
     let mut last_reconcile = Instant::now() - Duration::from_secs(10);
+    let mut last_mem_check = Instant::now();
     let mut last_epoch: Option<u64> = None;
     let fallback_reconcile_interval = Duration::from_secs(2);
+    const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
     loop {
         if deps.observer.should_shutdown() {
@@ -172,6 +178,11 @@ where
             reconcile_shard(shard_id, pool_size, deps, cfg, &mut mounted);
             last_epoch = Some(current_epoch);
             last_reconcile = Instant::now();
+        }
+
+        if last_mem_check.elapsed() >= MEMORY_CHECK_INTERVAL {
+            step::enforce_memory_budget(deps, cfg, &mut mounted);
+            last_mem_check = Instant::now();
         }
 
         if dispatch_one_fair_step(deps, cfg, &mut mounted) {
