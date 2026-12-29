@@ -83,6 +83,48 @@ pub(super) struct MountedView<E: ComputeEngine, R: JournalReader> {
     pub(super) last_applied_flush_at: Instant,
     /// Active committed multi-chunk tx currently staged into DBSP: `(commit_lsn, pushed_any)`.
     pub(super) staged_chunk_tx: Option<(Lsn, bool)>,
+    /// Accumulated execution time (us) used by CFS-style fair scheduling within a shard.
+    pub(super) vruntime_us: u64,
+    /// Per-view adaptive `read_after` transaction cap to slice heavy views on shared shards.
+    pub(super) adaptive_batch_txs: usize,
+}
+
+const SLOW_STEP_US: u64 = 50_000;
+const FAST_STEP_US: u64 = 15_000;
+const VRUNTIME_NORM_THRESHOLD: u64 = 1_000_000_000;
+
+/// Deterministic low-discrepancy phase slot in `0..256` derived from `view_id`.
+pub(super) fn checkpoint_phase_slot(view_id: i64) -> u64 {
+    ((view_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56
+}
+
+/// Initial tx counter offset in `[0, interval_tx / 2)` to stagger sibling view checkpoints.
+pub(super) fn initial_checkpoint_tx_offset(view_id: i64, interval_tx: u64) -> u64 {
+    if interval_tx < 16 {
+        return 0;
+    }
+    (checkpoint_phase_slot(view_id) * (interval_tx / 2)) / 256
+}
+
+/// Initial elapsed-time offset in `[0, interval_sec / 2)` to stagger time-based checkpoints.
+pub(super) fn initial_checkpoint_time_offset(view_id: i64, interval_sec: u64) -> Duration {
+    if interval_sec < 10 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs((checkpoint_phase_slot(view_id) * (interval_sec / 2)) / 256)
+}
+
+/// AIMD-like batch cap adjustment: halve on slow steps (>50ms), double on fast steps (<15ms).
+pub(super) fn next_adaptive_batch(current: usize, elapsed_us: u64, max_batch: usize) -> usize {
+    let max_b = max_batch.max(1);
+    let cur = current.clamp(1, max_b);
+    if elapsed_us > SLOW_STEP_US {
+        (cur / 2).max(1)
+    } else if elapsed_us < FAST_STEP_US {
+        cur.saturating_mul(2).min(max_b)
+    } else {
+        cur
+    }
 }
 
 mod step;
@@ -132,47 +174,7 @@ where
             last_reconcile = Instant::now();
         }
 
-        let mut progressed_any = false;
-        let mut to_unmount: Vec<i64> = Vec::new();
-
-        for (&view_id, mv) in mounted.iter_mut() {
-            match step_mounted_view(mv, deps.catalog, deps.sink, deps.observer, cfg) {
-                Ok(StepResult::Progressed) => progressed_any = true,
-                Ok(StepResult::Idle) => {}
-                Ok(StepResult::NeedsResync) => {
-                    let _ = deps.catalog.clear_checkpoint_for_resync(view_id);
-                    to_unmount.push(view_id);
-                }
-                Ok(StepResult::Invalidated(reason)) => {
-                    deps.observer.warn(&format!(
-                        "dogpaddle[view={}]: schema drift detected, marking invalid: {reason}",
-                        mv.view.view_name
-                    ));
-                    let _ = deps
-                        .catalog
-                        .set_view_status(view_id, ViewStatus::Invalid, Some(&reason));
-                    to_unmount.push(view_id);
-                }
-                Err(err) => {
-                    deps.observer.warn(&format!(
-                        "dogpaddle[view={}]: fatal view error (marking status='error'): {err}",
-                        mv.view.view_name
-                    ));
-                    let _ = deps
-                        .catalog
-                        .set_view_status(view_id, ViewStatus::Error, Some(&err));
-                    to_unmount.push(view_id);
-                }
-            }
-        }
-
-        for id in to_unmount {
-            if let Some(mv) = mounted.remove(&id) {
-                mv.engine.shutdown();
-            }
-        }
-
-        if progressed_any {
+        if dispatch_one_fair_step(deps, cfg, &mut mounted) {
             continue;
         }
 
@@ -191,6 +193,92 @@ where
             return Ok(());
         }
     }
+}
+
+fn dispatch_one_fair_step<C, J, K, D, O>(
+    deps: &PoolWorkerDeps<'_, C, J, K, D, O>,
+    cfg: SessionConfig,
+    mounted: &mut BTreeMap<i64, MountedView<C::Engine, J::Reader>>,
+) -> bool
+where
+    C: ComputeEngineFactory,
+    J: JournalReaderFactory,
+    K: ViewCatalog,
+    D: DeltaSink,
+    O: SessionObserver,
+{
+    let min_vruntime = mounted.values().map(|m| m.vruntime_us).min().unwrap_or(0);
+    if min_vruntime > VRUNTIME_NORM_THRESHOLD {
+        for m in mounted.values_mut() {
+            m.vruntime_us = m.vruntime_us.saturating_sub(min_vruntime);
+        }
+    }
+    let min_vruntime = if min_vruntime > VRUNTIME_NORM_THRESHOLD {
+        0
+    } else {
+        min_vruntime
+    };
+
+    let mut order: Vec<(u64, i64)> = mounted.iter().map(|(&id, m)| (m.vruntime_us, id)).collect();
+    order.sort_unstable();
+    let shared_shard = mounted.len() > 1;
+
+    for (_, view_id) in order {
+        let Some(mv) = mounted.get_mut(&view_id) else {
+            continue;
+        };
+        if !shared_shard {
+            mv.adaptive_batch_txs = cfg.max_batch_txs.max(1);
+        }
+        let t0 = Instant::now();
+        let outcome = step_mounted_view(mv, deps.catalog, deps.sink, deps.observer, cfg);
+        let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+        let unmount = match outcome {
+            Ok(StepResult::Progressed) => {
+                mv.vruntime_us = mv.vruntime_us.saturating_add(elapsed_us);
+                if shared_shard {
+                    mv.adaptive_batch_txs =
+                        next_adaptive_batch(mv.adaptive_batch_txs, elapsed_us, cfg.max_batch_txs);
+                }
+                return true;
+            }
+            Ok(StepResult::Idle) => {
+                mv.vruntime_us = mv.vruntime_us.max(min_vruntime);
+                false
+            }
+            Ok(StepResult::NeedsResync) => {
+                let _ = deps.catalog.clear_checkpoint_for_resync(view_id);
+                true
+            }
+            Ok(StepResult::Invalidated(reason)) => {
+                deps.observer.warn(&format!(
+                    "dogpaddle[view={}]: schema drift detected, marking invalid: {reason}",
+                    mv.view.view_name
+                ));
+                let _ = deps
+                    .catalog
+                    .set_view_status(view_id, ViewStatus::Invalid, Some(&reason));
+                true
+            }
+            Err(err) => {
+                deps.observer.warn(&format!(
+                    "dogpaddle[view={}]: fatal view error (marking status='error'): {err}",
+                    mv.view.view_name
+                ));
+                let _ = deps
+                    .catalog
+                    .set_view_status(view_id, ViewStatus::Error, Some(&err));
+                true
+            }
+        };
+        if unmount {
+            if let Some(mv) = mounted.remove(&view_id) {
+                mv.engine.shutdown();
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn reconcile_shard<C, J, K, D, O>(
@@ -236,6 +324,7 @@ fn reconcile_shard<C, J, K, D, O>(
     let per_view_rss = cfg
         .max_rss_bytes
         .map(|total| (total / assigned_count as u64).max(64 * 1024 * 1024));
+    let base_vruntime = mounted.values().map(|m| m.vruntime_us).min().unwrap_or(0);
 
     for view in active_views {
         // Skip already-mounted views unless their catalog checkpoint was externally replaced.
@@ -248,7 +337,7 @@ fn reconcile_shard<C, J, K, D, O>(
             old.engine.shutdown();
         }
 
-        match try_warm_mount(&view, deps, cfg, per_view_rss) {
+        match try_warm_mount(&view, deps, cfg, per_view_rss, base_vruntime) {
             Ok(mv) => {
                 mounted.insert(view.view_id, mv);
             }
@@ -268,6 +357,7 @@ fn try_warm_mount<C, J, K, D, O>(
     deps: &PoolWorkerDeps<'_, C, J, K, D, O>,
     cfg: SessionConfig,
     per_view_max_rss: Option<u64>,
+    base_vruntime: u64,
 ) -> Result<MountedView<C::Engine, J::Reader>, String>
 where
     C: ComputeEngineFactory,
@@ -323,6 +413,12 @@ where
     ));
 
     let view_rel_ids = view.plan.sources.iter().map(|s| s.relid).collect();
+    let last_checkpoint_at = Instant::now()
+        .checked_sub(initial_checkpoint_time_offset(
+            view.view_id,
+            cfg.checkpoint_interval_sec,
+        ))
+        .unwrap_or_else(Instant::now);
     Ok(MountedView {
         view: view.clone(),
         engine,
@@ -332,12 +428,14 @@ where
         mounted_cp_uuid: checkpoint_uuid,
         view_rel_ids,
         relations: HashMap::new(),
-        tx_since_checkpoint: 0,
-        last_checkpoint_at: Instant::now(),
+        tx_since_checkpoint: initial_checkpoint_tx_offset(view.view_id, cfg.checkpoint_interval_tx),
+        last_checkpoint_at,
         pending_empty_lsn: None,
         skipped_empty_batches: 0,
         last_applied_flush_at: Instant::now(),
         staged_chunk_tx: None,
+        vruntime_us: base_vruntime,
+        adaptive_batch_txs: cfg.max_batch_txs.max(1),
     })
 }
 

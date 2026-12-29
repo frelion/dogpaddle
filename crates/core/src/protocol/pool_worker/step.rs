@@ -235,7 +235,7 @@ where
     D: DeltaSink,
     O: SessionObserver,
 {
-    let max_batch = cfg.max_batch_txs.max(1);
+    let max_batch = mv.adaptive_batch_txs.clamp(1, cfg.max_batch_txs.max(1));
     let (header_rels, txs) = match mv.reader.read_after(mv.cursor_lsn, max_batch)? {
         JournalRead::Trimmed { earliest_lsn } => {
             observer.log(&format!(

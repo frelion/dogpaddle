@@ -72,7 +72,8 @@ flowchart LR
   - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
   - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_disk_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
 - **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
-- **单视图两阶段 Checkpoint**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP。即使目录提交失败，旧 CP 仍完好无损。
+- **单视图两阶段 Checkpoint 与错峰调度**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP；即使目录提交失败，旧 CP 仍完好无损。各视图挂载时按 `view_id` 确定性相位偏移（`tx` 与时间双维度）错开初始 Checkpoint 时机，避免多视图同毫秒齐刷刷写盘。
+- **Pool Worker 公平调度与自适应微批**：同分片多视图按 `vruntime_us` 最小优先调度（空闲视图对齐 `min_vruntime`），单步耗时超 `50ms` 自动减半 `read_after` 批上限（最低 `1 tx`），低于 `15ms` 倍增恢复，防止重视图饿死同组轻量视图。
 - **运行态观测与同步屏障（零新表、零新公开 GUC、零额外写事务）**：
   - `dogpaddle.status()` 输出全局 16 列快照（Supervisor/Decoder PID、存活 Pool Worker 数、进程 RSS 总量 vs 内存预算、本地日志字节 vs 磁盘预算、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；
   - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；

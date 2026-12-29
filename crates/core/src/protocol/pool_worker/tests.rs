@@ -707,4 +707,156 @@ fn pool_worker_streams_tx_chunks_into_engine_and_commits_once() {
     assert_eq!(t.sink_deltas, vec![(1, Lsn(500), 3)]);
 }
 
+#[test]
+fn checkpoint_stagger_spreads_consecutive_view_ids() {
+    use std::collections::HashSet;
 
+    let tx_offsets: HashSet<u64> = (1..=8)
+        .map(|id| initial_checkpoint_tx_offset(id, 2000))
+        .collect();
+    assert_eq!(tx_offsets.len(), 8);
+    assert!(tx_offsets.iter().all(|&o| o < 1000));
+    assert_eq!(initial_checkpoint_tx_offset(1, 5), 0);
+
+    let time_offsets: HashSet<Duration> = (1..=8)
+        .map(|id| initial_checkpoint_time_offset(id, 60))
+        .collect();
+    assert_eq!(time_offsets.len(), 8);
+    assert!(time_offsets.iter().all(|&d| d < Duration::from_secs(30)));
+    assert_eq!(initial_checkpoint_time_offset(1, 5), Duration::ZERO);
+}
+
+#[test]
+fn adaptive_batch_shrinks_on_slow_step_and_recovers_on_fast_step() {
+    assert_eq!(next_adaptive_batch(64, 60_000, 64), 32);
+    assert_eq!(next_adaptive_batch(32, 60_000, 64), 16);
+    assert_eq!(next_adaptive_batch(2, 60_000, 64), 1);
+    assert_eq!(next_adaptive_batch(1, 60_000, 64), 1);
+    assert_eq!(next_adaptive_batch(16, 30_000, 64), 16);
+    assert_eq!(next_adaptive_batch(16, 5_000, 64), 32);
+    assert_eq!(next_adaptive_batch(32, 5_000, 64), 64);
+    assert_eq!(next_adaptive_batch(64, 5_000, 64), 64);
+}
+
+#[test]
+fn fair_scheduler_prevents_heavy_view_from_starving_light_sibling() {
+    struct DelayingEngine {
+        delay: Duration,
+        trace: Rc<RefCell<Trace>>,
+    }
+    impl ComputeEngine for DelayingEngine {
+        fn step(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<Vec<(Row, i64)>, String> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            let n = mutations.len();
+            self.trace.borrow_mut().steps.push(n);
+            Ok((0..n)
+                .map(|i| (Row(vec![Value::Int64(i as i64)]), 1))
+                .collect())
+        }
+        fn push_mutations(&self, _m: Vec<(usize, SourceMutation)>) -> Result<(), String> {
+            Ok(())
+        }
+        fn commit_step(&self) -> Result<Vec<(Row, i64)>, String> {
+            Ok(vec![])
+        }
+        fn checkpoint(&self) -> Result<CheckpointInfo, String> {
+            Ok(CheckpointInfo {
+                uuid: Uuid::from_u128(99),
+            })
+        }
+        fn gc_checkpoints(&self, _keep: Uuid) -> Result<(), String> {
+            Ok(())
+        }
+        fn shutdown(self) {}
+    }
+
+    struct DelayingFactory {
+        delays: RefCell<VecDeque<Duration>>,
+        trace: Rc<RefCell<Trace>>,
+    }
+    impl ComputeEngineFactory for DelayingFactory {
+        type Engine = DelayingEngine;
+        fn spawn(&self, _cfg: EngineLaunchConfig) -> Result<DelayingEngine, String> {
+            let delay = self.delays.borrow_mut().pop_front().unwrap_or(Duration::ZERO);
+            Ok(DelayingEngine {
+                delay,
+                trace: self.trace.clone(),
+            })
+        }
+    }
+
+    let make_reads = || {
+        let mut q = VecDeque::new();
+        for i in 1..=6u64 {
+            let rels = if i == 1 {
+                vec![pgoutput_relation(REL_A, "id")]
+            } else {
+                vec![]
+            };
+            q.push_back(JournalRead::Batch {
+                relations: rels,
+                txs: vec![JournalTxRecord {
+                    commit_lsn: Lsn(100 + i * 10),
+                    rel_ids: vec![REL_A],
+                    payloads: vec![pgoutput_insert(REL_A, &i.to_string())],
+                }],
+            });
+        }
+        Rc::new(RefCell::new(q))
+    };
+
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let v1 = sample_view(
+        1,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(100)),
+        Some(Lsn(100)),
+        Some(Uuid::from_u128(1)),
+    );
+    let v2 = sample_view(
+        2,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(100)),
+        Some(Lsn(100)),
+        Some(Uuid::from_u128(2)),
+    );
+
+    let deps = PoolWorkerDeps {
+        engine_factory: &DelayingFactory {
+            delays: RefCell::new(VecDeque::from([Duration::from_millis(35), Duration::ZERO])),
+            trace: trace.clone(),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::from([make_reads(), make_reads()])),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![v1, v2]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &FakeObserver {
+            trace: trace.clone(),
+            cfg: default_cfg(100),
+            shutdown: Cell::new(false),
+        },
+    };
+
+    run_pool_worker(0, 1, &deps).unwrap();
+    let deltas = &trace.borrow().sink_deltas;
+    let v2_last = deltas.iter().rposition(|d| d.0 == 2).unwrap();
+    let v1_last = deltas.iter().rposition(|d| d.0 == 1).unwrap();
+    assert!(
+        v2_last < v1_last,
+        "expected light view 2 to finish before heavy view 1, got order: {deltas:?}"
+    );
+}
