@@ -68,18 +68,21 @@ fn join_unique_key(
     right_keys: &[Expr],
     sources: &[SourceTableSpec],
 ) -> Option<Vec<usize>> {
+    if kind == JoinKind::Full {
+        return None;
+    }
     let left_arity = node_arity(left, sources)?;
     let l_pk = node_unique_key(left, sources)?;
     let r_pk = node_unique_key(right, sources)?;
-    // N:1 (FK -> PK): left key stays unique for both INNER and LEFT JOIN.
-    if all_equated(&r_pk, right_keys) {
+    // N:1 (FK -> PK): left key stays unique for INNER and LEFT JOIN.
+    if kind != JoinKind::Right && all_equated(&r_pk, right_keys) {
         return Some(l_pk);
     }
-    // 1:N (PK -> FK): right key stays unique for INNER JOIN only.
-    if kind == JoinKind::Inner && all_equated(&l_pk, left_keys) {
+    // 1:N (PK -> FK): right key stays unique for INNER and RIGHT JOIN.
+    if kind != JoinKind::Left && all_equated(&l_pk, left_keys) {
         return Some(r_pk.into_iter().map(|c| c + left_arity).collect());
     }
-    // M:N (or 1:N LEFT JOIN): composite key is unique under NULLS NOT DISTINCT.
+    // M:N (or unmatched outer side): composite key is unique under NULLS NOT DISTINCT.
     let mut composite = l_pk;
     composite.extend(r_pk.into_iter().map(|c| c + left_arity));
     Some(composite)
@@ -152,6 +155,8 @@ pub struct SourceTableSpec {
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
 }
 
 /// Relational operator tree compiled dynamically into a DBSP circuit.
@@ -174,6 +179,8 @@ pub enum PlanNode {
         right: Box<PlanNode>,
         left_keys: Vec<Expr>,
         right_keys: Vec<Expr>,
+        #[serde(default)]
+        left_arity: usize,
         right_arity: usize,
     },
     Aggregate {
@@ -330,30 +337,39 @@ mod tests {
         };
         assert_eq!(plan_of(proj_drop).unique_key_columns(), None);
 
-        // N:1 (FK -> PK): left key alone for both INNER and LEFT JOIN
-        for kind in [JoinKind::Inner, JoinKind::Left] {
+        // N:1 (FK -> PK): left key alone for INNER and LEFT, composite for RIGHT, None for FULL
+        for (kind, expected) in [
+            (JoinKind::Inner, Some(vec![0])),
+            (JoinKind::Left, Some(vec![0])),
+            (JoinKind::Right, Some(vec![0, 3])),
+            (JoinKind::Full, None),
+        ] {
             let j = PlanNode::Join {
                 kind,
                 left: Box::new(PlanNode::Scan { source_id: 0 }),
                 right: Box::new(PlanNode::Scan { source_id: 1 }),
                 left_keys: vec![Expr::Column(1)],
                 right_keys: vec![Expr::Column(0)],
+                left_arity: 3,
                 right_arity: 2,
             };
-            assert_eq!(plan_of(j).unique_key_columns(), Some(vec![0]));
+            assert_eq!(plan_of(j).unique_key_columns(), expected);
         }
 
-        // 1:N (PK -> FK): right key shifted for INNER, composite for LEFT
+        // 1:N (PK -> FK): right key shifted for INNER and RIGHT, composite for LEFT, None for FULL
         let one_to_many = |kind| PlanNode::Join {
             kind,
             left: Box::new(PlanNode::Scan { source_id: 1 }),
             right: Box::new(PlanNode::Scan { source_id: 0 }),
             left_keys: vec![Expr::Column(0)],
             right_keys: vec![Expr::Column(1)],
+            left_arity: 2,
             right_arity: 3,
         };
         assert_eq!(plan_of(one_to_many(JoinKind::Inner)).unique_key_columns(), Some(vec![2]));
         assert_eq!(plan_of(one_to_many(JoinKind::Left)).unique_key_columns(), Some(vec![0, 2]));
+        assert_eq!(plan_of(one_to_many(JoinKind::Right)).unique_key_columns(), Some(vec![2]));
+        assert_eq!(plan_of(one_to_many(JoinKind::Full)).unique_key_columns(), None);
 
         // M:N join -> composite key
         let mn = PlanNode::Join {
@@ -362,6 +378,7 @@ mod tests {
             right: Box::new(PlanNode::Scan { source_id: 1 }),
             left_keys: vec![Expr::Column(2)],
             right_keys: vec![Expr::Column(1)],
+            left_arity: 3,
             right_arity: 2,
         };
         assert_eq!(plan_of(mn).unique_key_columns(), Some(vec![0, 3]));
@@ -373,6 +390,7 @@ mod tests {
             right: Box::new(PlanNode::Scan { source_id: 2 }),
             left_keys: vec![Expr::Column(1)],
             right_keys: vec![Expr::Column(0)],
+            left_arity: 3,
             right_arity: 2,
         };
         assert_eq!(plan_of(bag_join).unique_key_columns(), None);

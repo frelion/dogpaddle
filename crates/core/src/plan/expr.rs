@@ -51,6 +51,18 @@ pub enum Expr {
     Coalesce(Vec<Expr>),
     /// Explicit/implicit lossless type cast between supported [`PgType`]s.
     Cast { expr: Box<Expr>, target: PgType },
+    /// Immutable scalar function call.
+    Func { func: ScalarFunc, args: Vec<Expr> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ScalarFunc {
+    Lower,
+    Upper,
+    CharLength,
+    Substring,
+    DateTrunc,
+    Extract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -82,4 +94,5 @@ pub enum BinaryOp {
     Mul,
     Div,
     Concat,
+    Like,
 }

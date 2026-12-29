@@ -99,11 +99,14 @@ def test_fail_closed(c: PgCluster) -> None:
         ("text MAX", "SELECT tier, MAX(name) AS m FROM customers GROUP BY tier"),
         ("ORDER BY", "SELECT id, name FROM customers ORDER BY id"),
         ("LIMIT", "SELECT id, name FROM customers LIMIT 5"),
-        ("RIGHT JOIN", "SELECT c.id, o.id AS oid FROM customers c RIGHT JOIN orders o ON c.id = o.customer_id"),
-        ("FULL JOIN", "SELECT c.id, o.id AS oid FROM customers c FULL JOIN orders o ON c.id = o.customer_id"),
         ("CROSS JOIN", "SELECT c.id, o.id AS oid FROM customers c CROSS JOIN orders o"),
         ("subquery", "SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders)"),
-        ("CTE", "WITH cte AS (SELECT id FROM customers) SELECT id FROM cte"),
+        ("WITH RECURSIVE", "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"),
+        ("LATERAL", "SELECT c.id, s.id AS sid FROM customers c JOIN LATERAL (SELECT o.id FROM orders o WHERE o.customer_id = c.id) s ON true"),
+        ("DATE_TRUNC(timestamptz)", "SELECT id, DATE_TRUNC('day', '2026-01-01 00:00:00+00'::timestamptz) AS d FROM customers"),
+        ("EXTRACT(timestamptz)", "SELECT id, EXTRACT(year FROM '2026-01-01 00:00:00+00'::timestamptz) AS y FROM customers"),
+        ("CONCAT()", "SELECT id, CONCAT(name, tier) AS c FROM customers"),
+        ("ILIKE", "SELECT id FROM customers WHERE name ILIKE 'a%'"),
         ("UNLOGGED table", "SELECT id, v FROM unlogged_t"),
         ("partitioned table", "SELECT id, v FROM part_t"),
         ("non-PK without REPLICA IDENTITY FULL", "SELECT tag, val FROM events_no_full"),
@@ -187,6 +190,22 @@ def _create_views(c: PgCluster, views: dict[str, str]) -> list[str]:
     for name, sql in views.items():
         c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${sql}$q$)")
     return list(views)
+
+
+def _verify_views(c: PgCluster, views: dict[str, str], tag: str) -> None:
+    c.catchup(list(views))
+    for name, sql in views.items():
+        c.assert_equal(name, sql, f"{tag}-{name}")
+
+
+def _drop_views(c: PgCluster, names: list[str], label: str) -> None:
+    for name in names:
+        assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')") == "t"
+    in_list = ", ".join(f"'{n}'" for n in names)
+    c.wait_until(
+        lambda: int(c.sql(f"SELECT count(*) FROM dogpaddle.views WHERE view_name IN ({in_list})")) == 0,
+        err_msg=f"{label} test views were not dropped",
+    )
 
 
 def test_full_operator_matrix_on_shared_pool(c: PgCluster) -> None:
@@ -471,11 +490,6 @@ def test_having_and_temporal_uuid(c: PgCluster) -> None:
     c.catchup(names)
     c.assert_equal("st_hv_glob", views["st_hv_glob"], "having-glob-empty")
 
-    def verify_all(tag: str) -> None:
-        c.catchup(names)
-        for name, sql in views.items():
-            c.assert_equal(name, sql, f"{tag}-{name}")
-
     c.sql(
         """
         BEGIN;
@@ -487,7 +501,7 @@ def test_having_and_temporal_uuid(c: PgCluster) -> None:
         COMMIT;
         """
     )
-    verify_all("m3-init")
+    _verify_views(c, views, "m3-init")
 
     c.sql(
         """
@@ -499,17 +513,68 @@ def test_having_and_temporal_uuid(c: PgCluster) -> None:
         COMMIT;
         """
     )
-    verify_all("m3-upd")
+    _verify_views(c, views, "m3-upd")
 
     c.sql("TRUNCATE public.ev_typed;")
-    verify_all("m3-trunc")
-    for name in names:
-        assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')") == "t"
-    c.wait_until(
-        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name LIKE 'st_hv_%' OR view_name LIKE 'st_typed%'")) == 0,
-        err_msg="M3 test views were not dropped",
-    )
+    _verify_views(c, views, "m3-trunc")
+    _drop_views(c, names, "M3")
     print("  -> PASS (HAVING grouped/global, DATE/TIMESTAMP/TIMESTAMPTZ multi-TZ, UUID)")
+
+
+def test_m4_1_sql_extensions(c: PgCluster) -> None:
+    print("[5c/6] M4.1 SQL (CTEs, FROM subquery, RIGHT/FULL JOIN, IN/LIKE, scalar funcs)...")
+    c.sql(
+        """
+        CREATE TABLE public.m4_left (id INT PRIMARY KEY, k INT, label TEXT, ts TIMESTAMP);
+        CREATE TABLE public.m4_right (id INT PRIMARY KEY, k INT, score NUMERIC(10, 2));
+        INSERT INTO public.m4_left VALUES
+            (1, 10, 'Alpha_1', '2026-05-17 14:35:42.5'),
+            (2, 20, 'beta%2', '2026-01-15 08:00:00'),
+            (3, NULL, NULL, NULL);
+        INSERT INTO public.m4_right VALUES
+            (100, 10, 5.50), (101, 10, 5.50), (102, 30, 12.00), (103, NULL, 1.00);
+        """
+    )
+    views = {
+        "st_m4_cte": (
+            "WITH base AS (SELECT id, k, LOWER(label) AS llabel FROM public.m4_left WHERE k IN (10, 20, 30)), "
+            "enriched AS (SELECT b1.id, b1.llabel, b2.k FROM base b1 INNER JOIN base b2 ON b1.id = b2.id) "
+            "SELECT e.id, e.llabel, s.score FROM enriched e "
+            "INNER JOIN (SELECT k, SUM(score) AS score FROM public.m4_right GROUP BY k) s ON e.k = s.k"
+        ),
+        "st_m4_rjoin": (
+            "SELECT l.id AS lid, r.id AS rid, r.k FROM public.m4_left l "
+            "RIGHT JOIN public.m4_right r ON l.k = r.k"
+        ),
+        "st_m4_fjoin": (
+            "SELECT l.id AS lid, r.id AS rid, l.k AS lk, r.k AS rk FROM public.m4_left l "
+            "FULL OUTER JOIN public.m4_right r ON l.k = r.k"
+        ),
+        "st_m4_dist_u": (
+            "SELECT k, COUNT(DISTINCT score) AS cd, SUM(DISTINCT score) AS sd, AVG(DISTINCT score) AS ad "
+            "FROM public.m4_right GROUP BY k "
+            "UNION "
+            "SELECT k, 0::bigint AS cd, NULL::numeric AS sd, NULL::numeric AS ad FROM public.m4_left WHERE k NOT IN (10, 99)"
+        ),
+        "st_m4_exprs": (
+            "SELECT id, UPPER(label) AS up, CHAR_LENGTH(label) AS clen, SUBSTRING(label FROM 2 FOR 4) AS sub, "
+            "DATE_TRUNC('month', ts) AS dm, EXTRACT(dow FROM ts) AS dow "
+            "FROM public.m4_left "
+            "WHERE (id BETWEEN 1 AND 10) AND (label LIKE 'A%' OR label LIKE '%\\%%' OR label IS NULL)"
+        ),
+    }
+    names = _create_views(c, views)
+    _verify_views(c, views, "m4-init")
+    c.sql(
+        """
+        INSERT INTO public.m4_left VALUES (4, 30, 'Gamma', '1969-12-31 23:59:59.5');
+        UPDATE public.m4_right SET score = 8.25 WHERE id = 101;
+        DELETE FROM public.m4_left WHERE id = 1;
+        """
+    )
+    _verify_views(c, views, "m4-mut")
+    _drop_views(c, names, "M4.1")
+    print("  -> PASS (CTEs, FROM subquery, RIGHT/FULL JOIN, DISTINCT aggs, UNION, IN/BETWEEN/LIKE, scalar funcs)")
 
 
 def main() -> None:
@@ -521,6 +586,7 @@ def main() -> None:
         test_live_dynamic_add_and_random_dml(c)
         test_guards_ddl_fuse_refresh_and_observability(c)
         test_having_and_temporal_uuid(c)
+        test_m4_1_sql_extensions(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

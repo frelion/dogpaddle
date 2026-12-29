@@ -20,6 +20,17 @@ impl RowScope {
         }
     }
 
+    pub(super) fn single_subquery(rtindex: i32, arity: usize) -> Self {
+        let cols = (0..arity)
+            .map(|idx| ((rtindex, (idx + 1) as i16), idx))
+            .collect();
+        Self {
+            cols,
+            arity,
+            rtindices: HashSet::from([rtindex]),
+        }
+    }
+
     pub(super) fn concat(left: &RowScope, right: &RowScope) -> Self {
         let mut cols = left.cols.clone();
         for (&(rt, att), &idx) in &right.cols {
@@ -64,6 +75,10 @@ pub(super) fn collect_vars_expr(expr: &PgExpr, out: &mut HashMap<i32, HashSet<i1
         }
         PgExpr::Func(f) => f.args.iter().for_each(|a| collect_vars_expr(a, out)),
         PgExpr::Agg(a) => a.args.iter().for_each(|(e, _)| collect_vars_expr(e, out)),
+        PgExpr::ScalarArrayOp { lhs, elements, .. } => {
+            collect_vars_expr(lhs, out);
+            elements.iter().for_each(|e| collect_vars_expr(e, out));
+        }
         PgExpr::Case {
             arg,
             when_then,

@@ -80,6 +80,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                 }),
                 left_keys: vec![Expr::Column(0)],
                 right_keys: vec![Expr::Column(1)],
+                left_arity: 3,
                 right_arity: 4,
             }),
             group_by: vec![Expr::Column(0), Expr::Column(1)],
@@ -293,6 +294,7 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
                 right: Box::new(PlanNode::Scan { source_id: 1 }),
                 left_keys: vec![Expr::Column(1)],
                 right_keys: vec![Expr::Column(1)],
+                left_arity: 2,
                 right_arity: 3,
             }),
             exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(4)],
@@ -633,4 +635,97 @@ fn having_grouped_and_global_aggregates() {
     apply_deltas(&mut mv, handles.take_output_deltas());
     assert!(mv.is_empty());
     dbsp.kill().unwrap();
+}
+
+#[test]
+fn right_and_full_outer_join_with_null_keys_and_retractions() {
+    let sources = vec![
+        SourceTableSpec {
+            source_id: 0,
+            relid: 1,
+            schema: "public".into(),
+            table: "l".into(),
+            columns: vec![
+                ColumnSpec { name: "lid".into(), pg_type: PgType::Int8 },
+                ColumnSpec { name: "lk".into(), pg_type: PgType::Int8 },
+            ],
+            pk_col_indices: Some(vec![0]),
+        },
+        SourceTableSpec {
+            source_id: 1,
+            relid: 2,
+            schema: "public".into(),
+            table: "r".into(),
+            columns: vec![
+                ColumnSpec { name: "rid".into(), pg_type: PgType::Int8 },
+                ColumnSpec { name: "rk".into(), pg_type: PgType::Int8 },
+            ],
+            pk_col_indices: Some(vec![0]),
+        },
+    ];
+    let out_cols = vec![
+        ColumnSpec { name: "lid".into(), pg_type: PgType::Int8 },
+        ColumnSpec { name: "lk".into(), pg_type: PgType::Int8 },
+        ColumnSpec { name: "rid".into(), pg_type: PgType::Int8 },
+        ColumnSpec { name: "rk".into(), pg_type: PgType::Int8 },
+    ];
+    let run_case = |kind: JoinKind| {
+        let plan = LogicalPlan {
+            sources: sources.clone(),
+            output_columns: out_cols.clone(),
+            root: PlanNode::Join {
+                kind,
+                left: Box::new(PlanNode::Scan { source_id: 0 }),
+                right: Box::new(PlanNode::Scan { source_id: 1 }),
+                left_keys: vec![Expr::Column(1)],
+                right_keys: vec![Expr::Column(1)],
+                left_arity: 2,
+                right_arity: 2,
+            },
+        };
+        let (mut dbsp, mut handles) =
+            Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+                Ok(build_dynamic_circuit(circuit, &plan).unwrap())
+            })
+            .unwrap();
+        let mut mv = BTreeMap::new();
+        handles
+            .push_mutations(vec![
+                (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), Value::Int64(10)]) }),
+                (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), Value::Int64(20)]) }),
+                (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), Value::Null]) }),
+                (1, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(100)]), row: Row::new(vec![Value::Int64(100), Value::Int64(10)]) }),
+                (1, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(200)]), row: Row::new(vec![Value::Int64(200), Value::Int64(30)]) }),
+                (1, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(300)]), row: Row::new(vec![Value::Int64(300), Value::Null]) }),
+            ])
+            .unwrap();
+        dbsp.transaction().unwrap();
+        apply_deltas(&mut mv, handles.take_output_deltas());
+
+        // Delete matching left row (1, 10) -> right row (100, 10) becomes unmatched.
+        handles
+            .push_mutations(vec![
+                (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(1)]) }),
+            ])
+            .unwrap();
+        dbsp.transaction().unwrap();
+        apply_deltas(&mut mv, handles.take_output_deltas());
+        dbsp.kill().unwrap();
+        mv.into_keys().collect::<Vec<_>>()
+    };
+
+    let right_rows = run_case(JoinKind::Right);
+    assert_eq!(
+        right_rows,
+        vec![
+            Row::new(vec![Value::Null, Value::Null, Value::Int64(100), Value::Int64(10)]),
+            Row::new(vec![Value::Null, Value::Null, Value::Int64(200), Value::Int64(30)]),
+            Row::new(vec![Value::Null, Value::Null, Value::Int64(300), Value::Null]),
+        ]
+    );
+    let full_rows = run_case(JoinKind::Full);
+    assert_eq!(full_rows.len(), 5);
+    assert!(full_rows.contains(&Row::new(vec![Value::Int64(2), Value::Int64(20), Value::Null, Value::Null])));
+    assert!(full_rows.contains(&Row::new(vec![Value::Int64(3), Value::Null, Value::Null, Value::Null])));
+    assert!(full_rows.contains(&Row::new(vec![Value::Null, Value::Null, Value::Int64(100), Value::Int64(10)])));
 }

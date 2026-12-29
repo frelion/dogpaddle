@@ -61,11 +61,20 @@ fn compile_node(
             right,
             left_keys,
             right_keys,
+            left_arity,
             right_arity,
         } => {
             let left_stream = compile_node(circuit, left, sources)?;
             let right_stream = compile_node(circuit, right, sources)?;
-            join::build_join(*kind, left_stream, right_stream, left_keys, right_keys, *right_arity)
+            join::build_join(
+                *kind,
+                left_stream,
+                right_stream,
+                left_keys,
+                right_keys,
+                *left_arity,
+                *right_arity,
+            )
         }
 
         PlanNode::Aggregate {

@@ -11,7 +11,6 @@ pub struct PgQuery {
     pub has_distinct_on: bool,
     pub has_recursive: bool,
     pub has_modifying_cte: bool,
-    pub has_cte_list: bool,
     pub has_for_update: bool,
     pub has_row_marks: bool,
     pub has_row_security: bool,
@@ -71,6 +70,8 @@ pub enum PgSetOp {
 pub enum PgJoinKind {
     Inner,
     Left,
+    Right,
+    Full,
     Unsupported(String),
 }
 
@@ -80,6 +81,10 @@ pub enum PgFromNode {
         rtindex: i32,
         relid: u32,
         has_tablesample: bool,
+    },
+    Subquery {
+        rtindex: i32,
+        query: Box<PgQuery>,
     },
     Join {
         kind: PgJoinKind,
@@ -98,7 +103,7 @@ pub struct PgOpInfo {
     pub returns_set: bool,
     pub result_type_oid: u32,
     pub left_input_type_oid: u32,
-    pub input_collid: u32,
+    pub input_collation_is_c: bool,
     pub args: Vec<PgExpr>,
 }
 
@@ -108,7 +113,9 @@ pub struct PgFuncInfo {
     pub volatile: u8,
     pub returns_set: bool,
     pub is_cast: bool,
+    pub input_collation_is_c: bool,
     pub result_type_oid: u32,
+    pub arg_type_oids: Vec<u32>,
     pub args: Vec<PgExpr>,
 }
 
@@ -195,5 +202,14 @@ pub enum PgExpr {
     },
     Func(PgFuncInfo),
     Agg(PgAggInfo),
+    ScalarArrayOp {
+        op_name: String,
+        volatile: u8,
+        input_collation_is_c: bool,
+        left_type_oid: u32,
+        use_or: bool,
+        lhs: Box<PgExpr>,
+        elements: Vec<PgExpr>,
+    },
     Unsupported(String),
 }

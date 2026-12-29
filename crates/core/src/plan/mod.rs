@@ -3,5 +3,5 @@
 mod expr;
 mod logical;
 
-pub use expr::{AggFunc, AggSpec, BinaryOp, Expr, UnaryOp};
+pub use expr::{AggFunc, AggSpec, BinaryOp, Expr, ScalarFunc, UnaryOp};
 pub use logical::{ColumnSpec, JoinKind, LogicalPlan, PlanNode, SourceMutation, SourceTableSpec};

@@ -3,10 +3,7 @@
 use dogpaddle_core::plan::AggFunc;
 use dogpaddle_core::types::PgType;
 
-use crate::kernel::pg_ast::{
-    C_COLLATION_OID, POSIX_COLLATION_OID, PROVOLATILE_IMMUTABLE, PgAggInfo, PgFuncInfo, PgOpInfo,
-    PgQuery,
-};
+use crate::kernel::pg_ast::{PROVOLATILE_IMMUTABLE, PgAggInfo, PgFuncInfo, PgOpInfo, PgQuery};
 
 use super::catalog_meta::{RelationMeta, pg_oid_to_type};
 
@@ -30,8 +27,8 @@ pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
     if q.has_distinct_on {
         return Err("SELECT DISTINCT ON is not supported (use SELECT DISTINCT)".to_string());
     }
-    if q.has_recursive || q.has_modifying_cte || q.has_cte_list {
-        return Err("CTEs (WITH / WITH RECURSIVE) are not supported".to_string());
+    if q.has_recursive || q.has_modifying_cte {
+        return Err("WITH RECURSIVE and data-modifying CTEs are not supported".to_string());
     }
     if q.has_for_update || q.has_row_marks {
         return Err("FOR UPDATE / FOR SHARE locking clauses are not supported".to_string());
@@ -90,10 +87,7 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
 
     if matches!(op.name.as_str(), "<" | "<=" | ">" | ">=") {
         let is_text_input = matches!(op.left_input_type_oid, 25 | 1042 | 1043);
-        if is_text_input
-            && op.input_collid != C_COLLATION_OID
-            && op.input_collid != POSIX_COLLATION_OID
-        {
+        if is_text_input && !op.input_collation_is_c {
             return Err(format!(
                 "text ordering operator '{}' with non-C collation is rejected for deterministic IVM",
                 op.name

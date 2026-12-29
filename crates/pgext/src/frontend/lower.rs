@@ -359,6 +359,11 @@ impl LowerCtx {
                 );
                 Ok((PlanNode::Scan { source_id }, scope))
             }
+            PgFromNode::Subquery { rtindex, query } => {
+                let (sub_plan, sub_cols) = self.lower_query(query)?;
+                let scope = RowScope::single_subquery(*rtindex, sub_cols.len());
+                Ok((sub_plan, scope))
+            }
             PgFromNode::Join {
                 kind,
                 left,
@@ -368,9 +373,11 @@ impl LowerCtx {
                 let join_kind = match kind {
                     PgJoinKind::Inner => JoinKind::Inner,
                     PgJoinKind::Left => JoinKind::Left,
+                    PgJoinKind::Right => JoinKind::Right,
+                    PgJoinKind::Full => JoinKind::Full,
                     PgJoinKind::Unsupported(other) => {
                         return Err(format!(
-                            "unsupported JOIN type {other} (only INNER JOIN and LEFT JOIN are supported)"
+                            "unsupported JOIN type {other} (supported: INNER, LEFT, RIGHT, FULL)"
                         ));
                     }
                 };
@@ -403,9 +410,9 @@ impl LowerCtx {
                             .to_string(),
                     );
                 }
-                if !residuals.is_empty() && join_kind == JoinKind::Left {
+                if !residuals.is_empty() && join_kind != JoinKind::Inner {
                     return Err(
-                        "non-equi residual predicates inside LEFT JOIN ON are not supported (put filters in WHERE or use equi-join predicates)"
+                        "non-equi residual predicates inside outer JOIN ON are not supported (put filters in WHERE or use equi-join predicates)"
                             .to_string(),
                     );
                 }
@@ -416,6 +423,7 @@ impl LowerCtx {
                     right: Box::new(r_plan),
                     left_keys,
                     right_keys,
+                    left_arity: l_scope.arity,
                     right_arity: r_scope.arity,
                 };
                 for res in residuals {
@@ -541,7 +549,10 @@ fn expr_type_oid_of(expr: &PgExpr) -> Result<u32, String> {
         } => Ok(*type_oid),
         PgExpr::Func(f) => Ok(f.result_type_oid),
         PgExpr::Agg(a) => Ok(a.result_type_oid),
-        PgExpr::Bool { .. } | PgExpr::NullTest { .. } | PgExpr::BoolTest { .. } => Ok(16),
+        PgExpr::Bool { .. }
+        | PgExpr::NullTest { .. }
+        | PgExpr::BoolTest { .. }
+        | PgExpr::ScalarArrayOp { .. } => Ok(16),
         other => Err(format!("cannot infer type of expression {other:?}")),
     }
 }

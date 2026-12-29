@@ -267,6 +267,94 @@ pub fn format_pg_timestamptz(us: i64) -> String {
     format!("{}+00", format_pg_timestamp(us))
 }
 
+fn decimal_from_scaled_i64(val: i64, scale_digits: usize) -> crate::types::PgNumeric {
+    use crate::types::PgNumeric;
+    let factor = 10i64.pow(scale_digits as u32);
+    let abs = val.unsigned_abs() as i128;
+    let whole = abs / i128::from(factor);
+    let frac = abs % i128::from(factor);
+    let text = if val < 0 {
+        format!("-{whole}.{frac:0width$}", width = scale_digits)
+    } else {
+        format!("{whole}.{frac:0width$}", width = scale_digits)
+    };
+    PgNumeric::parse(&text).expect("formatted scaled decimal must parse")
+}
+
+/// Truncate a timezone-naive `TIMESTAMP` (microseconds since 1970-01-01) to `field`.
+pub(crate) fn date_trunc_timestamp(field: &str, us: i64) -> Result<i64, String> {
+    let f = field.to_ascii_lowercase();
+    let days = us.div_euclid(US_PER_DAY) as i32;
+    match f.as_str() {
+        "microseconds" => Ok(us),
+        "milliseconds" => Ok(us.div_euclid(1_000) * 1_000),
+        "second" => Ok(us.div_euclid(US_PER_SEC) * US_PER_SEC),
+        "minute" => Ok(us.div_euclid(60 * US_PER_SEC) * (60 * US_PER_SEC)),
+        "hour" => Ok(us.div_euclid(3_600 * US_PER_SEC) * (3_600 * US_PER_SEC)),
+        "day" => Ok(i64::from(days) * US_PER_DAY),
+        "week" => {
+            // 1970-01-01 (day 0) is Thursday; ISO week starts on Monday.
+            let since_mon = (i64::from(days) + 3).rem_euclid(7);
+            Ok((i64::from(days) - since_mon) * US_PER_DAY)
+        }
+        "month" | "quarter" | "year" => {
+            let (y, m, _) = civil_from_days(days);
+            let target_m = match f.as_str() {
+                "month" => m,
+                "quarter" => ((m - 1) / 3) * 3 + 1,
+                _ => 1,
+            };
+            let trunc_days = days_from_civil(y, target_m, 1)
+                .ok_or_else(|| format!("date_trunc('{field}') overflow for year {y}"))?;
+            Ok(i64::from(trunc_days) * US_PER_DAY)
+        }
+        _ => Err(format!(
+            "unsupported DATE_TRUNC unit '{field}' (supported: microseconds, milliseconds, second, minute, hour, day, week, month, quarter, year)"
+        )),
+    }
+}
+
+fn extract_from_parts(field: &str, days: i32, day_us: i64) -> Result<crate::types::PgNumeric, String> {
+    use crate::types::PgNumeric;
+    let f = field.to_ascii_lowercase();
+    let (y, m, d) = civil_from_days(days);
+    let secs = day_us / US_PER_SEC;
+    let frac = day_us % US_PER_SEC;
+    let ss = secs % 60;
+    let total_us = i64::from(days) * US_PER_DAY + day_us;
+    match f.as_str() {
+        "year" => Ok(PgNumeric::from_i64(i64::from(y))),
+        "quarter" => Ok(PgNumeric::from_i64(i64::from((m - 1) / 3 + 1))),
+        "month" => Ok(PgNumeric::from_i64(i64::from(m))),
+        "day" => Ok(PgNumeric::from_i64(i64::from(d))),
+        "dow" => Ok(PgNumeric::from_i64((i64::from(days) + 4).rem_euclid(7))),
+        "isodow" => Ok(PgNumeric::from_i64((i64::from(days) + 3).rem_euclid(7) + 1)),
+        "doy" => {
+            let jan1 = days_from_civil(y, 1, 1).expect("Jan 1 must be valid");
+            Ok(PgNumeric::from_i64(i64::from(days - jan1 + 1)))
+        }
+        "hour" => Ok(PgNumeric::from_i64(secs / 3600)),
+        "minute" => Ok(PgNumeric::from_i64((secs % 3600) / 60)),
+        "second" => Ok(decimal_from_scaled_i64(ss * US_PER_SEC + frac, 6)),
+        "milliseconds" => Ok(decimal_from_scaled_i64(ss * US_PER_SEC + frac, 3)),
+        "microseconds" => Ok(PgNumeric::from_i64(ss * US_PER_SEC + frac)),
+        "epoch" => Ok(decimal_from_scaled_i64(total_us, 6)),
+        _ => Err(format!(
+            "unsupported EXTRACT field '{field}' (supported: year, quarter, month, day, dow, isodow, doy, hour, minute, second, milliseconds, microseconds, epoch)"
+        )),
+    }
+}
+
+pub(crate) fn extract_date(field: &str, days: i32) -> Result<crate::types::PgNumeric, String> {
+    extract_from_parts(field, days, 0)
+}
+
+pub(crate) fn extract_timestamp(field: &str, us: i64) -> Result<crate::types::PgNumeric, String> {
+    let days = us.div_euclid(US_PER_DAY) as i32;
+    let day_us = us.rem_euclid(US_PER_DAY);
+    extract_from_parts(field, days, day_us)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +397,34 @@ mod tests {
         assert_eq!(format_pg_timestamptz(base), "2026-06-01 12:00:00+00");
         assert!(parse_pg_timestamptz("2026-06-01 12:00:00").is_err());
         assert!(parse_pg_timestamptz("-infinity").is_err());
+    }
+
+    #[test]
+    fn date_trunc_and_extract_match_pg_semantics() {
+        let ts = parse_pg_timestamp("2026-05-17 14:35:42.125").unwrap(); // Sunday
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("year", ts).unwrap()), "2026-01-01 00:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("quarter", ts).unwrap()), "2026-04-01 00:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("month", ts).unwrap()), "2026-05-01 00:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("week", ts).unwrap()), "2026-05-11 00:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("day", ts).unwrap()), "2026-05-17 00:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("hour", ts).unwrap()), "2026-05-17 14:00:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("minute", ts).unwrap()), "2026-05-17 14:35:00");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("second", ts).unwrap()), "2026-05-17 14:35:42");
+        assert!(date_trunc_timestamp("century", ts).is_err());
+
+        assert_eq!(extract_timestamp("year", ts).unwrap().to_pg_string(), "2026");
+        assert_eq!(extract_timestamp("quarter", ts).unwrap().to_pg_string(), "2");
+        assert_eq!(extract_timestamp("dow", ts).unwrap().to_pg_string(), "0");
+        assert_eq!(extract_timestamp("isodow", ts).unwrap().to_pg_string(), "7");
+        assert_eq!(extract_timestamp("second", ts).unwrap().to_pg_string(), "42.125");
+        assert_eq!(extract_timestamp("milliseconds", ts).unwrap().to_pg_string(), "42125");
+        assert_eq!(extract_timestamp("microseconds", ts).unwrap().to_pg_string(), "42125000");
+
+        let leap = parse_pg_date("2024-12-31").unwrap();
+        assert_eq!(extract_date("doy", leap).unwrap().to_pg_string(), "366");
+        assert_eq!(extract_date("hour", leap).unwrap().to_pg_string(), "0");
+        let pre = parse_pg_timestamp("1969-12-31 23:59:59.5").unwrap();
+        assert_eq!(extract_timestamp("epoch", pre).unwrap().to_pg_string(), "-0.5");
+        assert_eq!(format_pg_timestamp(date_trunc_timestamp("day", pre).unwrap()), "1969-12-31 00:00:00");
     }
 }

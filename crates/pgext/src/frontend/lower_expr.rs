@@ -1,10 +1,10 @@
 //! Safe Rust expression lowering (`PgExpr` -> `dogpaddle_core::plan::Expr`)
 //! for both pre-aggregation and post-aggregation (`GROUP BY` / global agg) scopes.
 
-use dogpaddle_core::plan::{AggSpec, BinaryOp, Expr, UnaryOp};
+use dogpaddle_core::plan::{AggSpec, BinaryOp, Expr, ScalarFunc, UnaryOp};
 use dogpaddle_core::types::{PgType, Value};
 
-use crate::kernel::pg_ast::{PgBoolOp, PgBoolTest, PgExpr, PgNullTest, PgOpInfo};
+use crate::kernel::pg_ast::{PgBoolOp, PgBoolTest, PgExpr, PgFuncInfo, PgNullTest, PgOpInfo};
 
 use super::catalog_meta::pg_oid_to_type;
 use super::scope::RowScope;
@@ -19,6 +19,9 @@ fn contains_agg(expr: &PgExpr) -> bool {
         PgExpr::Op(op) => op.args.iter().any(contains_agg),
         PgExpr::Bool { args, .. } | PgExpr::Coalesce { args, .. } => args.iter().any(contains_agg),
         PgExpr::Func(f) => f.args.iter().any(contains_agg),
+        PgExpr::ScalarArrayOp { lhs, elements, .. } => {
+            contains_agg(lhs) || elements.iter().any(contains_agg)
+        }
         PgExpr::Case {
             arg,
             when_then,
@@ -161,15 +164,35 @@ pub(super) fn lower_expr(
             Ok(Expr::Coalesce(lowered))
         }
         PgExpr::Func(f) => {
-            validate_function(f)?;
-            if f.is_cast && f.args.len() == 1 {
-                let target = pg_oid_to_type(f.result_type_oid)?;
-                return Ok(Expr::Cast {
-                    expr: Box::new(lower_expr(&f.args[0], scope, case_arg)?),
-                    target,
-                });
+            let mut lowered = Vec::with_capacity(f.args.len());
+            for a in &f.args {
+                lowered.push(lower_expr(a, scope, case_arg)?);
             }
-            Err(format!("function '{}' is not supported in streaming tables", f.name))
+            lower_func_call(f, lowered)
+        }
+        PgExpr::ScalarArrayOp {
+            op_name,
+            volatile,
+            input_collation_is_c,
+            left_type_oid,
+            use_or,
+            lhs,
+            elements,
+        } => {
+            let lhs_expr = lower_expr(lhs, scope, case_arg)?;
+            let mut elem_exprs = Vec::with_capacity(elements.len());
+            for e in elements {
+                elem_exprs.push(lower_expr(e, scope, case_arg)?);
+            }
+            lower_scalar_array_op(
+                op_name,
+                *volatile,
+                *input_collation_is_c,
+                *left_type_oid,
+                *use_or,
+                lhs_expr,
+                elem_exprs,
+            )
         }
         PgExpr::Agg(_) => {
             Err("aggregate functions are not allowed in WHERE or JOIN ON clauses".to_string())
@@ -292,23 +315,120 @@ pub(super) fn lower_post_agg_expr(
             })
         }
         PgExpr::Func(f) => {
-            validate_function(f)?;
-            if f.is_cast && f.args.len() == 1 {
-                let target = pg_oid_to_type(f.result_type_oid)?;
-                return Ok(Expr::Cast {
-                    expr: Box::new(lower_post_agg_expr(&f.args[0], scope, group_by, aggs)?),
-                    target,
-                });
+            let mut lowered = Vec::with_capacity(f.args.len());
+            for a in &f.args {
+                lowered.push(lower_post_agg_expr(a, scope, group_by, aggs)?);
             }
-            Err(format!(
-                "function '{}' is not supported in aggregate SELECT list",
-                f.name
-            ))
+            lower_func_call(f, lowered)
+        }
+        PgExpr::ScalarArrayOp {
+            op_name,
+            volatile,
+            input_collation_is_c,
+            left_type_oid,
+            use_or,
+            lhs,
+            elements,
+        } => {
+            let lhs_expr = lower_post_agg_expr(lhs, scope, group_by, aggs)?;
+            let mut elem_exprs = Vec::with_capacity(elements.len());
+            for e in elements {
+                elem_exprs.push(lower_post_agg_expr(e, scope, group_by, aggs)?);
+            }
+            lower_scalar_array_op(
+                op_name,
+                *volatile,
+                *input_collation_is_c,
+                *left_type_oid,
+                *use_or,
+                lhs_expr,
+                elem_exprs,
+            )
         }
         other => Err(format!(
             "unsupported expression node {other:?} in aggregate SELECT list"
         )),
     }
+}
+
+fn is_text_oid(oid: u32) -> bool {
+    matches!(oid, 25 | 1042 | 1043)
+}
+
+fn require_c_collation(label: &str, is_c: bool) -> Result<(), String> {
+    if !is_c {
+        return Err(format!(
+            "{label} with non-C collation is rejected for deterministic IVM"
+        ));
+    }
+    Ok(())
+}
+
+fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Expr, String> {
+    validate_function(f)?;
+    if f.is_cast && args.len() == 1 {
+        let target = pg_oid_to_type(f.result_type_oid)?;
+        return Ok(Expr::Cast {
+            expr: Box::new(args.pop().unwrap()),
+            target,
+        });
+    }
+    let tys = &f.arg_type_oids;
+    let func = match (f.name.as_str(), tys.as_slice()) {
+        ("lower", &[t]) if is_text_oid(t) => {
+            require_c_collation("LOWER()", f.input_collation_is_c)?;
+            ScalarFunc::Lower
+        }
+        ("upper", &[t]) if is_text_oid(t) => {
+            require_c_collation("UPPER()", f.input_collation_is_c)?;
+            ScalarFunc::Upper
+        }
+        ("length" | "char_length", &[t]) if is_text_oid(t) => ScalarFunc::CharLength,
+        ("substr" | "substring", &[t, 23]) | ("substr" | "substring", &[t, 23, 23])
+            if is_text_oid(t) =>
+        {
+            ScalarFunc::Substring
+        }
+        ("date_trunc", &[25, 1114]) => ScalarFunc::DateTrunc,
+        ("extract", &[25, 1082 | 1114]) => ScalarFunc::Extract,
+        _ => {
+            return Err(format!(
+                "function '{}' is not supported in streaming tables",
+                f.name
+            ));
+        }
+    };
+    Ok(Expr::Func { func, args })
+}
+
+fn lower_scalar_array_op(
+    op_name: &str,
+    volatile: u8,
+    input_collation_is_c: bool,
+    left_type_oid: u32,
+    use_or: bool,
+    lhs: Expr,
+    elements: Vec<Expr>,
+) -> Result<Expr, String> {
+    let op_info = PgOpInfo {
+        name: op_name.to_string(),
+        is_distinct: false,
+        volatile,
+        returns_set: false,
+        result_type_oid: 16,
+        left_input_type_oid: left_type_oid,
+        input_collation_is_c,
+        args: Vec::new(),
+    };
+    validate_operator(&op_info)?;
+    if elements.is_empty() {
+        return Ok(Expr::Literal(Value::Bool(!use_or)));
+    }
+    let mut checks = Vec::with_capacity(elements.len());
+    for elem in elements {
+        checks.push(build_op_expr(&op_info, vec![lhs.clone(), elem])?);
+    }
+    fold_binary(if use_or { BinaryOp::Or } else { BinaryOp::And }, checks)
 }
 
 fn maybe_cast(inner: Expr, src: PgType, target: PgType) -> Expr {
@@ -365,32 +485,42 @@ fn build_op_expr(op: &PgOpInfo, mut args: Vec<Expr>) -> Result<Expr, String> {
             args.len()
         ));
     }
-    let bin_op = match op.name.as_str() {
-        "=" => BinaryOp::Eq,
-        "<>" => BinaryOp::Neq,
-        "<" => BinaryOp::Lt,
-        "<=" => BinaryOp::Le,
-        ">" => BinaryOp::Gt,
-        ">=" => BinaryOp::Ge,
-        "+" => BinaryOp::Add,
-        "-" => BinaryOp::Sub,
-        "*" => BinaryOp::Mul,
-        "/" => BinaryOp::Div,
+    let (negated, bin_op) = match op.name.as_str() {
+        "=" => (false, BinaryOp::Eq),
+        "<>" => (false, BinaryOp::Neq),
+        "<" => (false, BinaryOp::Lt),
+        "<=" => (false, BinaryOp::Le),
+        ">" => (false, BinaryOp::Gt),
+        ">=" => (false, BinaryOp::Ge),
+        "+" => (false, BinaryOp::Add),
+        "-" => (false, BinaryOp::Sub),
+        "*" => (false, BinaryOp::Mul),
+        "/" => (false, BinaryOp::Div),
+        "~~" => (false, BinaryOp::Like),
+        "!~~" => (true, BinaryOp::Like),
         "||" => {
             if op.result_type_oid != 25 {
                 return Err("operator '||' is only supported for TEXT concatenation".to_string());
             }
-            BinaryOp::Concat
+            (false, BinaryOp::Concat)
         }
         other => return Err(format!("unsupported SQL operator '{other}'")),
     };
     let right = args.pop().unwrap();
     let left = args.pop().unwrap();
-    Ok(Expr::Binary {
+    let expr = Expr::Binary {
         op: bin_op,
         left: Box::new(left),
         right: Box::new(right),
-    })
+    };
+    if negated {
+        Ok(Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(expr),
+        })
+    } else {
+        Ok(expr)
+    }
 }
 
 fn fold_binary(op: BinaryOp, args: Vec<Expr>) -> Result<Expr, String> {

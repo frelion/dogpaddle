@@ -8,12 +8,49 @@ use dogpaddle_core::types::Value;
 
 use crate::types::DbspRow;
 
+fn unmatched_side(
+    stream: &Stream<RootCircuit, OrdZSet<DbspRow>>,
+    indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>>,
+    other_indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>>,
+    keys: &[Expr],
+    pad_arity: usize,
+    pad_left: bool,
+) -> Stream<RootCircuit, OrdZSet<DbspRow>> {
+    let pad = move |row: &DbspRow| {
+        let mut out = Vec::with_capacity(row.0.len() + pad_arity);
+        if pad_left {
+            out.resize(pad_arity, Value::Null);
+            out.extend_from_slice(&row.0.0);
+        } else {
+            out.extend_from_slice(&row.0.0);
+            out.resize(row.0.len() + pad_arity, Value::Null);
+        }
+        DbspRow::new(out)
+    };
+    let unmatched_non_null = indexed
+        .antijoin(other_indexed)
+        .map(move |(_k, row)| pad(row));
+    let keys_null = keys.to_vec();
+    let unmatched_null = stream.flat_map(move |row| {
+        let k = eval_row(&keys_null, &row.0)
+            .unwrap_or_else(|e| panic!("outer join null key eval error: {e}"));
+        if k.0.iter().any(Value::is_null) {
+            Some(pad(row))
+        } else {
+            None
+        }
+    });
+    unmatched_non_null.plus(&unmatched_null)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_join(
     kind: JoinKind,
     left_stream: Stream<RootCircuit, OrdZSet<DbspRow>>,
     right_stream: Stream<RootCircuit, OrdZSet<DbspRow>>,
     left_keys: &[Expr],
     right_keys: &[Expr],
+    left_arity: usize,
     right_arity: usize,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     if left_keys.is_empty() || left_keys.len() != right_keys.len() {
@@ -54,32 +91,40 @@ pub(super) fn build_join(
 
     match kind {
         JoinKind::Inner => Ok(matched),
-        JoinKind::Left => {
-            let unmatched_non_null: Stream<RootCircuit, OrdZSet<DbspRow>> = left_indexed
-                .antijoin(&right_indexed)
-                .map(move |(_k, l)| {
-                    let mut out = Vec::with_capacity(l.0.len() + right_arity);
-                    out.extend_from_slice(&l.0.0);
-                    out.resize(l.0.len() + right_arity, Value::Null);
-                    DbspRow::new(out)
-                });
-
-            let lkeys_null = left_keys.to_vec();
-            let unmatched_null: Stream<RootCircuit, OrdZSet<DbspRow>> =
-                left_stream.flat_map(move |row| {
-                    let k = eval_row(&lkeys_null, &row.0)
-                        .unwrap_or_else(|e| panic!("left join null key eval error: {e}"));
-                    if k.0.iter().any(Value::is_null) {
-                        let mut out = Vec::with_capacity(row.0.len() + right_arity);
-                        out.extend_from_slice(&row.0.0);
-                        out.resize(row.0.len() + right_arity, Value::Null);
-                        Some(DbspRow::new(out))
-                    } else {
-                        None
-                    }
-                });
-
-            Ok(matched.plus(&unmatched_non_null).plus(&unmatched_null))
+        JoinKind::Left => Ok(matched.plus(&unmatched_side(
+            &left_stream,
+            &left_indexed,
+            &right_indexed,
+            left_keys,
+            right_arity,
+            false,
+        ))),
+        JoinKind::Right => Ok(matched.plus(&unmatched_side(
+            &right_stream,
+            &right_indexed,
+            &left_indexed,
+            right_keys,
+            left_arity,
+            true,
+        ))),
+        JoinKind::Full => {
+            let left_only = unmatched_side(
+                &left_stream,
+                &left_indexed,
+                &right_indexed,
+                left_keys,
+                right_arity,
+                false,
+            );
+            let right_only = unmatched_side(
+                &right_stream,
+                &right_indexed,
+                &left_indexed,
+                right_keys,
+                left_arity,
+                true,
+            );
+            Ok(matched.plus(&left_only).plus(&right_only))
         }
     }
 }

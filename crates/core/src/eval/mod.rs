@@ -1,6 +1,7 @@
 //! Pure SQL expression evaluator with strict three-valued logic (`NULL`).
 
 mod arith;
+mod func;
 
 use std::cmp::Ordering;
 
@@ -11,6 +12,7 @@ use crate::types::{PgNumeric, Row, Value};
 
 use arith::{eval_arith, is_int, to_i64};
 pub use arith::eval_cast;
+use func::{eval_like, eval_scalar_func};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EvalError {
@@ -22,6 +24,8 @@ pub enum EvalError {
     DivisionByZero,
     #[error("integer overflow in {0}")]
     IntOverflow(&'static str),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 /// Evaluate a scalar [`Expr`] against a [`Row`].
@@ -67,6 +71,13 @@ pub fn eval_expr(expr: &Expr, row: &Row) -> Result<Value, EvalError> {
             Ok(Value::Null)
         }
         Expr::Cast { expr, target } => eval_cast(eval_expr(expr, row)?, *target),
+        Expr::Func { func, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr(a, row)?);
+            }
+            eval_scalar_func(*func, vals)
+        }
     }
 }
 
@@ -236,6 +247,18 @@ fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> Result<Value, EvalError> {
                 (l, r) => Err(EvalError::TypeMismatch {
                     op: "||",
                     detail: format!("{l:?} || {r:?}"),
+                }),
+            }
+        }
+        BinaryOp::Like => {
+            if lv.is_null() || rv.is_null() {
+                return Ok(Value::Null);
+            }
+            match (lv, rv) {
+                (Value::Text(t), Value::Text(p)) => Ok(Value::Bool(eval_like(&t, &p))),
+                (l, r) => Err(EvalError::TypeMismatch {
+                    op: "LIKE",
+                    detail: format!("{l:?} LIKE {r:?}"),
                 }),
             }
         }
