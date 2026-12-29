@@ -28,7 +28,7 @@ static GUC_MAX_DISK_MB: GucSetting<i32> = GucSetting::<i32>::new(1_024);
 
 // Hidden internal tuning / test hooks (excluded from SHOW ALL).
 static GUC_MIN_SPILL_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65_536);
-static GUC_CHECKPOINT_INTERVAL_TX: GucSetting<i32> = GucSetting::<i32>::new(100);
+static GUC_CHECKPOINT_INTERVAL_TX: GucSetting<i32> = GucSetting::<i32>::new(2_000);
 static GUC_CHECKPOINT_INTERVAL_SEC: GucSetting<i32> = GucSetting::<i32>::new(30);
 
 /// Register all DogPaddle GUCs and the static supervisor Background Worker during `_PG_init`.
@@ -93,7 +93,7 @@ pub fn register_gucs_and_supervisor() {
     GucRegistry::define_int_guc(
         c"dogpaddle.checkpoint_interval_tx",
         c"Internal transaction count threshold between DBSP checkpoints (0 disables).",
-        c"Hidden tuning hook for checkpoint testing; default 100 transactions.",
+        c"Hidden tuning hook for checkpoint testing; default 2000 transactions.",
         &GUC_CHECKPOINT_INTERVAL_TX,
         0,
         1_000_000,

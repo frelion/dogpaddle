@@ -363,10 +363,19 @@ impl SupervisorCatalog for PgCatalogRepo {
     }
 
     fn query_slot_lag_bytes(&self, slot_name: &str) -> Result<Option<i64>, String> {
-        run_bgw_tx_fallible(|| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const STALE_RESTART_BYTES: i64 = 16 * 1024 * 1024;
+        const SNAP_COOLDOWN_SECS: u64 = 5;
+        static LAST_STANDBY_SNAP_SECS: AtomicU64 = AtomicU64::new(0);
+
+        let pair = run_bgw_tx_fallible(|| {
             Spi::connect(|client| {
                 let mut rows = client.select(
-                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), COALESCE(restart_lsn, confirmed_flush_lsn))::bigint
+                    "SELECT
+                        pg_wal_lsn_diff(pg_current_wal_lsn(), COALESCE(restart_lsn, confirmed_flush_lsn))::bigint,
+                        pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
                      FROM pg_replication_slots
                      WHERE slot_name = $1 AND slot_type = 'logical'",
                     Some(1),
@@ -375,10 +384,34 @@ impl SupervisorCatalog for PgCatalogRepo {
                 let Some(row) = rows.next() else {
                     return Ok(None);
                 };
-                row.get::<i64>(1)
+                Ok::<_, spi::Error>(Some((
+                    row.get::<i64>(1)?.unwrap_or(0),
+                    row.get::<i64>(2)?.unwrap_or(0),
+                )))
             })
             .map_err(|e| e.to_string())
-        })
+        })?;
+
+        let Some((restart_lag, flush_lag)) = pair else {
+            return Ok(None);
+        };
+        if restart_lag > STALE_RESTART_BYTES && flush_lag < restart_lag / 2 {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev = LAST_STANDBY_SNAP_SECS.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= SNAP_COOLDOWN_SECS
+                && LAST_STANDBY_SNAP_SECS
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                && let Err(err) =
+                    run_bgw_tx_fallible(|| Spi::run("SELECT pg_log_standby_snapshot()").map_err(|e| e.to_string()))
+            {
+                pgrx::warning!("dogpaddle: pg_log_standby_snapshot() failed: {err}");
+            }
+        }
+        Ok(Some(restart_lag))
     }
 
     fn finalize_drop_view_sql(&self, entry: &ViewScheduleEntry) -> Result<(), String> {

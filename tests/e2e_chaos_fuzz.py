@@ -123,12 +123,37 @@ def _rand_dml_stmt(rng: random.Random, state: dict[str, int]) -> str:
     return f"DELETE FROM public.f_notes WHERE nid = {rng.randint(1, max(1, state['nid']))};"
 
 
+def _create_views(c: PgCluster, views: dict[str, str]) -> None:
+    for name, q in views.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$)")
+
+
+def _drop_all_and_stop(c: PgCluster, views: dict[str, str], label: str) -> None:
+    for name in views:
+        c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')")
+    c.wait_until(
+        lambda: (
+            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
+            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
+        ),
+        timeout=20.0,
+        err_msg=f"{label} cleanup timed out",
+    )
+    c.fast_stop()
+
+
+_ITEMS_DDL = (
+    "CREATE TABLE public.f_items "
+    "(iid BIGINT PRIMARY KEY, uid BIGINT, tag TEXT, price NUMERIC(24,4));"
+)
+
+
 def run_sqlancer_fuzz(c: PgCluster, rng: random.Random) -> tuple[dict[str, str], dict[str, int]]:
     print(f"[fuzz] Mini-SQLancer (seed={SEED}, 8 generated shapes, {FUZZ_TXS} multi-stmt txns)...")
     c.sql(
-        """
+        f"""
         CREATE TABLE public.f_users (uid BIGINT PRIMARY KEY, grp TEXT, score INT, bio TEXT);
-        CREATE TABLE public.f_items (iid BIGINT PRIMARY KEY, uid BIGINT, tag TEXT, price NUMERIC(24,4));
+        {_ITEMS_DDL}
         CREATE TABLE public.f_notes (nid BIGINT PRIMARY KEY, iid BIGINT, flag BOOL);
         INSERT INTO public.f_users VALUES
             (1, 'a', 10, repeat('U', 10200)), (2, NULL, -5, 'x'), (3, 'b', NULL, NULL);
@@ -139,8 +164,7 @@ def run_sqlancer_fuzz(c: PgCluster, rng: random.Random) -> tuple[dict[str, str],
         """
     )
     views = _gen_fuzz_queries(rng)
-    for name, q in views.items():
-        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$)")
+    _create_views(c, views)
     _check_all(c, views, "fuzz-init")
 
     state = {"iid": 4, "nid": 2}
@@ -276,19 +300,227 @@ def run_soak_curve(
     _check_all(c, views, "soak-final")
     print(f"  -> PASS ({txns} soak txns over {SOAK_SEC}s, 0 errors, 0 diffs)")
 
-    for name in views:
-        c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')")
-    c.wait_until(
-        lambda: (
-            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
-        ),
-        err_msg="cleanup timed out after soak",
+    _drop_all_and_stop(c, views, "soak")
+
+
+def _prod_soak_views() -> dict[str, str]:
+    agg = "COUNT(*) AS n, SUM(i.price) AS sp"
+    return {
+        "ps_v0": f"SELECT u.grp, {agg} FROM public.f_users u JOIN public.f_items i ON u.uid = i.uid WHERE u.score >= 0 GROUP BY u.grp",
+        "ps_v1": "SELECT u.uid, u.grp, i.iid, i.price FROM public.f_users u INNER JOIN public.f_items i ON u.uid = i.uid WHERE i.tag = 'hot'",
+        "ps_v2": "SELECT u.uid, COALESCE(u.grp, 'none') AS grp, i.iid, i.price FROM public.f_users u LEFT JOIN public.f_items i ON u.uid = i.uid",
+        "ps_v3": f"SELECT i.tag, {agg} FROM public.f_items i GROUP BY i.tag HAVING COUNT(*) >= 1",
+        "ps_v4": "SELECT DISTINCT u.grp, i.tag FROM public.f_users u JOIN public.f_items i ON u.uid = i.uid",
+        "ps_v5": "SELECT grp AS k, score AS v FROM public.f_users WHERE score >= 0 UNION ALL SELECT tag AS k, iid AS v FROM public.f_items WHERE price >= 0",
+        "ps_v6": "SELECT COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS total_p, MIN(price) AS mn, MAX(price) AS mx FROM public.f_items",
+        "ps_v7": "WITH active_u AS (SELECT uid, LOWER(grp) AS lgrp, score FROM public.f_users WHERE score BETWEEN 0 AND 100) SELECT lgrp, COUNT(*) AS n, SUM(score) AS ss FROM active_u GROUP BY lgrp",
+        "ps_v8": "SELECT u.uid AS u_uid, i.uid AS i_uid, i.iid, i.price FROM public.f_users u FULL OUTER JOIN public.f_items i ON u.uid = i.uid WHERE i.tag IN ('hot', 'warm') OR i.tag IS NULL",
+        "ps_v9": "SELECT label, val FROM public.f_tags WHERE val >= 0",
+        "ps_v10": "SELECT i.tag, COUNT(DISTINCT i.uid) AS du, AVG(i.price) AS ap FROM public.f_items i WHERE i.tag IS NOT NULL GROUP BY i.tag",
+        "ps_v11": f"SELECT u.grp, i.tag, {agg} FROM public.f_users u JOIN public.f_items i ON u.uid = i.uid GROUP BY u.grp, i.tag",
+        "ps_v12": "SELECT u.uid, u.score, i.price FROM public.f_users u RIGHT JOIN public.f_items i ON u.uid = i.uid WHERE i.price > 0",
+        "ps_v13": "SELECT t.grp, SUM(t.score) AS total_s FROM (SELECT grp, score FROM public.f_users WHERE grp IS NOT NULL AND score IS NOT NULL) t GROUP BY t.grp",
+        "ps_v14": "SELECT uid, COUNT(*) AS item_cnt, MAX(price) AS max_p FROM public.f_items WHERE uid IS NOT NULL GROUP BY uid HAVING MAX(price) >= 10",
+        "ps_v15": "SELECT DISTINCT tag FROM public.f_items WHERE tag IS NOT NULL",
+        "ps_v16": "SELECT u.uid, LENGTH(u.grp) AS glen, COUNT(i.iid) AS n FROM public.f_users u LEFT JOIN public.f_items i ON u.uid = i.uid GROUP BY u.uid, u.grp",
+        "ps_v17": "SELECT grp AS k FROM public.f_users WHERE grp IS NOT NULL UNION SELECT tag AS k FROM public.f_items WHERE tag IS NOT NULL",
+        "ps_v18": "SELECT COUNT(*) AS big_items, COALESCE(SUM(price), 0) AS big_sum FROM public.f_items WHERE price BETWEEN 20 AND 500",
+        "ps_v19": "SELECT label, COUNT(*) AS n, SUM(val) AS sv FROM public.f_tags GROUP BY label",
+    }
+
+
+def _pct(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, int(len(s) * p))
+    return s[idx]
+
+
+def run_prod_soak() -> None:
+    duration = int(os.environ.get("DOGPADDLE_PROD_SOAK_SEC", "120"))
+    conf = (
+        "dogpaddle.worker_pool_size = 4\n"
+        "max_connections = 100\n"
     )
-    c.fast_stop()
+    overrides = {
+        "dogpaddle.min_spill_bytes": "0",
+        "dogpaddle.max_memory_mb": "256",
+        "dogpaddle.checkpoint_interval_tx": "1000",
+        "dogpaddle.checkpoint_interval_sec": "10",
+        "dogpaddle.max_disk_mb": "64",
+    }
+    print(f"[prod-soak] 20 views, 4 pool workers, 4 writers, 2 readers, probe, {duration}s...")
+    with PgCluster("dogpaddle-prod-soak-", PORT, conf, init_overrides=overrides) as c:
+        c.sql(
+            f"""
+            CREATE TABLE public.f_users (uid BIGINT PRIMARY KEY, grp TEXT, score INT);
+            {_ITEMS_DDL}
+            CREATE TABLE public.f_tags (label TEXT, val INT);
+            ALTER TABLE public.f_tags REPLICA IDENTITY FULL;
+            INSERT INTO public.f_users SELECT g, (ARRAY['a','b','c','d','e'])[1 + (g % 5)], (g % 90) - 10 FROM generate_series(1, 200) g;
+            INSERT INTO public.f_items SELECT g, 1 + (g % 200), (ARRAY['hot','warm','cold','void'])[1 + (g % 4)], (g % 300)::numeric + 0.25 FROM generate_series(1, 1000) g;
+            INSERT INTO public.f_tags SELECT (ARRAY['x','y','z'])[1 + (g % 3)], g % 50 FROM generate_series(1, 400) g;
+            """
+        )
+        views = _prod_soak_views()
+        _create_views(c, views)
+        _check_all(c, views, "prod-soak-init")
+
+        stop_evt = threading.Event()
+        errors: list[str] = []
+        err_lock = threading.Lock()
+        writer_txns = [0, 0, 0, 0]
+        reader_qrys = [0, 0]
+        sync_ms: list[float] = []
+        rss_samples: list[float] = []
+        hwm_max = 0.0
+        view_names = list(views)
+
+        def record_err(msg: str) -> None:
+            with err_lock:
+                errors.append(msg)
+
+        def writer(tid: int) -> None:
+            rng = random.Random(SEED + tid * 17)
+            seq = 0
+            base = (tid + 1) * 10_000_000
+            while not stop_evt.is_set():
+                try:
+                    seq += 1
+                    iid = base + seq
+                    uid = 1 + rng.randrange(200)
+                    tag = rng.choice(["'hot'", "'warm'", "'cold'", "'void'"])
+                    price = f"{rng.randint(1, 400)}.2500"
+                    ins = f"INSERT INTO public.f_items VALUES ({iid}, {uid}, {tag}, {price});"
+                    if seq % 25 == 0:
+                        c.sql(
+                            f"INSERT INTO public.f_items "
+                            f"SELECT {base + 5_000_000 + seq * 100} + g, 1 + ((g + {tid}) % 200), {tag}, ((g % 200) + 1.50)::numeric "
+                            f"FROM generate_series(1, 100) g;"
+                        )
+                    elif seq % 5 == 0:
+                        c.sql(f"UPDATE public.f_users SET score = {rng.randint(-5, 95)} WHERE uid = {uid};")
+                    elif seq % 5 == 1:
+                        c.sql(f"INSERT INTO public.f_tags VALUES ('{rng.choice(['x','y','z'])}', {rng.randint(0, 40)});")
+                    elif seq % 5 == 2:
+                        c.sql(f"{ins} DELETE FROM public.f_items WHERE iid = {max(base + 1, iid - 3)};")
+                    else:
+                        c.sql(f"{ins} UPDATE public.f_items SET price = {price} WHERE iid = {1 + rng.randrange(1000)};")
+                    writer_txns[tid] += 1
+                except Exception as exc:
+                    record_err(f"writer-{tid}: {exc}")
+                    time.sleep(0.1)
+
+        def reader(rid: int) -> None:
+            rng = random.Random(SEED + 500 + rid)
+            while not stop_evt.is_set():
+                try:
+                    vn = view_names[rng.randrange(len(view_names))]
+                    c.sql(f"SELECT count(*) FROM public.{vn};")
+                    c.sql("SELECT view_name, lag_seconds FROM dogpaddle.view_status LIMIT 5;")
+                    reader_qrys[rid] += 2
+                except Exception as exc:
+                    record_err(f"reader-{rid}: {exc}")
+                    time.sleep(0.1)
+
+        def probe() -> None:
+            seq = 0
+            while not stop_evt.is_set():
+                try:
+                    seq += 1
+                    c.sql(f"INSERT INTO public.f_items VALUES ({9_000_000 + seq}, 1, 'hot', 99.5000);")
+                    t_s = time.monotonic()
+                    ok = c.sql("SELECT dogpaddle.wait_for_sync('ps_v0', 15000);")
+                    ms = (time.monotonic() - t_s) * 1000.0
+                    if ok not in ("t", "true"):
+                        record_err(f"probe timeout at seq={seq}: {ok}")
+                    else:
+                        sync_ms.append(ms)
+                except Exception as exc:
+                    record_err(f"probe: {exc}")
+                stop_evt.wait(1.0)
+
+        threads = (
+            [threading.Thread(target=writer, args=(i,), daemon=True) for i in range(4)]
+            + [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(2)]
+            + [threading.Thread(target=probe, daemon=True)]
+        )
+        for t in threads:
+            t.start()
+
+        killed_pool = False
+        killed_dec = False
+        t0 = time.monotonic()
+        next_sample = 0.0
+        print("  elapsed | w_txns | r_qrys | act/err/inv | tot_rss_MB | max_w_MB | jrn_MB | slot_lag_B | max_vlag_B | max_ms")
+        try:
+            while True:
+                elapsed = time.monotonic() - t0
+                if elapsed >= duration / 3 and not killed_pool:
+                    killed_pool = True
+                    os.kill(c.find_latest_pool_pid(0), signal.SIGTERM)
+                    print("  >> injected SIGTERM on pool worker shard 0")
+                if elapsed >= (2 * duration) / 3 and not killed_dec:
+                    killed_dec = True
+                    os.kill(c.backend_pid("dogpaddle decoder"), signal.SIGTERM)
+                    print("  >> injected SIGTERM on shared decoder")
+                if elapsed >= next_sample:
+                    act, err, inv, wrss, jbytes, slag = c.sql(
+                        "SELECT active_views, error_views, invalid_views, workers_rss_mb, journal_bytes, slot_lag_bytes "
+                        "FROM dogpaddle.status()"
+                    ).split("|")
+                    vlag, max_ms = c.sql(
+                        "SELECT COALESCE(MAX(wal_lag_bytes), 0), COALESCE(MAX(last_apply_ms), 0) FROM dogpaddle.view_status"
+                    ).split("|")
+                    rss_map = c.current_rss_mb()
+                    hwm_map = c.peak_rss_mb()
+                    max_w = max(rss_map.values()) if rss_map else 0.0
+                    hwm_max = max(hwm_max, max(hwm_map.values()) if hwm_map else 0.0)
+                    rss_samples.append(float(wrss))
+                    print(
+                        f"  {elapsed:6.1f}s | {sum(writer_txns):6d} | {sum(reader_qrys):6d} | "
+                        f"{act:>3}/{err:>3}/{inv:>3} | {float(wrss):10.1f} | {max_w:8.1f} | "
+                        f"{int(jbytes)/(1024*1024):6.2f} | {(slag or '0'):>10} | {vlag:>10} | {max_ms:>6}"
+                    )
+                    assert int(err) == 0 and int(inv) == 0, f"error/invalid views: {err}/{inv}"
+                    assert int(jbytes) <= 80 * 1024 * 1024, f"journal exceeded cap: {jbytes}"
+                    next_sample += 10.0
+                if elapsed >= duration:
+                    break
+                time.sleep(0.5)
+        finally:
+            stop_evt.set()
+            for t in threads:
+                t.join(timeout=20.0)
+
+        assert not errors, f"unexpected worker/reader/probe errors ({len(errors)}): {errors[:5]}"
+        for name in views:
+            assert c.sql(f"SELECT dogpaddle.wait_for_sync('{name}', 30000);") in ("t", "true"), (
+                f"wait_for_sync timed out for {name}"
+            )
+        _check_all(c, views, "prod-soak-final")
+        dead_info = c.sql(
+            "SELECT relname, n_live_tup, n_dead_tup FROM pg_stat_user_tables "
+            "WHERE relname LIKE 'ps_v%' ORDER BY n_dead_tup DESC LIMIT 5"
+        )
+        print(
+            f"\n[prod-soak] SUMMARY ({duration}s): "
+            f"writer_txns={sum(writer_txns)}, reader_qrys={sum(reader_qrys)}, "
+            f"wait_for_sync_ms p50={_pct(sync_ms,0.5):.1f} p95={_pct(sync_ms,0.95):.1f} p99={_pct(sync_ms,0.99):.1f} (n={len(sync_ms)}), "
+            f"workers_rss_mb start={rss_samples[0]:.1f} mid={rss_samples[len(rss_samples)//2]:.1f} end={rss_samples[-1]:.1f} hwm_max={hwm_max:.1f}"
+        )
+        print(f"  top dead tuples:\n{dead_info}")
+        _drop_all_and_stop(c, views, "prod-soak")
+    print("\nPROD SOAK ACCEPTANCE TEST PASSED!")
 
 
 def main() -> None:
+    import sys
+
+    if os.environ.get("DOGPADDLE_PROD_SOAK") == "1" or "--prod-soak" in sys.argv:
+        run_prod_soak()
+        return
     rng = random.Random(SEED)
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-chaos-fuzz-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
