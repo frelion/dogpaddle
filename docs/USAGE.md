@@ -1,0 +1,279 @@
+# DogPaddle 使用与运维手册（Human & AI Reference）
+
+> 本文档是 **DogPaddle `v0.1.0`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
+> 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
+
+---
+
+## 0. 给 AI 的速查提示词（可直接复制）
+
+```text
+你正在使用 PostgreSQL 18 的 DogPaddle 增量物化视图扩展（schema: dogpaddle）。
+规则：
+1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有 PRIMARY KEY 或 REPLICA IDENTITY FULL。
+2. 用 SELECT dogpaddle.create_streaming_table('schema.name', $$SELECT ...$$); 创建流式表；它是异步冷启动的。
+3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR）。
+4. 禁止在定义 SQL 中写：ORDER BY、LIMIT/OFFSET、DISTINCT ON、窗口函数(OVER)、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、FILTER (WHERE)、FLOAT4/FLOAT8 的 SUM/AVG、TEXT 的 MIN/MAX、非 C collation 的文本比较或 LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。需要排序/分页请在查询流式表时写。
+5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
+6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）和 dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error）。
+7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
+```
+
+---
+
+## 1. 30 秒跑起来
+
+### 方式 A：Docker 镜像（推荐体验）
+
+```bash
+docker run -d --name dogpaddle \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  ghcr.io/frelion/dogpaddle:v0.1.0
+```
+
+镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
+
+### 方式 B：已有 PG 18 预编译包（Linux x86_64）
+
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.0) 下载 `dogpaddle-v0.1.0-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+
+```bash
+sha256sum -c dogpaddle-v0.1.0-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.1.0-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.0-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.0-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+```
+
+修改 `postgresql.conf` 并**重启 PostgreSQL**：
+
+```ini
+shared_preload_libraries = 'dogpaddle'
+wal_level = logical
+
+# 生产建议显式指定目标库与独立持久盘目录（不要放 /tmp）
+dogpaddle.database = 'postgres'
+dogpaddle.storage_dir = '/var/lib/postgresql/dogpaddle_state'
+dogpaddle.worker_pool_size = 4
+dogpaddle.max_memory_mb = 512
+dogpaddle.max_disk_mb = 1024
+```
+
+### 方式 C：源码编译（需要 Rust >= 1.99.1、`cargo-pgrx = 0.20.1`、PG 18）
+
+```bash
+cargo pgrx install --release --pg-config "$(which pg_config)"
+```
+
+### 端到端最小验证
+
+```sql
+CREATE EXTENSION dogpaddle;
+
+-- 1. 准备带主键的普通源表
+CREATE TABLE public.orders (
+    id      BIGINT PRIMARY KEY,
+    region  TEXT NOT NULL,
+    status  TEXT NOT NULL,
+    amount  NUMERIC(12, 2) NOT NULL
+);
+INSERT INTO public.orders VALUES
+    (1, 'east', 'paid', 100.50),
+    (2, 'east', 'paid',  20.00),
+    (3, 'west', 'pending', 50.00);
+
+-- 2. 创建流式表（异步冷启动，立即返回 view_id）
+SELECT dogpaddle.create_streaming_table('public.sales_by_region', $$
+    SELECT region, COUNT(*) AS order_cnt, SUM(amount) AS total_amount
+    FROM public.orders
+    WHERE status = 'paid'
+    GROUP BY region
+$$);
+
+-- 3. 等待冷启动与增量追平（true = 已追平）
+SELECT dogpaddle.wait_for_sync('public.sales_by_region', 10000);
+SELECT * FROM public.sales_by_region ORDER BY region;
+
+-- 4. 写入源表，再同步查询（无需 REFRESH MATERIALIZED VIEW）
+INSERT INTO public.orders VALUES (4, 'west', 'paid', 88.00);
+SELECT dogpaddle.wait_for_sync('public.sales_by_region', 5000);
+SELECT * FROM public.sales_by_region ORDER BY region;
+```
+
+---
+
+## 2. 完整 SQL API 参考
+
+所有用户接口都在 `dogpaddle` schema 下。表名参数支持 `'sales_summary'`（默认 `public`）或 `'analytics.sales_summary'`。
+
+| 对象 | 签名 / 返回 | 说明 | 默认 `PUBLIC` 权限 |
+| --- | --- | --- | --- |
+| 函数 | `dogpaddle.create_streaming_table(table_name text, query_sql text) -> bigint` | 校验 SQL 并创建目标表、索引、防直写触发器与目录记录，返回 `view_id`；冷启动由后台异步执行 | 已回收（仅管理员/授权角色） |
+| 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**：阻塞直到应用完调用时刻已提交的 WAL。追平返回 `true`；超时返回 `false`；视图不存在或处于 `error`/`invalid`/`dropping` **立即抛 `ERROR` 并附带 `last_error`** | 可执行（`SECURITY DEFINER`） |
+| 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步，同时**重置重同步退避计数**（用于从 `error` 恢复）；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
+| 函数 | `dogpaddle.drop_streaming_table(table_name text) -> boolean` | 异步删除流式表、目标表、状态目录、目录记录（若为最后一张视图则一并清理共享槽/Publication/日志） | 已回收 |
+| 函数 | `dogpaddle.status() -> setof record` | 返回 1 行 **16 列**全局健康、内存/磁盘预算与滞后快照 | 已回收 |
+| 视图 | `dogpaddle.view_status` | 返回每个流式表 **28 列**生命周期、进度、吞吐、延迟与血缘信息 | 可 `SELECT` |
+
+> 目标表本身按普通 PostgreSQL 表授权（如 `GRANT SELECT ON public.sales_by_region TO app_reader;`），但内置触发器禁止任何直写 DML / `TRUNCATE`。
+
+### `dogpaddle.status()`（16 列）
+
+| 列名 | 类型 | 含义 |
+| --- | --- | --- |
+| `supervisor_pid` | `int4` | Supervisor BGW PID（`0` 表示未运行） |
+| `decoder_pid` | `int4` | 共享 Decoder BGW PID（无活跃视图时为 `0`） |
+| `pool_workers_alive` | `int4` | 存活的 Pool Worker 数 |
+| `worker_pool_size` | `int4` | 配置的 `dogpaddle.worker_pool_size` |
+| `catalog_epoch` | `int8` | 目录变更单调版本号 |
+| `journal_flushed_lsn` | `text` | 本地变更日志已 `fsync` 落盘的最高 LSN |
+| `journal_bytes` | `int8` | 本地变更日志当前磁盘占用（字节） |
+| `disk_budget_bytes` | `int8` | `dogpaddle.max_disk_mb` 对应字节预算 |
+| `workers_rss_mb` | `float8` | 所有存活 Pool Worker 当前 RSS 之和（MiB） |
+| `memory_budget_mb` | `int4` | 所有 Pool Worker 预算之和（`worker_pool_size * max_memory_mb`） |
+| `active_views` | `int8` | `status = 'active'` 视图数 |
+| `initializing_views` | `int8` | `initializing` / `refresh_requested` / `resyncing` 视图数 |
+| `error_views` | `int8` | `status = 'error'` 视图数（**告警指标**） |
+| `invalid_views` | `int8` | `status = 'invalid'` 视图数（**告警指标**） |
+| `slot_lag_bytes` | `int8` | 共享复制槽 `dogpaddle_slot_shared` 滞后字节数（无槽时为 `NULL`） |
+| `current_wal_lsn` | `text` | 当前 PG WAL LSN |
+
+### `dogpaddle.view_status`（28 列）
+
+- **标识与状态**：`view_id`, `view_name`, `target_schema`, `target_table`, `status`, `phase`, `last_error`, `created_at`, `updated_at`
+- **冷启动进度**：`progress_pct`（`0..100`；`active` 为 `100`，`checkpointing` 为 `99`）, `bootstrap_rows_done`, `bootstrap_rows_est`（基于 `pg_class.reltuples` O(1) 估算）
+- **位点与滞后**：`applied_lsn`, `checkpoint_lsn`, `wal_lag_bytes`, `lag_seconds`, `uncheckpointed_bytes`, `checkpoint_age_sec`
+- **吞吐与稳定性**：`tx_applied_total`, `deltas_applied_total`, `last_apply_ms`, `resync_count`, `last_applied_at`, `last_checkpoint_at`
+- **内核属性与血缘**：`worker_shard`（`view_id % worker_pool_size`）, `write_mode`（`keyed_upsert` 或 `bag_unnest`）, `query_sql`, `source_tables`
+
+---
+
+## 3. SQL 写作契约（Fail-Closed 白名单）
+
+创建时如果命中任何不支持的语法、类型或表属性，**会立即报错拒绝**，绝不静默出错。
+
+### 3.1 源表前提
+
+| 条件 | 要求 | 不满足时怎么修 |
+| --- | --- | --- |
+| 表类型 | 必须是普通表（`relkind = 'r'`）；拒绝分区表、外部表、视图 | 改为引用物理普通表 |
+| 持久化 | 必须是永久 WAL 表（`relpersistence = 'p'`）；拒绝 `UNLOGGED`/`TEMP` | `ALTER TABLE t SET LOGGED;` |
+| 复制标识 | 必须有 `PRIMARY KEY` **或** 开启 `REPLICA IDENTITY FULL` | 加主键或 `ALTER TABLE t REPLICA IDENTITY FULL;` |
+
+### 3.2 支持的数据类型
+
+`BOOL`、`INT2`（`SMALLINT`）、`INT4`（`INTEGER`）、`INT8`（`BIGINT`）、`NUMERIC`、`TEXT` / `VARCHAR` / `BPCHAR`、`BYTEA`、`DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`UUID`。
+
+> **注意**：`FLOAT4` / `FLOAT8`（`REAL` / `DOUBLE PRECISION`）**不能**用于 `SUM` / `AVG`（浮点加减不满足精确可逆撤销）。请改用 `NUMERIC`。
+
+### 3.3 支持的 SQL 语法与算子
+
+- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`。
+- **连接**：多表 `INNER JOIN`、`LEFT OUTER JOIN`、`RIGHT OUTER JOIN`、`FULL OUTER JOIN`。
+- **聚合函数**（支持 `DISTINCT` 参数）：
+  - `COUNT(*)`、`COUNT(x)`
+  - `SUM(x)`、`AVG(x)`：仅限 `INT2`/`INT4`/`INT8`/`NUMERIC`
+  - `MIN(x)`、`MAX(x)`：仅限 `INT2`/`INT4`/`INT8`/`NUMERIC`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`（拒绝依赖 Collation 的文本 `MIN`/`MAX`）
+- **表达式与运算符**：
+  - 比较：`=`、`<>`、`<`、`<=`、`>`、`>=`、`IS [NOT] DISTINCT FROM`（文本 `<`/`<=`/`>`/`>=` **仅限 `C`/`POSIX` Collation**）
+  - 算术与字符串：`+`、`-`、`*`、`/`、一元 `-`、`||`（仅 `TEXT`）
+  - 逻辑与空值：`AND`、`OR`、`NOT`、`IS [NOT] NULL`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`CASE ... WHEN ... THEN ... ELSE ... END`、`COALESCE(...)`
+  - 谓词：`IN (常量/表达式列表)`、`NOT IN (...)`、`BETWEEN`、`LIKE`、`NOT LIKE`
+  - 标量函数（均要求 `IMMUTABLE`）：`LOWER(text)` / `UPPER(text)`（**仅限 `C`/`POSIX` Collation**）、`LENGTH(text)` / `CHAR_LENGTH(text)`、`SUBSTR(text, int[, int])` / `SUBSTRING(...)`、`DATE_TRUNC(text, timestamp)`、`EXTRACT(text, date|timestamp)`
+
+### 3.4 明确拒绝的语法与改写方案
+
+| 不支持 | 替代写法 |
+| --- | --- |
+| `ORDER BY` / `LIMIT` / `OFFSET` | 在流式表定义中去掉，查询结果表时再加 `ORDER BY ... LIMIT ...` |
+| `SELECT DISTINCT ON (...)` | 改用 `SELECT DISTINCT` 或 `GROUP BY` |
+| 窗口函数（`OVER (...)`） | 改用 `GROUP BY` 汇总或在查询端计算 |
+| 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询） | 改写为 `JOIN` 或非递归 `WITH` CTE / `FROM` 派生子查询 |
+| `WITH RECURSIVE`、数据修改 CTE | 拆到普通表或业务逻辑中 |
+| `GROUPING SETS` / `ROLLUP` / `CUBE` | 拆成多条 `GROUP BY` 用 `UNION ALL` 合并 |
+| `AGG(...) FILTER (WHERE ...)` | 改写为 `SUM(CASE WHEN ... THEN ... ELSE 0 END)` |
+| 易变函数（`NOW()`、`CURRENT_TIMESTAMP`、`RANDOM()`） | 禁止进入增量定义，在查询端过滤时间窗口 |
+| `FOR UPDATE` / `FOR SHARE`、RLS | 不支持，改用无锁查询与普通表 |
+
+---
+
+## 4. 配置参数与容量规划
+
+仅暴露 **5 个正交预算参数**（全部有默认值，受 `entropy.py` 门禁守护）：
+
+| 参数 | 默认值 | 生效方式 | 说明 |
+| --- | --- | --- | --- |
+| `dogpaddle.database` | `'postgres'` | 重启 | 挂载的目标数据库名 |
+| `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录（**生产务必指到独立持久盘**） |
+| `dogpaddle.worker_pool_size` | `4` | 重启 | 常驻 Pool Worker 数（`1..64`），视图按 `view_id % K` 分配；冷启动并发自动推导为 `clamp(K/2, 1, 4)` |
+| `dogpaddle.max_memory_mb` | `512` | `SIGHUP` | **单个** Pool Worker 内存预算（MiB，`0` 不限）。总预算 = `worker_pool_size × max_memory_mb` |
+| `dogpaddle.max_disk_mb` | `1024` | `SIGHUP` | 磁盘预算（MiB）：本地日志 FIFO 滚动上限、分段目标（`clamp(M/16, 1, 64)` MiB）与共享槽滞后熔断阈值 |
+
+**内存两级自保**：每个 Pool Worker 每 2s 检查自身 `/proc/self/statm`：
+- 达 **`max_memory_mb` 的 90%** → 提前对脏视图做 Checkpoint 并 `malloc_trim(0)` 回收堆页；
+- 回收后仍达 **120%** → 定向熔断该分片最重视图（置 `status='error'` 并释放状态），保住 PG 主进程与其他视图。
+
+**经验 sizing 参考**（4 vCPU / 15 GB RAM / PG 18.7 `--release` 实测）：4 视图百万行冷启动 ~12–15s、稳态写入约 `38–40k rows/s`（`Pool Workers` 占 ~76–79% CPU，`Decoder` 仅 ~1.7%），10 万行单事务尖刺约 `1s` 追平。
+
+---
+
+## 5. 监控、状态机与故障自愈
+
+### 5.1 推荐监控告警 SQL
+
+```sql
+-- 全局告警：error_views > 0 或 invalid_views > 0 立即报警
+SELECT supervisor_pid, decoder_pid, pool_workers_alive, worker_pool_size,
+       error_views, invalid_views,
+       round((journal_bytes::numeric / NULLIF(disk_budget_bytes, 0)) * 100, 1) AS disk_pct,
+       round((workers_rss_mb::numeric / NULLIF(memory_budget_mb, 0)) * 100, 1) AS mem_pct,
+       slot_lag_bytes
+FROM dogpaddle.status();
+
+-- 排障视图明细：按异常优先排序
+SELECT view_name, status, phase, progress_pct, lag_seconds, wal_lag_bytes,
+       resync_count, worker_shard, last_error
+FROM dogpaddle.view_status
+ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
+```
+
+### 5.2 视图状态与处理手册
+
+| `status` | 含义 | 该怎么做 |
+| --- | --- | --- |
+| `initializing` / `resyncing` / `refresh_requested` | 正在冷启动或重同步 | 看 `phase` 与 `progress_pct`；失败会自动按 `1s→2s→4s→8s→16s→30s` 指数退避重试，最多 5 次 |
+| `active` | 正常运行并实时追平 | 关注 `lag_seconds` 与 `wal_lag_bytes` |
+| `error` | **熔断停机**（保住 PG 主库） | 看 `last_error` 定位原因并修复后，执行 `SELECT dogpaddle.refresh_streaming_table('视图名');` 恢复 |
+| `invalid` | 源表发生**破坏性 DDL**（删表、改/删已引用列） | 流式表定义已失效，需 `drop_streaming_table` 后按新表结构重建 |
+| `dropping` | 正在异步清理资源 | 等待几百毫秒自动消失 |
+
+### 5.3 常见 `last_error` 处理
+
+| `last_error` 关键词 | 原因 | 修复动作 |
+| --- | --- | --- |
+| `exceeded 120% of dogpaddle.max_memory_mb` | 单 Pool Worker RSS 触发防 OOM 熔断 | 调大 `dogpaddle.max_memory_mb` 或 `worker_pool_size` 后 `reload`，再 `refresh_streaming_table` |
+| `automatic resync failed after 5 consecutive attempts` | 冷启动连续失败 5 次自动止损 | 查看 PG 日志根因（磁盘满、权限、源表问题）修复后 `refresh_streaming_table` |
+| `WAL replication slot ... exceeded dogpaddle.max_disk_mb` | 共享槽 WAL 滞后超磁盘预算已删槽熔断 | 确认 Decoder 正常与磁盘空间，必要时调大 `max_disk_mb` 并 `reload`，对受影响视图执行 `refresh_streaming_table` |
+| `source table ... altered/dropped by DDL` | 源表执行了破坏性 DDL（注意：增删未引用列**不会**触发熔断） | `drop_streaming_table` 后按新 schema 重建 |
+
+### 5.4 主备切换（HA）与紧急回滚
+
+- **主备切换**：备库在恢复期间不启动任何 `dogpaddle` 后台进程；`pg_ctl promote` 升主后，Supervisor 自动重建共享槽、安全重置本地日志（先写 `trimmed_lsn` 再清旧段），并自动冷启动自愈视图。
+- **紧急回滚 / 彻底卸载**：从 `postgresql.conf` 的 `shared_preload_libraries` 移除 `dogpaddle` 并重启 PostgreSQL；如需清理残留复制槽：
+  ```sql
+  SELECT pg_drop_replication_slot('dogpaddle_slot_shared')
+  WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared');
+  ```
+
+---
+
+## 6. 常见踩坑
+
+1. **裸查结果表不报错**：视图进入 `error` 或 `invalid` 后，直接 `SELECT * FROM 目标表` 会读到**熔断前最后一次提交的旧快照**（保护读看板不 500）。强一致场景必须调用 `dogpaddle.wait_for_sync()` 或接 `error_views`/`invalid_views` 告警。
+2. **创建是异步的**：`create_streaming_table()` 返回 `view_id` 不代表数据已灌完，立即查可能是空的；请用 `wait_for_sync()` 或检查 `view_status.status = 'active'`。
+3. **`NUMERIC` 尾部零差异**：增量结果规范化存储（如 `120.5`），原生 SQL 可能显示 `120.50`；数值完全等价，`EXCEPT ALL` 为 0 差异。
+4. **源表 `TRUNCATE` 会自动重同步**：无需手工介入，但会导致该视图短暂进入 `resyncing`。
+5. **非超级用户默认权限**：普通角色默认可查 `dogpaddle.view_status` 和调用 `dogpaddle.wait_for_sync()`；管理函数与 `dogpaddle.views` / `dogpaddle.view_sources` 已对 `PUBLIC` 回收。
+6. **避免把 `dogpaddle.storage_dir` 与 `pg_wal` 放同一小盘**：DBSP 溢写、Checkpoint 和本地日志都会写该目录；若被系统或手动删掉 Checkpoint 目录，视图会自动冷启动自愈，但会产生全表扫描 I/O。
+7. **当前已知边界**：验证规模为百万行级底表与分钟级高压压测；千万行级冷启动耗时与数小时连续运行建议先在预发环境用真实业务数据量压测一次。

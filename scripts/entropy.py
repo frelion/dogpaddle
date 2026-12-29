@@ -23,7 +23,7 @@ BASELINE_PATH = ROOT / "entropy-baseline.json"
 CRATES_DIR = ROOT / "crates"
 TESTS_DIR = ROOT / "tests"
 CONFIG_RS = ROOT / "crates/pgext/src/kernel/config.rs"
-DOC_PATHS = [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "docs/ARCHITECTURE.md"]
+DOC_PATHS = [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "docs/ARCHITECTURE.md", ROOT / "docs/USAGE.md"]
 UNSAFE_ALLOWLIST = (
     "crates/pgext/src/kernel/",
     "crates/pgext/src/lib.rs",
