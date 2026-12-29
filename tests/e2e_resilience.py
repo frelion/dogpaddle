@@ -192,6 +192,12 @@ def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) ->
     off = c.log_offset()
     os.kill(stopped_pid, signal.SIGSTOP)
     try:
+        tier_applied_u64 = int(
+            c.sql(
+                "SELECT (applied_lsn - '0/0'::pg_lsn)::bigint "
+                "FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'"
+            )
+        )
         for i in range(30):
             c.sql(f"INSERT INTO public.orders VALUES ({200 + i}, 1, 'pending', 'bulk', 1.000000, repeat('X', 90000));")
         c.sql("INSERT INTO public.customers VALUES (99, 'trimmed', 'short');")
@@ -200,9 +206,10 @@ def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) ->
 
         trimmed_file = c.storage / "journal" / "trimmed_lsn"
         c.wait_until(
-            trimmed_file.exists,
+            lambda: trimmed_file.exists()
+            and int.from_bytes(trimmed_file.read_bytes(), "little") > tier_applied_u64,
             timeout=10.0,
-            err_msg="rolling journal GC did not write trimmed_lsn",
+            err_msg="rolling journal GC did not trim past paused shard applied_lsn",
         )
     finally:
         os.kill(stopped_pid, signal.SIGCONT)
@@ -210,7 +217,11 @@ def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) ->
     c.catchup("cust_tier_cnt")
     c.assert_equal("cust_tier_cnt", TIER_SQL, "t5-resynced-shard")
     c.assert_equal("sales_summary", SALES_SQL, "t5-sales-final")
-    assert "auto-resyncing via cold-start snapshot" in c.log_since(off)
+    c.wait_until(
+        lambda: "auto-resyncing via cold-start snapshot" in c.log_since(off),
+        timeout=5.0,
+        err_msg="missing auto-resync log after rolling journal trim",
+    )
     print("  -> PASS (unpaused shard unaffected; lagged shard auto-resynced to 0 diffs)")
 
 

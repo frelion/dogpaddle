@@ -8,7 +8,7 @@
   "test_harness_violations": 0,
   "propagation_cost_pct": 25.76,
   "rust_clone_pct": 10.68,
-  "py_clone_pct": 1.68,
+  "py_clone_pct": 1.67,
   "pub_trait_count": 19,
   "public_guc_count": 5,
   "max_nesting_depth": 5,
