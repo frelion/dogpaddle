@@ -26,12 +26,10 @@ SOAK_SEC = int(os.environ.get("DOGPADDLE_SOAK_SEC", "15"))
 
 BASE_OVERRIDES = {
     "dogpaddle.min_spill_bytes": "0",
-    "dogpaddle.max_rss_mb": "256",
+    "dogpaddle.max_memory_mb": "256",
     "dogpaddle.checkpoint_interval_tx": "20",
     "dogpaddle.checkpoint_interval_sec": "60",
-    "dogpaddle.journal_segment_mb": "1",
-    "dogpaddle.max_journal_mb": "64",
-    "dogpaddle.max_slot_lag_kb": "1048576",
+    "dogpaddle.max_disk_mb": "16",
 }
 
 
@@ -290,7 +288,7 @@ def run_soak_curve(
 
 def main() -> None:
     rng = random.Random(SEED)
-    conf = "dogpaddle.worker_pool_size = 2\ndogpaddle.max_bootstrap_workers = 2\n"
+    conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-chaos-fuzz-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
         views, state = run_sqlancer_fuzz(c, rng)
         run_jepsen_chaos(c, views, rng, state)

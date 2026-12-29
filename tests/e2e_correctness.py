@@ -578,7 +578,7 @@ def test_m4_1_sql_extensions(c: PgCluster) -> None:
 
 
 def main() -> None:
-    conf = "dogpaddle.worker_pool_size = 2\ndogpaddle.max_bootstrap_workers = 2\n"
+    conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
         test_fail_closed(c)
         test_join_toast_numeric_and_edge_cases(c)

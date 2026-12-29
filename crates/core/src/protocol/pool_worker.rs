@@ -232,6 +232,11 @@ fn reconcile_shard<C, J, K, D, O>(
         }
     }
 
+    let assigned_count = active_views.len().max(1);
+    let per_view_rss = cfg
+        .max_rss_bytes
+        .map(|total| (total / assigned_count as u64).max(64 * 1024 * 1024));
+
     for view in active_views {
         // Skip already-mounted views unless their catalog checkpoint was externally replaced.
         if let Some(existing) = mounted.get(&view.view_id)
@@ -243,7 +248,7 @@ fn reconcile_shard<C, J, K, D, O>(
             old.engine.shutdown();
         }
 
-        match try_warm_mount(&view, deps, cfg) {
+        match try_warm_mount(&view, deps, cfg, per_view_rss) {
             Ok(mv) => {
                 mounted.insert(view.view_id, mv);
             }
@@ -262,6 +267,7 @@ fn try_warm_mount<C, J, K, D, O>(
     view: &ViewRecord,
     deps: &PoolWorkerDeps<'_, C, J, K, D, O>,
     cfg: SessionConfig,
+    per_view_max_rss: Option<u64>,
 ) -> Result<MountedView<C::Engine, J::Reader>, String>
 where
     C: ComputeEngineFactory,
@@ -301,7 +307,7 @@ where
         .spawn(EngineLaunchConfig {
             plan: view.plan.clone(),
             workers: 1,
-            max_rss_bytes: cfg.max_rss_bytes,
+            max_rss_bytes: per_view_max_rss,
             storage: Some(StorageSpec {
                 dir: view_dir,
                 min_spill_bytes: cfg.min_spill_bytes,

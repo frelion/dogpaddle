@@ -41,6 +41,7 @@ RATCHET_KEYS = (
     "rust_clone_pct",
     "py_clone_pct",
     "pub_trait_count",
+    "public_guc_count",
     "max_nesting_depth",
     "unexplained_swallow",
 )
@@ -301,22 +302,39 @@ def audit_nesting_and_hygiene(rs_files: list[Path]) -> dict:
     }
 
 
-def audit_docs() -> tuple[int, list[str]]:
+def parse_gucs() -> tuple[set[str], set[str]]:
+    src = CONFIG_RS.read_text(encoding="utf-8")
+    public_gucs: set[str] = set()
+    hidden_gucs: set[str] = set()
+    for m in re.finditer(r"GucRegistry::define_\w+_guc\s*\((.*?)\);", src, re.S):
+        body = m.group(1)
+        name_m = re.search(r'c"dogpaddle\.([a-z0-9_]+)"', body)
+        if not name_m:
+            continue
+        name = name_m.group(1)
+        if "NO_SHOW_ALL" in body:
+            hidden_gucs.add(name)
+        else:
+            public_gucs.add(name)
+    return public_gucs, hidden_gucs
+
+
+def audit_docs() -> tuple[int, int, list[str]]:
     issues: list[str] = []
     md_files = [p for p in ROOT.glob("*.md")] + list((ROOT / "docs").rglob("*.md"))
     if len(md_files) > 4:
         issues.append(f"markdown doc count {len(md_files)} > 4: {[rel(p) for p in md_files]}")
-    guc_src = {
-        g.split(".", 1)[1]
-        for g in re.findall(r'c"(dogpaddle\.[a-z0-9_]+)"', CONFIG_RS.read_text(encoding="utf-8"))
-    }
+    public_gucs, hidden_gucs = parse_gucs()
+    all_gucs = public_gucs | hidden_gucs
     doc_txt = "\n".join(p.read_text(encoding="utf-8") for p in DOC_PATHS if p.exists())
     guc_doc = set(re.findall(r"dogpaddle\.([a-z0-9_]+)", doc_txt))
-    for missing in sorted(guc_src - guc_doc):
-        issues.append(f"undocumented GUC: dogpaddle.{missing}")
-    for stale in sorted(guc_doc - guc_src - KNOWN_NON_GUC):
+    for missing in sorted(public_gucs - guc_doc):
+        issues.append(f"undocumented public GUC: dogpaddle.{missing}")
+    for stale in sorted(guc_doc - all_gucs - KNOWN_NON_GUC):
         issues.append(f"stale/unknown identifier in docs: dogpaddle.{stale}")
-    return len(issues), issues
+    for bad in sorted(g for g in public_gucs if g.endswith(("_kb", "_bytes"))):
+        issues.append(f"inconsistent unit in public GUC (use _mb): dogpaddle.{bad}")
+    return len(public_gucs), len(issues), issues
 
 
 def run_clippy_cognitive() -> tuple[int, list[str]]:
@@ -401,7 +419,7 @@ def collect(skip_clippy: bool) -> dict:
     py_clone_pct, py_top_clones = compute_clones(py_files, rust_prod=False)
     trait_cnt, zero_test_cnt, zero_test_details = audit_traits(rs_files)
     hyg = audit_nesting_and_hygiene(rs_files)
-    doc_drift, doc_details = audit_docs()
+    public_guc_cnt, doc_drift, doc_details = audit_docs()
     harness_bad, harness_details = audit_test_harness(py_files)
     if skip_clippy:
         cog_cnt, cog_details = 0, ["skipped (--skip-clippy)"]
@@ -420,6 +438,7 @@ def collect(skip_clippy: bool) -> dict:
         "rust_clone_pct": rust_clone_pct,
         "py_clone_pct": py_clone_pct,
         "pub_trait_count": trait_cnt,
+        "public_guc_count": public_guc_cnt,
         "max_nesting_depth": hyg["max_nesting_depth"],
         "unexplained_swallow": hyg["unexplained_swallow"],
     }
@@ -458,7 +477,7 @@ def evaluate(data: dict, base: dict | None, skip_clippy: bool) -> tuple[list[str
     if not skip_clippy:
         hard_keys.insert(1, "cognitive_complexity")
     hard_fails = [k for k in hard_keys if m[k] != 0]
-    ratc_fails = [k for k in RATCHET_KEYS if base is not None and m[k] > base[k]]
+    ratc_fails = [k for k in RATCHET_KEYS if base is not None and k in base and m[k] > base[k]]
     return hard_fails, ratc_fails
 
 
@@ -479,7 +498,7 @@ def print_ledger(data: dict, base: dict | None, skip_clippy: bool, show_diag: bo
         extra = f" -> {'; '.join(d[k][:3])}" if status == "FAIL" and d[k] else ""
         print(f"[HARD] {k:28s}: {m[k]:6}  (limit: 0)    {status}{extra}")
     for k in RATCHET_KEYS:
-        b = base[k] if base else m[k]
+        b = base.get(k, m[k]) if base else m[k]
         status = "PASS" if m[k] <= b else "REGR"
         hint = ""
         if k == "rust_clone_pct" and d["rust_top_clones"]:

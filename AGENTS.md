@@ -70,15 +70,15 @@ flowchart TB
    - 目标表增量写回与更新 `dogpaddle.views.applied_lsn` 必须在**同一个 PG 事务**内提交；
    - 共享解码与视图消费通过本地分段变更日志（Change Journal）解耦，维持三段不变量：
      - **PG ↔ 本地日志**：`slot.confirmed_flush_lsn <= journal.flushed_lsn`（Decoder 仅在帧带 CRC32 落盘 `fsync` 后立即推进 PG 槽位，不让慢视图钉住 `pg_wal`）；
-     - **本地日志滚动保留**：`journal` 正常按 `min(active 视图 checkpoint_lsn)` 清理旧段，超 `dogpaddle.max_journal_mb` 按 FIFO 滚动淘汰（零中心化驱逐），落后视图读到 `Trimmed` 后自动冷启动自愈；
+     - **本地日志滚动保留**：`journal` 正常按 `min(active 视图 checkpoint_lsn)` 清理旧段，超 `dogpaddle.max_disk_mb` 按 FIFO 滚动淘汰（零中心化驱逐），落后视图读到 `Trimmed` 后自动冷启动自愈；
      - **单视图内部**：`view.checkpoint_lsn <= view.applied_lsn`，Checkpoint 走两阶段轮换（**写新 CP 到盘 → PG 提交新 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP**）；
    - 崩溃热恢复时，`(checkpoint_lsn, applied_lsn]` 区间直接从本地日志喂给 DBSP 恢复状态（**静默重放**），绝不重复写入 PG 目标表，也无需回溯 PG WAL。
 5. **Fail-Closed 白名单原则**：
    - 不支持的 SQL 语法、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、非 `C`/`POSIX` Collation 的文本排序/最值、非普通表（分区/外部/UNLOGGED/TEMP/视图）、无主键且未开 `REPLICA IDENTITY FULL` 的源表，一律在创建时明确报错拒绝；
    - 源表发生 `ALTER`/`DROP` 时通过 Event Trigger 自动将关联视图置为 `invalid` 并停止其 Worker。
 6. **防 OOM 与防撑爆磁盘**：
-   - 所有视图 DBSP 实例必须启用磁盘溢写与 `max_rss_bytes` 软上限；
-   - 本地变更日志受 `dogpaddle.max_journal_mb` 滚动上限保护；共享 PG 槽保留 `dogpaddle.max_slot_lag_kb` 兜底熔断以防 Decoder 异常停摆。
+   - 所有视图 DBSP 实例必须启用磁盘溢写并受 Pool Worker 进程级 `dogpaddle.max_memory_mb` 软上限均摊约束；
+   - 本地变更日志滚动上限与共享 PG 槽兜底熔断统一受 `dogpaddle.max_disk_mb` 保护。
 
 ---
 

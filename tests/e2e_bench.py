@@ -280,7 +280,6 @@ def bench_hot_table_many_views(c: PgCluster) -> None:
 def main() -> None:
     conf = (
         "dogpaddle.worker_pool_size = 2\n"
-        "dogpaddle.max_bootstrap_workers = 2\n"
         "dogpaddle.checkpoint_interval_tx = 500\n"
     )
     with PgCluster("dogpaddle-bench-", PORT, conf) as c:

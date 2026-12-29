@@ -135,8 +135,8 @@ fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
     O: SupervisorObserver,
 {
     let reason = format!(
-        "WAL replication slot '{SHARED_SLOT_NAME}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_slot_lag_kb ({} KiB); circuit breaker tripped and shared slot dropped",
-        limit_bytes / 1024
+        "WAL replication slot '{SHARED_SLOT_NAME}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_disk_mb ({} MiB); circuit breaker tripped and shared slot dropped",
+        limit_bytes / (1024 * 1024)
     );
     deps.observer.warn(&format!("dogpaddle: {reason}"));
     // Update catalog status BEFORE blocking on worker/decoder termination.

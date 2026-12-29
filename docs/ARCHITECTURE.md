@@ -70,7 +70,7 @@ flowchart LR
 - **共享内存 `SetLatch` 主动唤醒**：Pool Worker PID 注册在 `PgAtomic` 数组中，Decoder 刷盘或目录 `CATALOG_EPOCH` 变更时直接 `SetLatch` 秒级唤醒，空闲保持 `200ms` 低开销等待。
 - **本地日志两轮 GC（Supervisor 每 ~150ms 触发，永不删活跃尾段）**：
   - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
-  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_journal_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
+  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_disk_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
 - **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
 - **单视图两阶段 Checkpoint**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP。即使目录提交失败，旧 CP 仍完好无损。
 - **运行态观测**：`dogpaddle.status()` 输出全局健康快照（Supervisor PID、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；`dogpaddle.view_status` 输出单视图 `wal_lag_bytes` 与 `uncheckpointed_bytes`。
@@ -116,7 +116,7 @@ flowchart TB
 2. **事务外建槽**：`dogpaddle.create_streaming_table()` 只校验 SQL、建结果表并写目录提交；共享槽由 Decoder BGW 创建，冷启动一致点由一次性 Bootstrap Worker 使用短生命周期临时槽导出快照后立即删除。
 3. **原子落盘与位点单调**：目标表 delta 写回与 `dogpaddle.views.applied_lsn` 更新必须在同一 PG 事务内提交；严格维护第 2.2 节三段不变量。
 4. **Fail-Closed 白名单与双保险 DDL 熔断**：不支持的 SQL、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、文本 `MIN`/`MAX` 及非 `C`/`POSIX` Collation 排序、非普通/非永久表、无主键且未开 `REPLICA IDENTITY FULL` 的源表一律拒绝；源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid`，`pgoutput` `Relation` 消息逐列校验 schema drift，`TRUNCATE` 触发冷启动重同步。
-5. **防 OOM 与防撑爆磁盘**：全视图启用 DBSP 磁盘溢写与 `max_rss_bytes`；本地变更日志受 `dogpaddle.max_journal_mb` 滚动上限保护；共享 PG 槽保留 `dogpaddle.max_slot_lag_kb` 兜底熔断。
+5. **防 OOM 与防撑爆磁盘**：全视图启用 DBSP 磁盘溢写，内存按 Pool Worker 进程级 `dogpaddle.max_memory_mb` 均摊约束；本地变更日志滚动上限与共享 PG 槽滞后熔断统一受 `dogpaddle.max_disk_mb` 保护。
 
 ---
 

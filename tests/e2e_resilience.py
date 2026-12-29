@@ -34,12 +34,10 @@ TIER_SQL = "SELECT tier, COUNT(*) AS cnt FROM public.customers GROUP BY tier"
 
 BASE_OVERRIDES = {
     "dogpaddle.min_spill_bytes": "0",
-    "dogpaddle.max_rss_mb": "256",
+    "dogpaddle.max_memory_mb": "256",
     "dogpaddle.checkpoint_interval_tx": "5",
     "dogpaddle.checkpoint_interval_sec": "60",
-    "dogpaddle.journal_segment_mb": "1",
-    "dogpaddle.max_journal_mb": "64",
-    "dogpaddle.max_slot_lag_kb": "1048576",
+    "dogpaddle.max_disk_mb": "16",
 }
 
 
@@ -184,8 +182,8 @@ def test_missing_checkpoint_dir_self_heal(c: PgCluster, sales_id: int) -> None:
 
 
 def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) -> None:
-    print("[5/7] Rolling local journal trim (max_journal_mb=1) + shard auto-resync...")
-    c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_journal_mb": "1"})
+    print("[5/7] Rolling local journal trim (max_disk_mb=1) + shard auto-resync...")
+    c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "1"})
     stopped_pid = c.find_latest_pool_pid(tier_shard)
     off = c.log_offset()
     os.kill(stopped_pid, signal.SIGSTOP)
@@ -214,16 +212,26 @@ def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) ->
 
 def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
     print("[6/7] WAL replication slot lag circuit breaker (SIGHUP reload)...")
+    shown = sorted(
+        line.split("|", 1)[0]
+        for line in c.sql("SHOW ALL").splitlines()
+        if line.startswith("dogpaddle.")
+    )
+    assert shown == [
+        "dogpaddle.database",
+        "dogpaddle.max_disk_mb",
+        "dogpaddle.max_memory_mb",
+        "dogpaddle.storage_dir",
+        "dogpaddle.worker_pool_size",
+    ], f"unexpected public GUCs in SHOW ALL: {shown}"
     c.reload_gucs(
         {
             **BASE_OVERRIDES,
             "dogpaddle.checkpoint_interval_tx": "10000",
             "dogpaddle.checkpoint_interval_sec": "3600",
-            "dogpaddle.max_slot_lag_kb": "64",
+            "dogpaddle.max_disk_mb": "1",
         }
     )
-    # On fast --release runs the lag may already exceed 64 KiB right after reload,
-    # tripping the fuse immediately before we can SIGSTOP the Decoder.
     dec_pid_str = c.sql(
         "SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle decoder' LIMIT 1"
     )
@@ -236,12 +244,12 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
             resumed = True
     try:
         if not resumed:
-            for i in range(12):
-                oid = 500 + i
-                c.sql(
-                    f"INSERT INTO public.orders VALUES ({oid}, 1, 'pending', 'bulk', 1.000000, "
-                    f"(SELECT string_agg(md5(g::text || '{oid}'), '') FROM generate_series(1, 400) g));"
-                )
+            c.sql(
+                "INSERT INTO public.orders "
+                "SELECT 500 + i, 1, 'pending', 'bulk', 1.000000, "
+                "(SELECT string_agg(md5(g::text || ':' || i::text), '') FROM generate_series(1, 400) g) "
+                "FROM generate_series(1, 200) i;"
+            )
 
         def fuse_tripped() -> bool:
             nonlocal resumed
@@ -257,7 +265,7 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
             slot_cnt = int(
                 c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")
             )
-            return status == "error" and slot_cnt == 0 and "max_slot_lag_kb" in last_err and "circuit breaker" in last_err
+            return status == "error" and slot_cnt == 0 and "max_disk_mb" in last_err and "circuit breaker" in last_err
 
         c.wait_until(fuse_tripped, timeout=20.0, interval=0.1, err_msg="WAL lag circuit breaker did not trip")
     finally:
@@ -298,7 +306,7 @@ def test_cleanup_and_fast_stop(c: PgCluster, sales_id: int) -> None:
 
 
 def main() -> None:
-    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.max_bootstrap_workers = 2\n"
+    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\n"
     with PgCluster("dogpaddle-resilience-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
         sales_id, tier_id = test_spill_and_initial_checkpoint(c)
         test_checkpoint_rotation_and_sigterm_warm_resume(c, sales_id % POOL_SIZE)

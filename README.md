@@ -33,9 +33,9 @@ npx svg-term-cli --in docs/demo/demo.cast --out docs/demo/demo.svg --window --wi
   - `crates/engine`（`dogpaddle-engine`）：只依赖 `core` + `dbsp`（零拷贝 `DbspRow` 桥接、按算子拆分的电路编译器、信号屏蔽隔离线程、Spill / 两阶段 Checkpoint / GC）。
   - `crates/pgext`（`dogpaddle`）：唯一依赖 `pgrx` / `libpq` 的外层适配与组合根（`kernel/` 薄 `unsafe` 笼子、`frontend/` 纯安全 Rust 校验翻译、`catalog/` 目录与 DDL 熔断、`sink/` 写回适配器、`control/` BGW 装配）。
 - **生产级持久化与自保护**：
-  - **DBSP 磁盘溢写与内存软上限**：`dogpaddle.storage_dir`、`dogpaddle.min_spill_bytes`、`dogpaddle.max_rss_mb`。
+  - **DBSP 磁盘溢写与进程级内存预算**：`dogpaddle.storage_dir`、`dogpaddle.max_memory_mb`（按 Pool Worker 进程动态均摊至活跃视图）。
   - **两阶段 Checkpoint 与静默重放热恢复**：严格维护 `slot.confirmed_flush_lsn <= checkpoint_lsn <= applied_lsn`；重启或 `kill -9` 后热恢复并静默重放 `(checkpoint_lsn, applied_lsn]`（不重复写 PG 目标表）；Checkpoint 缺失或损坏时自动降级冷启动重同步。
-  - **WAL 复制槽积压熔断**：Supervisor BGW 实时监控 `pg_replication_slots`，超 `dogpaddle.max_slot_lag_kb` 立即置 `error`、停 Worker 并删槽。
+  - **本地日志滚动上限与 WAL 兜底熔断**：统一受 `dogpaddle.max_disk_mb` 约束，超限按 FIFO 淘汰旧段并自动重同步落后视图；共享槽滞后超限时置 `error`、停 Worker 并删槽。
   - **防误操作与 DDL 熔断**：目标表默认阻断直接 DML/`TRUNCATE`；源表 `ALTER`/`DROP` 由 Event Trigger 自动置 `invalid` 并释放复制槽与磁盘目录。
 
 ## 架构概览
@@ -87,20 +87,17 @@ SELECT dogpaddle.drop_streaming_table('sales_summary');
 
 ## 配置参数（`postgresql.conf`）
 
+仅暴露 **5 个正交预算参数**（全部有安全默认值，零配置可跑；受 `entropy.py` `public_guc_count` 门禁守护）：
+
 | 参数 | 默认值 | 生效方式 | 说明 |
 | --- | --- | --- | --- |
-| `dogpaddle.enabled` | `on` | 重启 | 是否启动 Supervisor BGW |
-| `dogpaddle.database` | `'postgres'` | 重启 | BGW 连接的数据库名 |
-| `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 磁盘溢写与 Checkpoint 存储根目录 |
-| `dogpaddle.min_spill_bytes` | `65536` | `SIGHUP` | DBSP 批次溢写阈值（字节，`0` 表示积极溢写） |
-| `dogpaddle.max_rss_mb` | `512` | `SIGHUP` | 单视图 DBSP 内存软上限（MiB，`0` 表示不限） |
-| `dogpaddle.checkpoint_interval_tx` | `100` | `SIGHUP` | 每累计多少个源事务做一次 Checkpoint（`0` 禁用计数触发） |
-| `dogpaddle.checkpoint_interval_sec` | `30` | `SIGHUP` | 距上次 Checkpoint 超过多少秒自动做一次 Checkpoint（`0` 禁用时间触发） |
-| `dogpaddle.max_slot_lag_kb` | `1048576` (1 GiB) | `SIGHUP` | 共享复制槽 WAL 积压兜底熔断阈值（KiB，`0` 禁用） |
-| `dogpaddle.max_journal_mb` | `1024` (1 GiB) | `SIGHUP` | 本地变更日志总大小滚动上限（MiB，超限按 FIFO 淘汰最老段，落后视图自动冷启动自愈） |
-| `dogpaddle.journal_segment_mb` | `64` | `SIGHUP` | 单个本地变更日志分段文件的切段目标大小（MiB） |
-| `dogpaddle.worker_pool_size` | `4` | 重启 | 固定常驻 View Pool Worker 进程数（`active` 视图按 `view_id % K` 分片托管） |
-| `dogpaddle.max_bootstrap_workers` | `2` | `SIGHUP` | 并发冷启动/重同步 Bootstrap 短进程上限 |
+| `dogpaddle.database` | `'postgres'` | 重启 | 挂载的目标数据库名 |
+| `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录 |
+| `dogpaddle.worker_pool_size` | `4` | 重启 | 常驻计算进程数（`1..64`），`bootstrap` 并发自动推导为 `clamp(K/2, 1, 4)` |
+| `dogpaddle.max_memory_mb` | `512` | `SIGHUP` | 每个 Pool Worker 进程内存软上限（MiB，`0` 不限），按活跃视图数动态均摊 |
+| `dogpaddle.max_disk_mb` | `1024` | `SIGHUP` | 磁盘预算（MiB）：同时作为本地日志滚动上限、分段目标（`clamp(M/16, 1, 64)` MiB）与共享槽 WAL 滞后熔断阈值 |
+
+> 禁用扩展只需从 `shared_preload_libraries` 移除 `dogpaddle`；底层调优与测试钩子已通过 `NO_SHOW_ALL` 隐藏。
 
 ## 开发与测试（PG 18）
 
