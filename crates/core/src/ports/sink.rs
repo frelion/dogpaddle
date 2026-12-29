@@ -37,6 +37,7 @@ pub trait DeltaSink {
         &self,
         view: &ViewRecord,
         end_lsn: Lsn,
+        _tx_count: u64,
         produce: &mut DeltaStreamProducer<'_>,
     ) -> Result<(), String> {
         let mut all = Vec::new();

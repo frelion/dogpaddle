@@ -414,18 +414,64 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
     c.catchup("st_bag")
     c.assert_equal("st_bag", BAG_SQL, "st_bag-post-refresh")
 
-    sup_pid, active_cnt, invalid_cnt, wal_lsn = c.sql(
-        "SELECT supervisor_pid, active_views, invalid_views, current_wal_lsn FROM dogpaddle.status()"
+    (
+        sup_pid,
+        dec_pid,
+        pool_alive,
+        pool_size,
+        journal_bytes,
+        disk_budget,
+        workers_rss,
+        mem_budget,
+        active_cnt,
+        invalid_cnt,
+        wal_lsn,
+    ) = c.sql(
+        "SELECT supervisor_pid, decoder_pid, pool_workers_alive, worker_pool_size, "
+        "journal_bytes, disk_budget_bytes, workers_rss_mb, memory_budget_mb, "
+        "active_views, invalid_views, current_wal_lsn FROM dogpaddle.status()"
     ).split("|")
-    assert int(sup_pid) > 0 and int(active_cnt) == 7 and int(invalid_cnt) == 1 and wal_lsn
+    assert int(sup_pid) > 0 and int(dec_pid) > 0, (sup_pid, dec_pid)
+    assert int(pool_alive) == int(pool_size) and int(pool_size) == 2, (pool_alive, pool_size)
+    assert int(journal_bytes) >= 0 and int(disk_budget) > 0, (journal_bytes, disk_budget)
+    assert float(workers_rss) > 0 and int(mem_budget) > 0, (workers_rss, mem_budget)
+    assert int(active_cnt) == 7 and int(invalid_cnt) == 1 and wal_lsn
+
     vs_cnt = int(
         c.sql(
             "SELECT count(*) FROM dogpaddle.view_status "
-            "WHERE status = 'active' AND wal_lag_bytes IS NOT NULL"
+            "WHERE status = 'active' AND phase = 'streaming' AND progress_pct = 100 "
+            "AND wal_lag_bytes IS NOT NULL AND lag_seconds IS NOT NULL "
+            "AND worker_shard >= 0 AND write_mode IN ('keyed_upsert', 'bag_unnest') "
+            "AND length(query_sql) > 0 AND array_length(source_tables, 1) >= 1"
         )
     )
-    assert vs_cnt == 7, f"expected 7 active view_status rows, got {vs_cnt}"
-    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status all verified)")
+    assert vs_cnt == 7, f"expected 7 active view_status rows with dashboard fields, got {vs_cnt}"
+
+    tx_tot, dlt_tot, srcs, wmode, resync_sales = c.sql(
+        "SELECT tx_applied_total, deltas_applied_total, array_to_string(source_tables, ','), write_mode, resync_count "
+        "FROM dogpaddle.view_status WHERE view_name = 'sales_summary'"
+    ).split("|")
+    assert int(tx_tot) > 0 and int(dlt_tot) > 0, (tx_tot, dlt_tot)
+    assert "customers" in srcs and "orders" in srcs, srcs
+    assert wmode == "keyed_upsert", wmode
+    # sales_summary saw 2 TRUNCATE public.orders; st_bag saw 1 refresh; st_distinct saw 0.
+    assert int(resync_sales) == 2, resync_sales
+    assert int(c.sql("SELECT resync_count FROM dogpaddle.view_status WHERE view_name = 'st_bag'")) == 1
+    assert int(c.sql("SELECT resync_count FROM dogpaddle.view_status WHERE view_name = 'st_distinct'")) == 0
+
+    # Read-your-own-writes sync barrier: insert a row and immediately verify via wait_for_sync.
+    c.sql("INSERT INTO public.customers VALUES (9001, 'SyncCust', 'gold');")
+    c.sql("INSERT INTO public.orders VALUES (9001, 9001, 'paid', 42.500000);")
+    synced = c.sql("SELECT dogpaddle.wait_for_sync('sales_summary', 10000)")
+    assert synced in ("t", "true"), f"expected wait_for_sync=true, got {synced}"
+    c.assert_equal("sales_summary", SALES_SQL, "sales_summary-after-wait-for-sync")
+
+    err_missing = c.sql("SELECT dogpaddle.wait_for_sync('no_such_view', 1000)", expect_error=True)
+    assert "not found" in err_missing, err_missing
+    err_invalid = c.sql("SELECT dogpaddle.wait_for_sync('st_join3', 1000)", expect_error=True)
+    assert "invalid" in err_invalid, err_invalid
+    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status, wait_for_sync all verified)")
 
 
 def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:

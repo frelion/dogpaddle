@@ -178,7 +178,11 @@ def test_missing_checkpoint_dir_self_heal(c: PgCluster, sales_id: int) -> None:
     assert "warm checkpoint resume unavailable" in new_log, new_log
     assert "falling back to cold-start snapshot resync" in new_log, new_log
     assert view_dir.is_dir()
-    print("  -> PASS (missing checkpoint auto-resynced cleanly, 0 diffs)")
+    sales_resyncs = int(
+        c.sql("SELECT resync_count FROM dogpaddle.view_status WHERE view_name = 'sales_summary'")
+    )
+    assert sales_resyncs >= 1, f"expected resync_count >= 1 on sales_summary, got {sales_resyncs}"
+    print("  -> PASS (missing checkpoint auto-resynced cleanly, resync_count verified, 0 diffs)")
 
 
 def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) -> None:

@@ -70,6 +70,28 @@ where
     })
 }
 
+struct ActiveSnapshotGuard;
+
+impl Drop for ActiveSnapshotGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches the `PushActiveSnapshot` performed when the guard was created.
+        unsafe {
+            pg_sys::PopActiveSnapshot();
+        }
+    }
+}
+
+/// Run `f` with a freshly acquired MVCC snapshot (`GetLatestSnapshot`) active on PG's stack,
+/// enabling polling functions like `dogpaddle.wait_for_sync` to observe concurrent commits.
+pub fn with_latest_snapshot<T, F: FnOnce() -> T>(f: F) -> T {
+    // SAFETY: called on a backend main thread during a valid transaction.
+    unsafe {
+        pg_sys::PushActiveSnapshot(pg_sys::GetLatestSnapshot());
+    }
+    let _guard = ActiveSnapshotGuard;
+    f()
+}
+
 pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
     let (wal_level, data_directory, port, sock_dirs, user) = run_bgw_tx_fallible(|| {
         let wal_level: String = Spi::get_one("SHOW wal_level")

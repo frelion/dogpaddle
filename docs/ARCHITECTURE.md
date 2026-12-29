@@ -73,7 +73,10 @@ flowchart LR
   - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_disk_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
 - **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
 - **单视图两阶段 Checkpoint**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP。即使目录提交失败，旧 CP 仍完好无损。
-- **运行态观测**：`dogpaddle.status()` 输出全局健康快照（Supervisor PID、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；`dogpaddle.view_status` 输出单视图 `wal_lag_bytes` 与 `uncheckpointed_bytes`。
+- **运行态观测与同步屏障（零新表、零新公开 GUC、零额外写事务）**：
+  - `dogpaddle.status()` 输出全局 16 列快照（Supervisor/Decoder PID、存活 Pool Worker 数、进程 RSS 总量 vs 内存预算、本地日志字节 vs 磁盘预算、`catalog_epoch`、`journal_flushed_lsn`、各状态视图数与共享槽滞后）；
+  - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；
+  - `dogpaddle.wait_for_sync(table_name, timeout_ms)` 提供读己之写屏障：按 `applied_lsn >= target_lsn` 或（先读 `DECODER_SAFE_LSN` 后读 `JOURNAL_FLUSHED_LSN` 且已追平）判定同步完成；未追平时发射轻量非事务唤醒消息并以 `GetLatestSnapshot()` 每 5ms 轮询（响应取消中断）。
 
 ---
 

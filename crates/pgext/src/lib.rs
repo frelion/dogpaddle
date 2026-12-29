@@ -100,30 +100,46 @@ mod dogpaddle {
         }
     }
 
-    /// Return a single-row global health & lag snapshot for DogPaddle.
-    #[allow(clippy::type_complexity)]
+    /// Internal lock-free snapshot of active bootstrap progress slots (used by `dogpaddle.view_status`).
     #[pg_extern]
-    fn status() -> TableIterator<
+    fn _bootstrap_progress() -> TableIterator<
         'static,
         (
-            name!(supervisor_pid, i32),
-            name!(catalog_epoch, i64),
-            name!(journal_flushed_lsn, Option<String>),
-            name!(active_views, i64),
-            name!(initializing_views, i64),
-            name!(error_views, i64),
-            name!(invalid_views, i64),
-            name!(slot_lag_bytes, Option<i64>),
-            name!(current_wal_lsn, String),
+            name!(view_id, i64),
+            name!(phase, String),
+            name!(rows_done, i64),
+            name!(rows_est, i64),
         ),
     > {
-        let supervisor_pid = shmem::supervisor_pid();
-        let catalog_epoch = shmem::catalog_epoch() as i64;
-        let raw_flushed = shmem::journal_flushed_lsn();
-        let journal_flushed_lsn = (raw_flushed > 0)
-            .then(|| dogpaddle_core::types::Lsn(raw_flushed).to_string());
+        let rows = shmem::snapshot_bootstrap_progress()
+            .into_iter()
+            .map(|(view_id, phase, rows_done, rows_est)| {
+                (view_id, phase.to_string(), rows_done, rows_est)
+            });
+        TableIterator::new(rows)
+    }
 
-        let counts = Spi::connect(|client| {
+    /// Block until `table_name` has applied all WAL committed at call time, or until `timeout_ms`.
+    #[pg_extern]
+    fn wait_for_sync(table_name: &str, timeout_ms: default!(i32, 5000)) -> bool {
+        match catalog::wait_for_sync_view(table_name, timeout_ms) {
+            Ok(synced) => synced,
+            Err(err) => pgrx::error!("dogpaddle.wait_for_sync failed: {err}"),
+        }
+    }
+
+    struct StatusSqlSnapshot {
+        active: i64,
+        initializing: i64,
+        error: i64,
+        invalid: i64,
+        slot_lag: Option<i64>,
+        current_wal: String,
+        data_dir: String,
+    }
+
+    fn query_status_sql_snapshot() -> Result<StatusSqlSnapshot, spi::Error> {
+        Spi::connect(|client| {
             let mut active = 0i64;
             let mut initializing = 0i64;
             let mut error = 0i64;
@@ -159,20 +175,84 @@ mod dogpaddle {
                 .next()
                 .and_then(|r| r.get::<String>(1).ok().flatten())
                 .unwrap_or_default();
-            Ok::<_, spi::Error>((active, initializing, error, invalid, slot_lag, current_wal))
+            let data_dir = client
+                .select("SELECT current_setting('data_directory')", Some(1), &[])?
+                .next()
+                .and_then(|r| r.get::<String>(1).ok().flatten())
+                .unwrap_or_default();
+            Ok(StatusSqlSnapshot {
+                active,
+                initializing,
+                error,
+                invalid,
+                slot_lag,
+                current_wal,
+                data_dir,
+            })
         })
-        .unwrap_or_else(|e| pgrx::error!("dogpaddle.status failed: {e}"));
+    }
+
+    /// Return a single-row global health, budget & lag snapshot for DogPaddle dashboards.
+    #[allow(clippy::type_complexity)]
+    #[pg_extern]
+    fn status() -> TableIterator<
+        'static,
+        (
+            name!(supervisor_pid, i32),
+            name!(decoder_pid, i32),
+            name!(pool_workers_alive, i32),
+            name!(worker_pool_size, i32),
+            name!(catalog_epoch, i64),
+            name!(journal_flushed_lsn, Option<String>),
+            name!(journal_bytes, i64),
+            name!(disk_budget_bytes, i64),
+            name!(workers_rss_mb, f64),
+            name!(memory_budget_mb, i32),
+            name!(active_views, i64),
+            name!(initializing_views, i64),
+            name!(error_views, i64),
+            name!(invalid_views, i64),
+            name!(slot_lag_bytes, Option<i64>),
+            name!(current_wal_lsn, String),
+        ),
+    > {
+        let supervisor_pid = shmem::supervisor_pid();
+        let decoder_pid = shmem::decoder_pid();
+        let pool_size = crate::kernel::config::configured_worker_pool_size();
+        let pool_workers_alive = shmem::alive_pool_worker_pids(pool_size).len() as i32;
+        let catalog_epoch = shmem::catalog_epoch() as i64;
+        let raw_flushed = shmem::journal_flushed_lsn();
+        let journal_flushed_lsn =
+            (raw_flushed > 0).then(|| dogpaddle_core::types::Lsn(raw_flushed).to_string());
+        let workers_rss_mb = shmem::total_workers_rss_mb(pool_size);
+        let memory_budget_mb =
+            (pool_size as i32).saturating_mul(crate::kernel::config::configured_max_memory_mb());
+        let disk_budget_bytes =
+            crate::kernel::config::configured_max_journal_bytes().min(i64::MAX as u64) as i64;
+
+        let snap = query_status_sql_snapshot()
+            .unwrap_or_else(|e| pgrx::error!("dogpaddle.status failed: {e}"));
+        let journal_dir = crate::control::journal_dir_for(&snap.data_dir);
+        let journal_bytes =
+            crate::journal::journal_dir_bytes(&journal_dir).min(i64::MAX as u64) as i64;
 
         TableIterator::once((
             supervisor_pid,
+            decoder_pid,
+            pool_workers_alive,
+            pool_size as i32,
             catalog_epoch,
             journal_flushed_lsn,
-            counts.0,
-            counts.1,
-            counts.2,
-            counts.3,
-            counts.4,
-            counts.5,
+            journal_bytes,
+            disk_budget_bytes,
+            workers_rss_mb,
+            memory_budget_mb,
+            snap.active,
+            snap.initializing,
+            snap.error,
+            snap.invalid,
+            snap.slot_lag,
+            snap.current_wal,
         ))
     }
 }

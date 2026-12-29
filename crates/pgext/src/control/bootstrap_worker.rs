@@ -4,16 +4,40 @@
 use dogpaddle_core::ports::{SupervisorCatalog, ViewStatus};
 use dogpaddle_core::protocol::{BootstrapDeps, run_bootstrap_view};
 use dogpaddle_engine::DbspEngineFactory;
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use crate::catalog::{PgCatalogRepo, load_view_record};
 use crate::kernel::extract_view_id_datum;
 use crate::kernel::repl::{LibpqSnapshotScanner, LibpqWalFactory};
+use crate::kernel::shmem;
 use crate::kernel::spi_tx::run_bgw_tx_fallible;
 use crate::sink::SpiDeltaSink;
 
 use super::storage::FsStateStore;
 use super::{PgSessionObserver, init_bgw_worker};
+
+fn estimate_source_rows(view_id: i64) -> i64 {
+    run_bgw_tx_fallible(|| {
+        Spi::connect(|client| {
+            let est = client
+                .select(
+                    "SELECT COALESCE(SUM(GREATEST(c.reltuples, 0))::bigint, 0)
+                     FROM dogpaddle.view_sources s
+                     JOIN pg_class c ON c.oid = s.source_relid
+                     WHERE s.view_id = $1",
+                    Some(1),
+                    &[DatumWithOid::from(view_id)],
+                )?
+                .next()
+                .and_then(|r| r.get::<i64>(1).ok().flatten())
+                .unwrap_or(0);
+            Ok::<_, spi::Error>(est)
+        })
+        .map_err(|e| e.to_string())
+    })
+    .unwrap_or(0)
+}
 
 /// Entry point for a short-lived one-shot Bootstrap Worker BGW.
 #[pg_guard]
@@ -57,6 +81,9 @@ pub extern "C-unwind" fn dogpaddle_bootstrap_worker_main(arg: pg_sys::Datum) {
         );
         return;
     }
+
+    let est_rows = estimate_source_rows(view.view_id);
+    let _progress_guard = shmem::BootstrapProgressGuard::start(view.view_id, est_rows);
 
     let engine_factory = DbspEngineFactory;
     let wal_factory = LibpqWalFactory {

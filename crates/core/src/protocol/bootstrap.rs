@@ -85,7 +85,11 @@ where
 
     let mut slot_dropped = false;
     let mut total_deltas = 0usize;
+    let mut scanned_rows = 0u64;
     let mut initial_cp_uuid = None;
+
+    deps.observer
+        .on_bootstrap_progress(view.view_id, "scanning", 0);
 
     let load_res = deps
         .sink
@@ -97,11 +101,14 @@ where
                 SNAPSHOT_CHUNK_ROWS,
                 &mut |chunk| {
                     any_chunk = true;
+                    scanned_rows += chunk.len() as u64;
                     let deltas = engine.step(chunk)?;
                     total_deltas += deltas.len();
                     if !deltas.is_empty() {
                         write_chunk(&deltas)?;
                     }
+                    deps.observer
+                        .on_bootstrap_progress(view.view_id, "scanning", scanned_rows);
                     Ok(())
                 },
             );
@@ -122,6 +129,8 @@ where
                     write_chunk(&deltas)?;
                 }
             }
+            deps.observer
+                .on_bootstrap_progress(view.view_id, "checkpointing", scanned_rows);
             let cp = engine.checkpoint()?;
             initial_cp_uuid = Some(cp.uuid);
             Ok(Some(cp.uuid))

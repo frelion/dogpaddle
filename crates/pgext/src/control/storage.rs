@@ -25,6 +25,10 @@ impl FsStateStore {
     }
 }
 
+pub fn journal_dir_for(data_directory: &str) -> PathBuf {
+    FsStateStore::from_config(data_directory).journal_dir()
+}
+
 impl StateStore for FsStateStore {
     fn view_dir(&self, view_id: i64) -> PathBuf {
         self.base_dir.join(format!("view_{view_id}"))

@@ -271,6 +271,8 @@ impl DeltaSink for SpiDeltaSink {
                          applied_lsn = $2::pg_lsn,
                          checkpoint_lsn = $3::pg_lsn,
                          checkpoint_uuid = $4,
+                         last_applied_at = now(),
+                         last_checkpoint_at = CASE WHEN $4 IS NOT NULL THEN now() ELSE last_checkpoint_at END,
                          last_error = NULL,
                          updated_at = now()
                      WHERE view_id = $5",
@@ -300,8 +302,9 @@ impl DeltaSink for SpiDeltaSink {
         deltas: &[(Row, i64)],
         end_lsn: Lsn,
     ) -> Result<(), String> {
+        let tx_count = u64::from(!deltas.is_empty());
         let mut sent = false;
-        self.apply_deltas_stream_tx(view, end_lsn, &mut |write_chunk| {
+        self.apply_deltas_stream_tx(view, end_lsn, tx_count, &mut |write_chunk| {
             if !sent && !deltas.is_empty() {
                 sent = true;
                 write_chunk(deltas)?;
@@ -314,6 +317,7 @@ impl DeltaSink for SpiDeltaSink {
         &self,
         view: &ViewRecord,
         end_lsn: Lsn,
+        tx_count: u64,
         produce: &mut DeltaStreamProducer<'_>,
     ) -> Result<(), String> {
         let target_q = quote_qualified(&view.target_schema, &view.target_table);
@@ -324,12 +328,16 @@ impl DeltaSink for SpiDeltaSink {
             "failed to apply incremental deltas at LSN {lsn_str} for view {}",
             view.view_id
         );
+        let t0 = std::time::Instant::now();
+        let tx_i64 = tx_count.min(i64::MAX as u64) as i64;
 
         let res = run_bgw_spi_mut(&ctx, |client| {
             client
                 .update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])
                 .map_err(|e| format!("{ctx}: {e}"))?;
+            let mut delta_rows: i64 = 0;
             let mut write_chunk = |deltas: &[(Row, i64)]| {
+                delta_rows = delta_rows.saturating_add(deltas.len() as i64);
                 apply_deltas_with_client(
                     self,
                     client,
@@ -341,18 +349,27 @@ impl DeltaSink for SpiDeltaSink {
                 )
             };
             produce(&mut write_chunk)?;
+            let apply_ms = t0.elapsed().as_millis().min(i32::MAX as u128) as i32;
             self.ensure_plan(
                 client,
                 PlanCacheKey::UpdateAppliedLsn,
                 || {
                     "UPDATE dogpaddle.views
-                     SET applied_lsn = $1::pg_lsn, updated_at = now()
-                     WHERE view_id = $2"
+                     SET applied_lsn = $1::pg_lsn,
+                         tx_applied_total = tx_applied_total + $2,
+                         deltas_applied_total = deltas_applied_total + $3,
+                         last_apply_ms = CASE WHEN $2 > 0 THEN $4 ELSE last_apply_ms END,
+                         last_applied_at = now(),
+                         updated_at = now()
+                     WHERE view_id = $5"
                         .to_string()
                 },
                 || {
                     vec![
                         PgOid::BuiltIn(PgBuiltInOids::TEXTOID),
+                        PgOid::BuiltIn(PgBuiltInOids::INT8OID),
+                        PgOid::BuiltIn(PgBuiltInOids::INT8OID),
+                        PgOid::BuiltIn(PgBuiltInOids::INT4OID),
                         PgOid::BuiltIn(PgBuiltInOids::INT8OID),
                     ]
                 },
@@ -363,6 +380,9 @@ impl DeltaSink for SpiDeltaSink {
                 &PlanCacheKey::UpdateAppliedLsn,
                 &[
                     DatumWithOid::from(lsn_str.as_str()),
+                    DatumWithOid::from(tx_i64),
+                    DatumWithOid::from(delta_rows),
+                    DatumWithOid::from(apply_ms),
                     DatumWithOid::from(view.view_id),
                 ],
                 &ctx,

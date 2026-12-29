@@ -68,6 +68,13 @@ fn list_segments(dir: &Path) -> Result<Vec<SegmentFile>, String> {
     Ok(segs)
 }
 
+/// Return total on-disk bytes occupied by `.dpj` segment files in `dir`.
+pub fn journal_dir_bytes(dir: &Path) -> u64 {
+    list_segments(dir)
+        .map(|segs| segs.iter().map(|s| s.size).sum())
+        .unwrap_or(0)
+}
+
 fn segment_path(dir: &Path, first_lsn: Lsn) -> PathBuf {
     dir.join(format!("seg_{:016x}.dpj", first_lsn.0))
 }

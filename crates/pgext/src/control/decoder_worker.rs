@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use dogpaddle_core::ports::SupervisorCatalog;
-use dogpaddle_core::protocol::{DecoderObserver, DecoderOutcome, run_decoder_session};
+use dogpaddle_core::protocol::{DecoderObserver, DecoderOutcome, Lsn, run_decoder_session};
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::prelude::*;
 
@@ -17,9 +17,26 @@ use crate::journal::FsJournalWriter;
 use crate::kernel::config::configured_journal_segment_bytes;
 use crate::kernel::latch::process_sighup_if_received;
 use crate::kernel::repl::LibpqWalFactory;
+use crate::kernel::shmem;
 
 use super::init_bgw_worker;
 use super::storage::FsStateStore;
+
+struct DecoderPidGuard(i32);
+
+impl DecoderPidGuard {
+    fn register() -> Self {
+        let pid = std::process::id() as i32;
+        shmem::set_decoder_pid(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for DecoderPidGuard {
+    fn drop(&mut self) {
+        shmem::clear_decoder_pid(self.0);
+    }
+}
 
 struct PgDecoderObserver;
 
@@ -42,6 +59,10 @@ impl DecoderObserver for PgDecoderObserver {
             .is_some())
     }
 
+    fn on_safe_lsn(&self, lsn: Lsn) {
+        shmem::record_decoder_safe_lsn(lsn.0);
+    }
+
     fn log(&self, msg: &str) {
         pgrx::log!("{msg}");
     }
@@ -58,6 +79,7 @@ pub extern "C-unwind" fn dogpaddle_decoder_main(_arg: pg_sys::Datum) {
     let Some((_dbname, conn_infos)) = init_bgw_worker("decoder BGW") else {
         return;
     };
+    let _pid_guard = DecoderPidGuard::register();
 
     if conn_infos.wal_level != "logical" {
         pgrx::warning!(

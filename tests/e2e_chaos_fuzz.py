@@ -252,7 +252,9 @@ def run_soak_curve(
     while True:
         elapsed = time.monotonic() - t0
         if elapsed >= next_sample:
-            _, _, _, act, _, err, inv, slot_lag, _ = c.sql("SELECT * FROM dogpaddle.status()").split("|")
+            act, err, inv, slot_lag = c.sql(
+                "SELECT active_views, error_views, invalid_views, slot_lag_bytes FROM dogpaddle.status()"
+            ).split("|")
             vlag = c.sql("SELECT COALESCE(MAX(wal_lag_bytes), 0) FROM dogpaddle.view_status")
             rss = max(c.current_rss_mb().values())
             hwm = max(c.peak_rss_mb().values())

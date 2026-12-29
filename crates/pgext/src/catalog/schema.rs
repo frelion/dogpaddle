@@ -6,18 +6,26 @@ pgrx::extension_sql!(
 CREATE SCHEMA IF NOT EXISTS dogpaddle;
 
 CREATE TABLE IF NOT EXISTS dogpaddle.views (
-    view_id          BIGSERIAL PRIMARY KEY,
-    view_name        TEXT NOT NULL UNIQUE,
-    target_schema    TEXT NOT NULL,
-    target_table     TEXT NOT NULL,
-    query_sql        TEXT NOT NULL,
-    definition_json  JSONB NOT NULL,
-    status           TEXT NOT NULL,
-    applied_lsn      PG_LSN,
-    checkpoint_lsn   PG_LSN,
-    checkpoint_uuid  TEXT,
-    last_error       TEXT,
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    view_id              BIGSERIAL PRIMARY KEY,
+    view_name            TEXT NOT NULL UNIQUE,
+    target_schema        TEXT NOT NULL,
+    target_table         TEXT NOT NULL,
+    query_sql            TEXT NOT NULL,
+    definition_json      JSONB NOT NULL,
+    status               TEXT NOT NULL,
+    write_mode           TEXT NOT NULL DEFAULT 'bag_unnest',
+    applied_lsn          PG_LSN,
+    checkpoint_lsn       PG_LSN,
+    checkpoint_uuid      TEXT,
+    tx_applied_total     BIGINT NOT NULL DEFAULT 0,
+    deltas_applied_total BIGINT NOT NULL DEFAULT 0,
+    last_apply_ms        INTEGER NOT NULL DEFAULT 0,
+    resync_count         INTEGER NOT NULL DEFAULT 0,
+    last_applied_at      TIMESTAMPTZ,
+    last_checkpoint_at   TIMESTAMPTZ,
+    last_error           TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (target_schema, target_table)
 );
 
@@ -118,30 +126,83 @@ DROP EVENT TRIGGER IF EXISTS dogpaddle_sql_drop_trigger;
 CREATE EVENT TRIGGER dogpaddle_sql_drop_trigger
     ON sql_drop
     EXECUTE FUNCTION dogpaddle._on_sql_drop();
-
-CREATE OR REPLACE VIEW dogpaddle.view_status AS
-SELECT
-    view_id,
-    view_name,
-    target_schema,
-    target_table,
-    status,
-    applied_lsn,
-    checkpoint_lsn,
-    CASE
-        WHEN applied_lsn IS NOT NULL
-        THEN pg_wal_lsn_diff(pg_current_wal_lsn(), applied_lsn)::bigint
-    END AS wal_lag_bytes,
-    CASE
-        WHEN applied_lsn IS NOT NULL AND checkpoint_lsn IS NOT NULL
-        THEN pg_wal_lsn_diff(applied_lsn, checkpoint_lsn)::bigint
-    END AS uncheckpointed_bytes,
-    last_error,
-    updated_at
-FROM dogpaddle.views;
 "#,
     name = "dogpaddle_catalog_schema",
     bootstrap
+);
+
+pgrx::extension_sql!(
+    r#"
+CREATE OR REPLACE VIEW dogpaddle.view_status AS
+SELECT
+    v.view_id,
+    v.view_name,
+    v.target_schema,
+    v.target_table,
+    v.status,
+    COALESCE(
+        bp.phase,
+        CASE
+            WHEN v.status = 'active' THEN 'streaming'
+            WHEN v.status IN ('initializing', 'resyncing', 'refresh_requested') THEN 'queued'
+            ELSE v.status
+        END
+    ) AS phase,
+    CASE
+        WHEN v.status = 'active' THEN 100
+        WHEN bp.phase = 'checkpointing' THEN 99
+        WHEN bp.rows_est IS NOT NULL AND bp.rows_est > 0
+            THEN LEAST(98, ((bp.rows_done * 98) / bp.rows_est)::int)
+        ELSE 0
+    END AS progress_pct,
+    COALESCE(bp.rows_done, 0::bigint) AS bootstrap_rows_done,
+    COALESCE(bp.rows_est, 0::bigint) AS bootstrap_rows_est,
+    v.applied_lsn,
+    v.checkpoint_lsn,
+    CASE
+        WHEN v.applied_lsn IS NOT NULL
+        THEN pg_wal_lsn_diff(pg_current_wal_lsn(), v.applied_lsn)::bigint
+    END AS wal_lag_bytes,
+    CASE
+        WHEN v.status = 'active' AND v.applied_lsn IS NOT NULL THEN
+            CASE
+                WHEN pg_wal_lsn_diff(pg_current_wal_lsn(), v.applied_lsn) <= 0
+                    THEN 0.0::double precision
+                WHEN v.last_applied_at IS NOT NULL
+                    THEN ROUND(EXTRACT(EPOCH FROM (now() - v.last_applied_at))::numeric, 3)::double precision
+            END
+    END AS lag_seconds,
+    CASE
+        WHEN v.applied_lsn IS NOT NULL AND v.checkpoint_lsn IS NOT NULL
+        THEN pg_wal_lsn_diff(v.applied_lsn, v.checkpoint_lsn)::bigint
+    END AS uncheckpointed_bytes,
+    CASE
+        WHEN v.last_checkpoint_at IS NOT NULL
+        THEN ROUND(EXTRACT(EPOCH FROM (now() - v.last_checkpoint_at))::numeric, 1)::double precision
+    END AS checkpoint_age_sec,
+    v.tx_applied_total,
+    v.deltas_applied_total,
+    v.last_apply_ms,
+    v.resync_count,
+    mod(v.view_id, GREATEST(current_setting('dogpaddle.worker_pool_size')::int, 1))::int AS worker_shard,
+    v.write_mode,
+    v.query_sql,
+    ARRAY(
+        SELECT s.source_relid::regclass::text
+        FROM dogpaddle.view_sources s
+        WHERE s.view_id = v.view_id
+        ORDER BY s.source_relid
+    ) AS source_tables,
+    v.last_applied_at,
+    v.last_checkpoint_at,
+    v.last_error,
+    v.created_at,
+    v.updated_at
+FROM dogpaddle.views v
+LEFT JOIN dogpaddle._bootstrap_progress() bp ON bp.view_id = v.view_id;
+"#,
+    name = "dogpaddle_view_status",
+    finalize
 );
 
 /// Split `"schema.table"` or `"table"` (defaulting schema to `"public"`).

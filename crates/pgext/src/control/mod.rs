@@ -10,6 +10,7 @@ mod supervisor;
 pub use bootstrap_worker::dogpaddle_bootstrap_worker_main;
 pub use decoder_worker::dogpaddle_decoder_main;
 pub use pool_worker::dogpaddle_pool_worker_main;
+pub use storage::journal_dir_for;
 pub use supervisor::dogpaddle_supervisor_main;
 
 use dogpaddle_core::protocol::{SessionConfig, SessionObserver};
@@ -37,6 +38,10 @@ impl SessionObserver for PgSessionObserver {
 
     fn catalog_epoch(&self) -> u64 {
         shmem::catalog_epoch()
+    }
+
+    fn on_bootstrap_progress(&self, view_id: i64, phase: &str, rows_done: u64) {
+        shmem::update_bootstrap_progress(view_id, phase, rows_done);
     }
 
     fn log(&self, msg: &str) {

@@ -43,6 +43,7 @@ pub trait SessionObserver {
     fn catalog_epoch(&self) -> u64 {
         0
     }
+    fn on_bootstrap_progress(&self, _view_id: i64, _phase: &str, _rows_done: u64) {}
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
 }
@@ -539,7 +540,7 @@ where
         ));
         return Ok(StepResult::Progressed);
     }
-    sink.apply_deltas_stream_tx(&mv.view, end, &mut |write_chunk| {
+    sink.apply_deltas_stream_tx(&mv.view, end, 1, &mut |write_chunk| {
         mv.engine
             .commit_step_stream(&mut |chunk| write_chunk(&chunk))
     })?;
@@ -652,7 +653,7 @@ where
         if live_mutations.is_empty() {
             return record_empty_batch(mv, sink, batch_end);
         }
-        sink.apply_deltas_stream_tx(&mv.view, batch_end, &mut |write_chunk| {
+        sink.apply_deltas_stream_tx(&mv.view, batch_end, live_mut_txs, &mut |write_chunk| {
             mv.engine.step_stream(
                 std::mem::take(&mut live_mutations),
                 &mut |chunk| write_chunk(&chunk),

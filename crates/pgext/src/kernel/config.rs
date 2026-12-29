@@ -156,6 +156,10 @@ pub fn configured_max_slot_lag_bytes() -> Option<i64> {
     Some((GUC_MAX_DISK_MB.get().max(1) as i64) * (MIB as i64))
 }
 
+pub fn configured_max_memory_mb() -> i32 {
+    GUC_MAX_MEMORY_MB.get().max(0)
+}
+
 pub fn snapshot_session_config() -> SessionConfig {
     let max_memory_mb = GUC_MAX_MEMORY_MB.get();
     SessionConfig {

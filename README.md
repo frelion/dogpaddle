@@ -73,11 +73,16 @@ SELECT dogpaddle.create_streaming_table('sales_summary', $$
     GROUP BY c.id, c.name
 $$);
 
--- 查看全局健康快照（Supervisor PID、日志位点、视图计数、共享槽滞后字节）
+-- 等待视图应用完当前会话之前已提交的 WAL（read-your-own-writes 同步屏障）
+SELECT dogpaddle.wait_for_sync('sales_summary', 5000);
+
+-- 查看全局健康与预算快照（进程存活、内存/磁盘预算与实际占用、日志字节、视图计数、槽滞后）
 SELECT * FROM dogpaddle.status();
 
--- 查看各视图同步状态、已应用位点、Checkpoint 位点与 WAL 滞后字节
-SELECT view_name, status, applied_lsn, checkpoint_lsn, wal_lag_bytes, uncheckpointed_bytes, last_error
+-- 查看单视图详情（阶段与进度、血缘、吞吐与延迟、写模式、分片、resync 次数与滞后）
+SELECT view_name, status, phase, progress_pct, lag_seconds, wal_lag_bytes,
+       tx_applied_total, deltas_applied_total, last_apply_ms, resync_count,
+       worker_shard, write_mode, source_tables, last_error
 FROM dogpaddle.view_status;
 
 -- 手动全量重同步 / 删除

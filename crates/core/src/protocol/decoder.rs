@@ -38,6 +38,7 @@ pub trait DecoderObserver {
     fn poll_signals(&self);
     fn wait_timeout_ms(&self) -> i64;
     fn query_slot_exists(&self, slot_name: &str) -> Result<bool, String>;
+    fn on_safe_lsn(&self, _lsn: Lsn) {}
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
 }
@@ -194,18 +195,20 @@ impl DecoderTx {
     }
 }
 
-struct XlogCtx<'a, W: WalClient, J: JournalWriter> {
+struct XlogCtx<'a, W: WalClient, J: JournalWriter, O: DecoderObserver> {
     wal: &'a W,
     journal: &'a mut J,
+    observer: &'a O,
     tx: &'a mut DecoderTx,
     active_relations: &'a mut BTreeMap<u32, Vec<u8>>,
     pending_batch: &'a mut Vec<JournalTxRecord>,
     limits: ChunkLimits,
 }
 
-fn flush_pending_batch<W: WalClient, J: JournalWriter>(
+fn flush_pending_batch<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     wal: &W,
     journal: &mut J,
+    observer: &O,
     active_relations: &BTreeMap<u32, Vec<u8>>,
     pending_batch: &mut Vec<JournalTxRecord>,
 ) -> Result<(), String> {
@@ -214,6 +217,7 @@ fn flush_pending_batch<W: WalClient, J: JournalWriter>(
     }
     let rel_snapshot: Vec<Vec<u8>> = active_relations.values().cloned().collect();
     let new_flushed = journal.append_batch(&rel_snapshot, pending_batch)?;
+    observer.on_safe_lsn(new_flushed);
     pending_batch.clear();
     // Immediately ACK PG once durably fsynced to local journal!
     wal.send_standby_status(new_flushed, false)
@@ -226,15 +230,21 @@ fn abort_chunks_if_any<J: JournalWriter>(tx: &DecoderTx, journal: &mut J) -> Res
     Ok(())
 }
 
-fn maybe_flush_chunk<W: WalClient, J: JournalWriter>(
-    ctx: &mut XlogCtx<'_, W, J>,
+fn maybe_flush_chunk<W: WalClient, J: JournalWriter, O: DecoderObserver>(
+    ctx: &mut XlogCtx<'_, W, J, O>,
 ) -> Result<(), String> {
     if !ctx.tx.should_flush_chunk(ctx.limits) {
         return Ok(());
     }
     // Commit any earlier complete transactions before writing uncommitted chunks
     // for the new in-flight transaction.
-    flush_pending_batch(ctx.wal, ctx.journal, ctx.active_relations, ctx.pending_batch)?;
+    flush_pending_batch(
+        ctx.wal,
+        ctx.journal,
+        ctx.observer,
+        ctx.active_relations,
+        ctx.pending_batch,
+    )?;
     let Some((begin_lsn, chunk)) = ctx.tx.take_chunk() else {
         return Ok(());
     };
@@ -243,9 +253,9 @@ fn maybe_flush_chunk<W: WalClient, J: JournalWriter>(
         .append_tx_chunk(begin_lsn, &rel_snapshot, &chunk)
 }
 
-fn process_xlog_payload<W: WalClient, J: JournalWriter>(
+fn process_xlog_payload<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     payload: Vec<u8>,
-    ctx: &mut XlogCtx<'_, W, J>,
+    ctx: &mut XlogCtx<'_, W, J, O>,
 ) -> Result<bool, String> {
     let hdr = peek_pgoutput_header(&payload)
         .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
@@ -311,20 +321,25 @@ where
     )
 }
 
-fn handle_keepalive<W: WalClient, J: JournalWriter>(
+fn handle_keepalive<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     wal: &W,
     journal: &J,
+    observer: &O,
     tx: &DecoderTx,
     pending_batch: &[JournalTxRecord],
     wal_end: Lsn,
     reply_requested: bool,
 ) -> Result<(), String> {
+    let is_idle = !tx.is_in_tx() && pending_batch.is_empty();
+    if is_idle {
+        observer.on_safe_lsn(wal_end.max(journal.flushed_lsn()));
+    }
     if !reply_requested {
         return Ok(());
     }
     // Advance PG's confirmed_flush_lsn only when idle with no buffered commits;
     // mid-tx replies keep walsender alive at the last durably flushed LSN.
-    let ack = if !tx.is_in_tx() && pending_batch.is_empty() && wal_end > journal.flushed_lsn() {
+    let ack = if is_idle && wal_end > journal.flushed_lsn() {
         wal_end
     } else {
         journal.flushed_lsn()
@@ -383,11 +398,20 @@ where
                 WalEvent::Keepalive {
                     wal_end,
                     reply_requested,
-                } => handle_keepalive(&wal, journal, &tx, &pending_batch, wal_end, reply_requested)?,
+                } => handle_keepalive(
+                    &wal,
+                    journal,
+                    observer,
+                    &tx,
+                    &pending_batch,
+                    wal_end,
+                    reply_requested,
+                )?,
                 WalEvent::XLogData(payload) => {
                     let mut ctx = XlogCtx {
                         wal: &wal,
                         journal,
+                        observer,
                         tx: &mut tx,
                         active_relations: &mut active_relations,
                         pending_batch: &mut pending_batch,
@@ -401,7 +425,13 @@ where
         }
 
         if !pending_batch.is_empty() {
-            flush_pending_batch(&wal, journal, &active_relations, &mut pending_batch)?;
+            flush_pending_batch(
+                &wal,
+                journal,
+                observer,
+                &active_relations,
+                &mut pending_batch,
+            )?;
             continue;
         }
 
