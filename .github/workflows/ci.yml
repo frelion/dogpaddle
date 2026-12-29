@@ -26,6 +26,7 @@ jobs:
             build-essential pkg-config libclang-dev libpq-dev \
             postgresql-18 postgresql-server-dev-18
           sudo systemctl stop postgresql || true
+          sudo chown -R "$USER:$USER" /usr/lib/postgresql/18/lib /usr/share/postgresql/18/extension
 
       - name: Install Rust 1.100.0 and cargo-pgrx 0.20.1
         run: |
@@ -48,6 +49,6 @@ jobs:
         env:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
-          sudo env "PATH=$PATH" cargo pgrx install --release --pg-config /usr/lib/postgresql/18/bin/pg_config
+          cargo pgrx install --release --pg-config /usr/lib/postgresql/18/bin/pg_config
           python3 -u tests/e2e_correctness.py
           python3 -u tests/e2e_resilience.py
