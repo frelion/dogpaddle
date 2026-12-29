@@ -100,6 +100,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                 },
             ],
             output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
+            having: None,
         },
     };
 
@@ -459,6 +460,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
                 },
             ],
             output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
+            having: None,
         },
     };
 
@@ -506,5 +508,129 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
         mv.keys().cloned().collect::<Vec<_>>(),
         vec![Row::new(vec![Value::Int64(0), Value::Null, Value::Null, Value::Null])]
     );
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn having_grouped_and_global_aggregates() {
+    let source = SourceTableSpec {
+        source_id: 0,
+        relid: 20,
+        schema: "public".into(),
+        table: "sales".into(),
+        columns: vec![
+            ColumnSpec { name: "g".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "v".into(), pg_type: PgType::Int4 },
+        ],
+        pk_col_indices: None,
+    };
+    let count_agg = AggSpec {
+        func: AggFunc::CountStar,
+        arg: None,
+        input_type: None,
+        output_type: PgType::Int8,
+        distinct: false,
+    };
+
+    // Grouped: SELECT g, COUNT(*) FROM sales GROUP BY g HAVING COUNT(*) >= 2
+    let grouped_plan = LogicalPlan {
+        sources: vec![source.clone()],
+        output_columns: vec![
+            ColumnSpec { name: "g".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![Expr::Column(0)],
+            aggs: vec![count_agg.clone()],
+            output_exprs: vec![Expr::Column(0), Expr::Column(1)],
+            having: Some(Expr::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(Expr::Column(1)),
+                right: Box::new(Expr::Literal(Value::Int64(2))),
+            }),
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+            Ok(build_dynamic_circuit(circuit, &grouped_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("a".into()), Value::Int32(1)]), weight: 1 }),
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("b".into()), Value::Int32(1)]), weight: 1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert!(mv.is_empty());
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("a".into()), Value::Int32(2)]), weight: 1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(
+        mv.keys().cloned().collect::<Vec<_>>(),
+        vec![Row::new(vec![Value::Text("a".into()), Value::Int64(2)])]
+    );
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("a".into()), Value::Int32(2)]), weight: -1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert!(mv.is_empty());
+    dbsp.kill().unwrap();
+
+    // Global: SELECT COUNT(*) FROM sales HAVING COUNT(*) > 0
+    let global_plan = LogicalPlan {
+        sources: vec![source],
+        output_columns: vec![ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 }],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![],
+            aggs: vec![count_agg],
+            output_exprs: vec![Expr::Column(0)],
+            having: Some(Expr::Binary {
+                op: BinaryOp::Gt,
+                left: Box::new(Expr::Column(0)),
+                right: Box::new(Expr::Literal(Value::Int64(0))),
+            }),
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |circuit| {
+            Ok(build_dynamic_circuit(circuit, &global_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert!(mv.is_empty());
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("a".into()), Value::Int32(1)]), weight: 1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.keys().cloned().collect::<Vec<_>>(), vec![Row::new(vec![Value::Int64(1)])]);
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("a".into()), Value::Int32(1)]), weight: -1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert!(mv.is_empty());
     dbsp.kill().unwrap();
 }

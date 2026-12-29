@@ -111,6 +111,7 @@ impl LowerCtx {
                 where_qual,
                 target_list,
                 group_clause,
+                having_qual,
             } => self.lower_simple_select(
                 q.has_aggs,
                 q.has_distinct,
@@ -118,6 +119,7 @@ impl LowerCtx {
                 where_qual.as_ref(),
                 target_list,
                 group_clause,
+                having_qual.as_ref(),
             ),
         }
     }
@@ -226,6 +228,7 @@ impl LowerCtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_simple_select(
         &mut self,
         has_aggs: bool,
@@ -234,6 +237,7 @@ impl LowerCtx {
         where_qual: Option<&PgExpr>,
         target_list: &[PgTargetEntry],
         group_clause: &[u32],
+        having_qual: Option<&PgExpr>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         if from_list.is_empty() {
             return Err("SELECT without FROM tables is not supported".to_string());
@@ -250,6 +254,9 @@ impl LowerCtx {
         if let Some(wq) = where_qual {
             collect_vars_expr(wq, &mut needed);
         }
+        if let Some(hq) = having_qual {
+            collect_vars_expr(hq, &mut needed);
+        }
         for tle in target_list {
             collect_vars_expr(&tle.expr, &mut needed);
         }
@@ -262,7 +269,7 @@ impl LowerCtx {
             };
         }
 
-        let is_agg = has_aggs || !group_clause.is_empty();
+        let is_agg = has_aggs || !group_clause.is_empty() || having_qual.is_some();
         let mut output_columns = Vec::new();
         let mut seen_names = HashSet::new();
 
@@ -294,11 +301,15 @@ impl LowerCtx {
                 };
                 output_exprs.push(out_expr);
             }
+            let having = having_qual
+                .map(|hq| lower_post_agg_expr(hq, &scope, &group_by, &mut aggs))
+                .transpose()?;
             plan = PlanNode::Aggregate {
                 input: Box::new(plan),
                 group_by,
                 aggs,
                 output_exprs,
+                having,
             };
         } else {
             let mut exprs = Vec::new();

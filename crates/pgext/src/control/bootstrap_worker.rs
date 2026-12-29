@@ -65,7 +65,7 @@ pub extern "C-unwind" fn dogpaddle_bootstrap_worker_main(arg: pg_sys::Datum) {
     let scanner = LibpqSnapshotScanner {
         sql_conninfo: conn_infos.sql_conninfo.clone(),
     };
-    let sink = SpiDeltaSink;
+    let sink = SpiDeltaSink::default();
     let state_store = FsStateStore::from_config(&conn_infos.data_directory);
     let observer = PgSessionObserver;
 

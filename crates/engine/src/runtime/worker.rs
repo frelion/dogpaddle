@@ -16,7 +16,44 @@ use feldera_types::config::{
 use feldera_types::size::ConfigSize;
 use uuid::Uuid;
 
+use dbsp::IndexedZSetReader;
+use dbsp::typed_batch::SpineSnapshot;
+use dbsp::OrdZSet;
+
 use crate::compiler::build_dynamic_circuit;
+use crate::types::DbspRow;
+
+const OUTPUT_CHUNK_ROWS: usize = 16_384;
+
+#[derive(Clone, Copy)]
+enum OutputChunkMode {
+    Unkeyed,
+    PrefixKey(usize),
+    SingleBatch,
+}
+
+impl OutputChunkMode {
+    fn from_unique_key(keys: Option<&[usize]>) -> Self {
+        match keys {
+            None => Self::Unkeyed,
+            Some(ks) if ks.iter().enumerate().all(|(i, &c)| i == c) => Self::PrefixKey(ks.len()),
+            Some(_) => Self::SingleBatch,
+        }
+    }
+
+    fn should_flush(&self, chunk: &[(Row, i64)], next_row: &Row) -> bool {
+        if chunk.len() < OUTPUT_CHUNK_ROWS {
+            return false;
+        }
+        match *self {
+            Self::Unkeyed => true,
+            Self::PrefixKey(k) => chunk
+                .last()
+                .is_some_and(|(prev, _)| prev.0[..k] != next_row.0[..k]),
+            Self::SingleBatch => false,
+        }
+    }
+}
 
 /// Commands sent from the PG BGW main thread to the isolated DBSP thread.
 #[derive(Debug)]
@@ -24,10 +61,14 @@ pub(super) enum EngineCommand {
     Step {
         mutations: Vec<(usize, SourceMutation)>,
     },
+    StepStream {
+        mutations: Vec<(usize, SourceMutation)>,
+    },
     Push {
         mutations: Vec<(usize, SourceMutation)>,
     },
     CommitStep,
+    CommitStepStream,
     Checkpoint,
     GcCheckpoints {
         keep: Uuid,
@@ -41,12 +82,36 @@ pub(super) enum EngineCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum EngineEvent {
     StepOutput { deltas: Vec<(Row, i64)> },
+    DeltaChunk(Vec<(Row, i64)>),
+    StepDone,
     Pushed,
     Checkpointed(CheckpointInfo),
     GcComplete,
     Error(String),
     Panicked(String),
     ShutdownComplete,
+}
+
+fn send_output_stream(
+    snapshot: SpineSnapshot<OrdZSet<DbspRow>>,
+    mode: OutputChunkMode,
+    evt_tx: &Sender<EngineEvent>,
+) -> bool {
+    let mut chunk: Vec<(Row, i64)> = Vec::new();
+    for (row, (), w) in snapshot.iter().filter(|(_, (), w)| *w != 0) {
+        let inner = row.into_inner();
+        if mode.should_flush(&chunk, &inner) {
+            let batch = std::mem::take(&mut chunk);
+            if evt_tx.send(EngineEvent::DeltaChunk(batch)).is_err() {
+                return false;
+            }
+        }
+        chunk.push((inner, w));
+    }
+    if !chunk.is_empty() && evt_tx.send(EngineEvent::DeltaChunk(chunk)).is_err() {
+        return false;
+    }
+    evt_tx.send(EngineEvent::StepDone).is_ok()
 }
 
 pub(super) fn worker_main(
@@ -63,6 +128,7 @@ pub(super) fn worker_main(
         }
     };
 
+    let chunk_mode = OutputChunkMode::from_unique_key(config.plan.unique_key_columns().as_deref());
     let plan = config.plan;
     let init = Runtime::init_circuit(circuit_config, move |circuit| {
         build_dynamic_circuit(circuit, &plan)
@@ -103,6 +169,26 @@ pub(super) fn worker_main(
                     break;
                 }
             }
+            EngineCommand::StepStream { mutations } => {
+                if let Err(err) = handles.push_mutations(mutations) {
+                    if evt_tx.send(EngineEvent::Error(err)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Err(err) = dbsp_handle.transaction() {
+                    if evt_tx
+                        .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if !send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx) {
+                    break;
+                }
+            }
             EngineCommand::Push { mutations } => {
                 let evt = match handles.push_mutations(mutations) {
                     Ok(()) => EngineEvent::Pushed,
@@ -123,6 +209,21 @@ pub(super) fn worker_main(
                     break;
                 }
             }
+            EngineCommand::CommitStepStream => match dbsp_handle.transaction() {
+                Ok(()) => {
+                    if !send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if evt_tx
+                        .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            },
             EngineCommand::Checkpoint => {
                 let evt = match dbsp_handle.checkpoint().run() {
                     Ok(meta) => EngineEvent::Checkpointed(CheckpointInfo { uuid: meta.uuid }),

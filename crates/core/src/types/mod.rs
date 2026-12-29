@@ -1,5 +1,6 @@
 //! Core dynamic SQL data model (zero PG, zero DBSP dependencies).
 
+pub(crate) mod datetime;
 mod lsn;
 mod numeric;
 mod pg_type;

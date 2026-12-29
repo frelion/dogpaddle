@@ -43,6 +43,10 @@ pub enum Value {
     Numeric(PgNumeric),
     Text(String),
     Bytea(Vec<u8>),
+    Date(i32),
+    Timestamp(i64),
+    Timestamptz(i64),
+    Uuid([u8; 16]),
 }
 
 impl Value {
@@ -90,6 +94,10 @@ impl Value {
                 }
                 Some(s)
             }
+            Value::Date(d) => Some(super::datetime::format_pg_date(*d)),
+            Value::Timestamp(us) => Some(super::datetime::format_pg_timestamp(*us)),
+            Value::Timestamptz(us) => Some(super::datetime::format_pg_timestamptz(*us)),
+            Value::Uuid(bytes) => Some(uuid::Uuid::from_bytes(*bytes).to_string()),
         }
     }
 
@@ -103,6 +111,10 @@ impl Value {
             Value::Numeric(_) => 5,
             Value::Text(_) => 6,
             Value::Bytea(_) => 7,
+            Value::Date(_) => 8,
+            Value::Timestamp(_) => 9,
+            Value::Timestamptz(_) => 10,
+            Value::Uuid(_) => 11,
         }
     }
 }
@@ -117,6 +129,10 @@ fn archived_value_rank(v: &ArchivedValue) -> u8 {
         ArchivedValue::Numeric(_) => 5,
         ArchivedValue::Text(_) => 6,
         ArchivedValue::Bytea(_) => 7,
+        ArchivedValue::Date(_) => 8,
+        ArchivedValue::Timestamp(_) => 9,
+        ArchivedValue::Timestamptz(_) => 10,
+        ArchivedValue::Uuid(_) => 11,
     }
 }
 
@@ -136,6 +152,10 @@ pub fn cmp_archived_value(a: &ArchivedValue, b: &Value) -> Ordering {
         (ArchivedValue::Numeric(x), Value::Numeric(y)) => x.cmp_unarchived(y),
         (ArchivedValue::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
         (ArchivedValue::Bytea(x), Value::Bytea(y)) => x.as_slice().cmp(y.as_slice()),
+        (ArchivedValue::Date(x), Value::Date(y)) => x.cmp(y),
+        (ArchivedValue::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (ArchivedValue::Timestamptz(x), Value::Timestamptz(y)) => x.cmp(y),
+        (ArchivedValue::Uuid(x), Value::Uuid(y)) => x.cmp(y),
         _ => unreachable!("matched variant ranks must match variants"),
     }
 }

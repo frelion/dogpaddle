@@ -132,6 +132,18 @@ pub fn eval_cast(v: Value, target: PgType) -> Result<Value, EvalError> {
         (Value::Numeric(n), PgType::Numeric) => Ok(Value::Numeric(n)),
         (Value::Text(s), PgType::Text) => Ok(Value::Text(s)),
         (Value::Bytea(b), PgType::Bytea) => Ok(Value::Bytea(b)),
+        (Value::Date(d), PgType::Date) => Ok(Value::Date(d)),
+        (Value::Date(d), PgType::Timestamp) => {
+            Ok(Value::Timestamp(i64::from(d) * crate::types::datetime::US_PER_DAY))
+        }
+        (Value::Timestamp(us), PgType::Timestamp) => Ok(Value::Timestamp(us)),
+        (Value::Timestamp(us), PgType::Date) => i32::try_from(
+            us.div_euclid(crate::types::datetime::US_PER_DAY),
+        )
+        .map(Value::Date)
+        .map_err(|_| EvalError::IntOverflow("timestamp::date")),
+        (Value::Timestamptz(us), PgType::Timestamptz) => Ok(Value::Timestamptz(us)),
+        (Value::Uuid(u), PgType::Uuid) => Ok(Value::Uuid(u)),
         (Value::Bool(b), PgType::Text) => {
             Ok(Value::Text(if b { "true" } else { "false" }.to_string()))
         }

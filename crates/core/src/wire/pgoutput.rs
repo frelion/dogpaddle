@@ -50,15 +50,15 @@ pub struct RelationMsg {
 
 /// Single column payload inside a `pgoutput` `TupleData`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TupleField {
+pub enum TupleField<'a> {
     /// `'n'`: SQL `NULL`.
     Null,
     /// `'u'`: Unchanged TOASTed value (preserve prior value).
     UnchangedToast,
     /// `'t'`: PostgreSQL canonical text representation.
-    Text(String),
+    Text(&'a str),
     /// `'b'`: Binary representation (rejected in v1).
-    Binary(Vec<u8>),
+    Binary(&'a [u8]),
 }
 
 /// Whether the old tuple in `UPDATE`/`DELETE` is a key (`'K'`) or full row (`'O'`).
@@ -70,7 +70,7 @@ pub enum OldTupleKind {
 
 /// Decoded `pgoutput` v1 message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PgOutputMessage {
+pub enum PgOutputMessage<'a> {
     Begin {
         final_lsn: u64,
         commit_ts_pg_us: i64,
@@ -94,17 +94,17 @@ pub enum PgOutputMessage {
     },
     Insert {
         rel_id: u32,
-        new_tuple: Vec<TupleField>,
+        new_tuple: Vec<TupleField<'a>>,
     },
     Update {
         rel_id: u32,
-        old_tuple: Option<(OldTupleKind, Vec<TupleField>)>,
-        new_tuple: Vec<TupleField>,
+        old_tuple: Option<(OldTupleKind, Vec<TupleField<'a>>)>,
+        new_tuple: Vec<TupleField<'a>>,
     },
     Delete {
         rel_id: u32,
         old_kind: OldTupleKind,
-        old_tuple: Vec<TupleField>,
+        old_tuple: Vec<TupleField<'a>>,
     },
     Truncate {
         options: u8,
@@ -186,9 +186,9 @@ pub fn peek_pgoutput_header(bytes: &[u8]) -> Result<PgOutputHeader, PgOutputErro
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_update_tuples(
-    r: &mut Reader<'_>,
-) -> Result<(Option<(OldTupleKind, Vec<TupleField>)>, Vec<TupleField>), PgOutputError> {
+fn decode_update_tuples<'a>(
+    r: &mut Reader<'a>,
+) -> Result<(Option<(OldTupleKind, Vec<TupleField<'a>>)>, Vec<TupleField<'a>>), PgOutputError> {
     let next_tag = r.read_u8("update.tuple_tag")?;
     let kind = match next_tag {
         b'N' => return Ok((None, r.read_tuple_data()?)),
@@ -205,7 +205,7 @@ fn decode_update_tuples(
 }
 
 /// Decode a single `pgoutput` v1 message from an XLogData payload slice.
-pub fn decode_pgoutput(bytes: &[u8]) -> Result<PgOutputMessage, PgOutputError> {
+pub fn decode_pgoutput<'a>(bytes: &'a [u8]) -> Result<PgOutputMessage<'a>, PgOutputError> {
     let mut r = Reader::new(bytes);
     let tag = r.read_u8("message tag")?;
     let msg = match tag {
@@ -385,7 +385,7 @@ impl<'a> Reader<'a> {
             .map_err(|e| PgOutputError::InvalidUtf8(label, e.to_string()))
     }
 
-    fn read_tuple_data(&mut self) -> Result<Vec<TupleField>, PgOutputError> {
+    fn read_tuple_data(&mut self) -> Result<Vec<TupleField<'a>>, PgOutputError> {
         let ncols = self.read_u16("tuple.ncols")? as usize;
         let mut fields = Vec::with_capacity(ncols);
         for _ in 0..ncols {
@@ -397,12 +397,12 @@ impl<'a> Reader<'a> {
                     let raw = self.read_bytes(len, "tuple.text.bytes")?;
                     let s = std::str::from_utf8(raw)
                         .map_err(|e| PgOutputError::InvalidUtf8("tuple.text", e.to_string()))?;
-                    fields.push(TupleField::Text(s.to_string()));
+                    fields.push(TupleField::Text(s));
                 }
                 b'b' => {
                     let len = self.read_u32("tuple.bin.len")? as usize;
                     let raw = self.read_bytes(len, "tuple.bin.bytes")?;
-                    fields.push(TupleField::Binary(raw.to_vec()));
+                    fields.push(TupleField::Binary(raw));
                 }
                 other => return Err(PgOutputError::UnexpectedTag(other, "tuple.col_kind")),
             }
@@ -506,10 +506,10 @@ mod tests {
                 rel_id: 16384,
                 old_tuple: Some((
                     OldTupleKind::Key,
-                    vec![TupleField::Text("1".to_string()), TupleField::Null]
+                    vec![TupleField::Text("1"), TupleField::Null]
                 )),
                 new_tuple: vec![
-                    TupleField::Text("2".to_string()),
+                    TupleField::Text("2"),
                     TupleField::UnchangedToast
                 ],
             }

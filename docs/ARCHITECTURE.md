@@ -97,14 +97,14 @@ flowchart TB
 | **`pgext`** | `frontend/` | 零 `unsafe` SQL 白名单校验、作用域分析与 `LogicalPlan` 降级 | 无 |
 | **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources` / `view_status`、语句级防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
 | **`pgext`** | `journal/` | 本地分段日志磁盘适配器（CRC32 尾帧修复、帧头预读流式 `TxChunk`、`trimmed_lsn`、FIFO 滚动 GC） | 无 |
-| **`pgext`** | `sink/` | SPI 参数化 + `prepare_mut` 计划缓存目标表增量写回（原生类型数组绑定、零分配单键 `KeyRef`、4,000 行批量 `UNNEST`/keyed `UPSERT`） | 无 |
+| **`pgext`** | `sink/` | 跨事务 `OwnedPreparedStatement` SPI 计划缓存写回（原生类型数组绑定、零分配单键 `KeyRef`、4,000 行批量 `UNNEST`/keyed `UPSERT`、`apply_deltas_stream_tx`） | 无 |
 | **`pgext`** | `control/` | `FsStateStore` 与 Supervisor / Decoder / Pool / Bootstrap 四个 BGW 组合根 | 无 |
 | **`engine`** | `types.rs` | `#[repr(transparent)]` 零拷贝 `DBData` 桥接（无重复类型定义） | 无 |
-| **`engine`** | `compiler/` | 按算子拆分（`source` / `join` / `aggregate` / `setop`）及随机差分单测 | 无 |
-| **`engine`** | `runtime/` | 独立线程、`catch_unwind` panic 隔离、受限 `BufferCache`/`FBufSlabs` 磁盘溢写与两阶段 Checkpoint | **仅 `signal.rs`**（`pthread_sigmask`） |
-| **`core`** | `types/` | `PgNumeric`、`PgType`（OID/DDL/解析唯一真相源）、`Value`、`Row`、`RowPatch` | 生产代码 **0 处** |
-| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct` 归纳唯一键推导）、`Expr`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
-| **`core`** | `wire/` | `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
+| **`engine`** | `compiler/` | 按算子拆分（`source` / `join` / `aggregate` 含 `HAVING` / `setop`）及随机差分单测 | 无 |
+| **`engine`** | `runtime/` | 独立线程、`catch_unwind` panic 隔离、16k 分块流式输出排空、受限 `BufferCache`/`FBufSlabs` 磁盘溢写与两阶段 Checkpoint | **仅 `signal.rs`**（`pthread_sigmask`） |
+| **`core`** | `types/` | `PgNumeric`、`datetime`（UTC 规范化 `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`）、`PgType`（含 `UUID`，OID/DDL/解析唯一真相源）、`Value`、`Row`、`RowPatch` | 生产代码 **0 处** |
+| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING` 与 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct` 归纳唯一键推导）、`Expr`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
+| **`core`** | `wire/` | 零拷贝 `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
 | **`core`** | `ports/` | 依赖倒置 Trait（`ComputeEngine`, `WalClient`, `Journal*`, `PublicationAdmin`, `DeltaSink`, `Catalog*`, `StateStore`, `WorkerHost`, `SlotAdmin`） | 无 |
 | **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker.rs`, `supervisor.rs`） | 无 |
 

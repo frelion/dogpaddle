@@ -87,7 +87,7 @@ impl MappedSourceRelation {
         })
     }
 
-    fn parse_patch(&self, tuple: &[TupleField]) -> Result<RowPatch, String> {
+    fn parse_patch(&self, tuple: &[TupleField<'_>]) -> Result<RowPatch, String> {
         let mut cols = Vec::with_capacity(self.col_indices.len());
         for (&idx, &ty) in self.col_indices.iter().zip(self.col_types.iter()) {
             let field = tuple
@@ -107,7 +107,7 @@ impl MappedSourceRelation {
 
     fn parse_pk_from_tuple(
         &self,
-        tuple: &[TupleField],
+        tuple: &[TupleField<'_>],
         pk_indices: &[usize],
     ) -> Result<Row, String> {
         let mut pk_vals = Vec::with_capacity(pk_indices.len());
@@ -162,7 +162,7 @@ pub enum DecodedPlanDml {
 fn decode_pk_update(
     mapped: &MappedSourceRelation,
     pk_indices: &[usize],
-    old_tuple: Option<(OldTupleKind, Vec<TupleField>)>,
+    old_tuple: Option<(OldTupleKind, Vec<TupleField<'_>>)>,
     new_patch: RowPatch,
 ) -> Result<DecodedPlanDml, String> {
     let new_pk = MappedSourceRelation::extract_pk_from_patch(&new_patch, pk_indices)?;
@@ -193,7 +193,7 @@ fn decode_pk_update(
 
 /// Translate one decoded `pgoutput` message into [`DecodedPlanDml`].
 pub fn decode_plan_dml(
-    msg: PgOutputMessage,
+    msg: PgOutputMessage<'_>,
     relations: &mut HashMap<u32, MappedSourceRelation>,
     plan: &LogicalPlan,
 ) -> Result<DecodedPlanDml, String> {
@@ -383,7 +383,7 @@ mod tests {
             PgOutputMessage::Update {
                 rel_id: 100,
                 old_tuple: None,
-                new_tuple: vec![TupleField::Text("7".into()), TupleField::UnchangedToast],
+                new_tuple: vec![TupleField::Text("7"), TupleField::UnchangedToast],
             },
             &mut rels,
             &plan,
@@ -406,9 +406,9 @@ mod tests {
                 rel_id: 100,
                 old_tuple: Some((
                     OldTupleKind::Key,
-                    vec![TupleField::Text("7".into()), TupleField::Null],
+                    vec![TupleField::Text("7"), TupleField::Null],
                 )),
-                new_tuple: vec![TupleField::Text("8".into()), TupleField::UnchangedToast],
+                new_tuple: vec![TupleField::Text("8"), TupleField::UnchangedToast],
             },
             &mut rels,
             &plan,
@@ -455,9 +455,9 @@ mod tests {
                 rel_id: 100,
                 old_tuple: Some((
                     OldTupleKind::Full,
-                    vec![TupleField::Text("1".into()), TupleField::Text("big".into())],
+                    vec![TupleField::Text("1"), TupleField::Text("big")],
                 )),
-                new_tuple: vec![TupleField::Text("2".into()), TupleField::UnchangedToast],
+                new_tuple: vec![TupleField::Text("2"), TupleField::UnchangedToast],
             },
             &mut rels,
             &bag_plan,

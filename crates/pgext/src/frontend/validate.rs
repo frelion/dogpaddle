@@ -44,9 +44,6 @@ pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
             "GROUPING SETS / ROLLUP / CUBE / GROUP BY DISTINCT are not supported".to_string(),
         );
     }
-    if q.has_having {
-        return Err("HAVING clause is not supported yet".to_string());
-    }
     if q.has_sort_clause {
         return Err(
             "ORDER BY is not supported on streaming tables (query the streaming table with ORDER BY instead)"
@@ -159,6 +156,11 @@ pub(super) fn validate_aggregate(agg: &PgAggInfo) -> Result<(AggFunc, PgType, Op
         input_type,
         PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Numeric
     );
+    let is_ordered = is_numeric
+        || matches!(
+            input_type,
+            PgType::Date | PgType::Timestamp | PgType::Timestamptz
+        );
     let func = match fname.as_str() {
         "count" => AggFunc::Count,
         "sum" if is_numeric => AggFunc::Sum,
@@ -173,13 +175,13 @@ pub(super) fn validate_aggregate(agg: &PgAggInfo) -> Result<(AggFunc, PgType, Op
                 "AVG({input_type:?}) is not supported (only exact integer and NUMERIC types)"
             ));
         }
-        "min" if is_numeric => AggFunc::Min,
+        "min" if is_ordered => AggFunc::Min,
         "min" => {
             return Err(format!(
                 "MIN({input_type:?}) is rejected (collation-dependent text MIN/MAX is disabled for exact semantics)"
             ));
         }
-        "max" if is_numeric => AggFunc::Max,
+        "max" if is_ordered => AggFunc::Max,
         "max" => {
             return Err(format!(
                 "MAX({input_type:?}) is rejected (collation-dependent text MIN/MAX is disabled for exact semantics)"

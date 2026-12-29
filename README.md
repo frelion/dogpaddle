@@ -27,7 +27,7 @@ npx svg-term-cli --in docs/demo/demo.cast --out docs/demo/demo.svg --window --wi
 
 ## 核心能力
 
-- **纯血 DBSP 增量计算**：所有多表 `INNER/LEFT JOIN`、`WHERE`、`GROUP BY` / 全局聚合（`COUNT(*)`、`COUNT/SUM/AVG/MIN/MAX`、`COUNT/SUM/AVG DISTINCT`）、`DISTINCT`、`UNION ALL` 与撤销全部在 `dbsp` 内完成，不做 Delta SQL 改写。
+- **纯血 DBSP 增量计算**：所有多表 `INNER/LEFT JOIN`、`WHERE`、`GROUP BY` / `HAVING` / 全局聚合（`COUNT(*)`、`COUNT/SUM/AVG/MIN/MAX`、`COUNT/SUM/AVG DISTINCT`）、`DISTINCT`、`UNION ALL` 与撤销全部在 `dbsp` 内完成，不做 Delta SQL 改写；支持 `BOOL`/`INT2`/`INT4`/`INT8`/`NUMERIC`/`TEXT`/`BYTEA`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`。
 - **三层正交架构 & 依赖倒置**：
   - `crates/core`（`dogpaddle-core`）：零 PG、零 DBSP 依赖的内核（类型、IR、求值、`pgoutput` 解码与映射、抽象 Port、`LsnWatermark`、Sans-I/O 视图同步与 Supervisor 状态机）。
   - `crates/engine`（`dogpaddle-engine`）：只依赖 `core` + `dbsp`（零拷贝 `DbspRow` 桥接、按算子拆分的电路编译器、信号屏蔽隔离线程、Spill / 两阶段 Checkpoint / GC）。

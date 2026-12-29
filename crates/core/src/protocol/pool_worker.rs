@@ -343,11 +343,18 @@ enum TxDecodeOutcome {
 
 fn decode_tx_payloads(
     payloads: &[Vec<u8>],
+    view_rel_ids: &HashSet<u32>,
     relations: &mut HashMap<u32, MappedSourceRelation>,
     plan: &crate::plan::LogicalPlan,
 ) -> Result<TxDecodeOutcome, String> {
     let mut muts = Vec::new();
     for raw in payloads {
+        if matches!(raw.first(), Some(b'I' | b'U' | b'D')) && raw.len() >= 5 {
+            let rel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+            if !view_rel_ids.contains(&rel_id) {
+                continue;
+            }
+        }
         let msg = decode_pgoutput(raw)
             .map_err(|e| format!("journal payload decode error: {e}"))?;
         match decode_plan_dml(msg, relations, plan)? {
@@ -408,14 +415,11 @@ fn record_empty_batch<E: ComputeEngine, R: JournalReader, D: DeltaSink>(
     Ok(StepResult::Progressed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_live_deltas<E, R, K, D, O>(
+fn finish_live_apply<E, R, K, O>(
     mv: &mut MountedView<E, R>,
-    deltas: &[(crate::types::Row, i64)],
     batch_end: Lsn,
     live_mut_txs: u64,
     catalog: &K,
-    sink: &D,
     observer: &O,
     cfg: SessionConfig,
 ) -> Result<(), String>
@@ -423,10 +427,8 @@ where
     E: ComputeEngine,
     R: JournalReader,
     K: ViewCatalog,
-    D: DeltaSink,
     O: SessionObserver,
 {
-    sink.apply_deltas_tx(&mv.view, deltas, batch_end)?;
     mv.watermark.advance_applied(batch_end);
     mv.cursor_lsn = batch_end;
     mv.pending_empty_lsn = None;
@@ -452,7 +454,12 @@ fn push_relevant_payloads<E: ComputeEngine, R: JournalReader>(
     if !rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid)) {
         return Ok(PushOutcome::Pushed(false));
     }
-    let muts = match decode_tx_payloads(payloads, &mut mv.relations, &mv.view.plan)? {
+    let muts = match decode_tx_payloads(
+        payloads,
+        &mv.view_rel_ids,
+        &mut mv.relations,
+        &mv.view.plan,
+    )? {
         TxDecodeOutcome::Mutations(ms) => ms,
         TxDecodeOutcome::NeedsResync => return Ok(PushOutcome::Stop(StepResult::NeedsResync)),
         TxDecodeOutcome::Invalidated(reason) => {
@@ -516,8 +523,8 @@ where
         }
         return record_empty_batch(mv, sink, end);
     }
-    let deltas = mv.engine.commit_step()?;
     if end <= mv.watermark.applied() {
+        mv.engine.commit_step_stream(&mut |_| Ok(()))?;
         mv.cursor_lsn = end;
         observer.log(&format!(
             "dogpaddle[view={}]: silent-replayed chunked tx at LSN {end} (applied_lsn={})",
@@ -526,7 +533,11 @@ where
         ));
         return Ok(StepResult::Progressed);
     }
-    apply_live_deltas(mv, &deltas, end, 1, catalog, sink, observer, cfg)?;
+    sink.apply_deltas_stream_tx(&mv.view, end, &mut |write_chunk| {
+        mv.engine
+            .commit_step_stream(&mut |chunk| write_chunk(&chunk))
+    })?;
+    finish_live_apply(mv, end, 1, catalog, observer, cfg)?;
     Ok(StepResult::Progressed)
 }
 
@@ -597,7 +608,12 @@ where
         }
         let relevant = tx.rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid));
         let tx_muts = if relevant {
-            match decode_tx_payloads(&tx.payloads, &mut mv.relations, &mv.view.plan)? {
+            match decode_tx_payloads(
+                &tx.payloads,
+                &mv.view_rel_ids,
+                &mut mv.relations,
+                &mv.view.plan,
+            )? {
                 TxDecodeOutcome::Mutations(ms) => ms,
                 TxDecodeOutcome::NeedsResync => return Ok(StepResult::NeedsResync),
                 TxDecodeOutcome::Invalidated(reason) => return Ok(StepResult::Invalidated(reason)),
@@ -608,7 +624,7 @@ where
 
         if end <= mv.watermark.applied() {
             if !tx_muts.is_empty() {
-                let _discarded = mv.engine.step(tx_muts)?;
+                mv.engine.step_stream(tx_muts, &mut |_| Ok(()))?;
             }
             mv.cursor_lsn = end;
             observer.log(&format!(
@@ -630,8 +646,13 @@ where
         if live_mutations.is_empty() {
             return record_empty_batch(mv, sink, batch_end);
         }
-        let deltas = mv.engine.step(live_mutations)?;
-        apply_live_deltas(mv, &deltas, batch_end, live_mut_txs, catalog, sink, observer, cfg)?;
+        sink.apply_deltas_stream_tx(&mv.view, batch_end, &mut |write_chunk| {
+            mv.engine.step_stream(
+                std::mem::take(&mut live_mutations),
+                &mut |chunk| write_chunk(&chunk),
+            )
+        })?;
+        finish_live_apply(mv, batch_end, live_mut_txs, catalog, observer, cfg)?;
     }
     Ok(StepResult::Progressed)
 }

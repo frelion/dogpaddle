@@ -41,7 +41,7 @@ pub extern "C-unwind" fn dogpaddle_pool_worker_main(arg: pg_sys::Datum) {
     let state_store = FsStateStore::from_config(&conn_infos.data_directory);
     let journal_factory = FsJournalReaderFactory::new(state_store.journal_dir());
     let catalog = PgCatalogRepo;
-    let sink = SpiDeltaSink;
+    let sink = SpiDeltaSink::default();
     let observer = PgSessionObserver;
 
     let deps = PoolWorkerDeps {

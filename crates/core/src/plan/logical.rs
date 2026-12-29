@@ -181,6 +181,8 @@ pub enum PlanNode {
         group_by: Vec<Expr>,
         aggs: Vec<AggSpec>,
         output_exprs: Vec<Expr>,
+        #[serde(default)]
+        having: Option<Expr>,
     },
     Distinct {
         input: Box<PlanNode>,
@@ -229,6 +231,7 @@ mod tests {
                     distinct: false,
                 }],
                 output_exprs: vec![Expr::Column(2), Expr::Column(1), Expr::Column(0)],
+                having: None,
             },
         };
         assert_eq!(group_plan.unique_key_columns(), Some(vec![2, 1]));
@@ -247,6 +250,7 @@ mod tests {
                     distinct: false,
                 }],
                 output_exprs: vec![Expr::Column(0)],
+                having: None,
             },
         };
         assert_eq!(global_agg.unique_key_columns(), None);
@@ -259,6 +263,7 @@ mod tests {
                 group_by: vec![Expr::Column(0), Expr::Column(1)],
                 aggs: Vec::new(),
                 output_exprs: vec![Expr::Column(0), Expr::Column(2)],
+                having: None,
             },
         };
         assert_eq!(missing_group_key.unique_key_columns(), None);

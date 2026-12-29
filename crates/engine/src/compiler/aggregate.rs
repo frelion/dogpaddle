@@ -4,7 +4,7 @@ use dbsp::algebra::Semigroup;
 use dbsp::operator::{Fold, IncrementalConstantGenerator};
 use dbsp::utils::Tup2;
 use dbsp::{Circuit, OrdIndexedZSet, OrdZSet, RootCircuit, Stream, ZWeight};
-use dogpaddle_core::eval::{cmp_non_null, eval_expr, eval_row};
+use dogpaddle_core::eval::{cmp_non_null, eval_expr, eval_predicate, eval_row};
 use dogpaddle_core::plan::{AggFunc, AggSpec, Expr};
 use dogpaddle_core::types::{PgNumeric, PgType, Row, Value};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -18,6 +18,7 @@ pub(super) fn build_aggregate(
     group_by: &[Expr],
     aggs: &[AggSpec],
     output_exprs: &[Expr],
+    having: Option<&Expr>,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     let gb_exprs = group_by.to_vec();
     let agg_arg_exprs: Vec<Option<Expr>> = aggs.iter().map(|a| a.arg.clone()).collect();
@@ -55,19 +56,35 @@ pub(super) fn build_aggregate(
         indexed.aggregate(fold);
 
     let out_exprs_non_empty = output_exprs.to_vec();
+    let having_pred = having.cloned();
     let non_empty_rows: Stream<RootCircuit, OrdZSet<DbspRow>> =
-        aggregated.map(move |(gk, agg_vals)| {
+        aggregated.flat_map(move |(gk, agg_vals)| {
             let mut synth = Vec::with_capacity(gk.0.len() + agg_vals.0.len());
             synth.extend_from_slice(&gk.0.0);
             synth.extend_from_slice(&agg_vals.0.0);
-            DbspRow(
-                eval_row(&out_exprs_non_empty, &Row::new(synth))
+            let synth_row = Row::new(synth);
+            if let Some(ref h) = having_pred
+                && !eval_predicate(h, &synth_row)
+                    .unwrap_or_else(|e| panic!("HAVING eval error: {e}"))
+            {
+                return None;
+            }
+            Some(DbspRow(
+                eval_row(&out_exprs_non_empty, &synth_row)
                     .unwrap_or_else(|e| panic!("aggregate output eval error: {e}")),
-            )
+            ))
         });
 
     if group_by.is_empty() {
         let empty_agg_row = GroupAggState::empty(aggs).finalize(aggs);
+        let emit_empty = match having {
+            Some(h) => eval_predicate(h, &empty_agg_row)
+                .map_err(|e| format!("failed to evaluate empty global HAVING: {e}"))?,
+            None => true,
+        };
+        if !emit_empty {
+            return Ok(non_empty_rows);
+        }
         let empty_output_row = DbspRow(
             eval_row(output_exprs, &empty_agg_row)
                 .map_err(|e| format!("failed to compute empty global aggregate row: {e}"))?,

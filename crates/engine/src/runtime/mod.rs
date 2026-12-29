@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use dogpaddle_core::plan::SourceMutation;
 use dogpaddle_core::ports::{
-    CheckpointInfo, ComputeEngine, ComputeEngineFactory, EngineLaunchConfig,
+    CheckpointInfo, ComputeEngine, ComputeEngineFactory, DeltaConsumer, EngineLaunchConfig,
 };
 use dogpaddle_core::types::Row;
 use thiserror::Error;
@@ -88,6 +88,32 @@ impl EngineHandle {
             .map_err(|_| EngineError::RecvDisconnected.to_string())
     }
 
+    fn recv_delta_stream(&self, on_chunk: &mut DeltaConsumer<'_>) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        loop {
+            match self.recv()? {
+                EngineEvent::DeltaChunk(chunk) => {
+                    if first_err.is_none()
+                        && let Err(e) = on_chunk(chunk)
+                    {
+                        first_err = Some(e);
+                    }
+                }
+                EngineEvent::StepDone => {
+                    return match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    };
+                }
+                EngineEvent::Error(e) => return Err(first_err.unwrap_or(e)),
+                EngineEvent::Panicked(p) => {
+                    return Err(first_err.unwrap_or_else(|| format!("DBSP worker panicked: {p}")));
+                }
+                other => return Err(format!("unexpected engine event: {other:?}")),
+            }
+        }
+    }
+
     fn shutdown_inner(&mut self) {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
@@ -105,6 +131,15 @@ impl ComputeEngine for EngineHandle {
             EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
             other => Err(format!("unexpected engine event: {other:?}")),
         }
+    }
+
+    fn step_stream(
+        &self,
+        mutations: Vec<(usize, SourceMutation)>,
+        on_chunk: &mut DeltaConsumer<'_>,
+    ) -> Result<(), String> {
+        self.send(EngineCommand::StepStream { mutations })?;
+        self.recv_delta_stream(on_chunk)
     }
 
     fn push_mutations(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<(), String> {
@@ -125,6 +160,11 @@ impl ComputeEngine for EngineHandle {
             EngineEvent::Panicked(p) => Err(format!("DBSP worker panicked: {p}")),
             other => Err(format!("unexpected engine event: {other:?}")),
         }
+    }
+
+    fn commit_step_stream(&self, on_chunk: &mut DeltaConsumer<'_>) -> Result<(), String> {
+        self.send(EngineCommand::CommitStepStream)?;
+        self.recv_delta_stream(on_chunk)
     }
 
     fn checkpoint(&self) -> Result<CheckpointInfo, String> {
@@ -242,6 +282,7 @@ mod tests {
                     Expr::Column(3),
                     Expr::Column(4),
                 ],
+                having: None,
             },
         }
     }

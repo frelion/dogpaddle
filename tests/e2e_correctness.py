@@ -183,6 +183,12 @@ def test_join_toast_numeric_and_edge_cases(c: PgCluster) -> None:
     print("  -> PASS (TOAST patch, PK update, empty-group, rollback/savepoint, TRUNCATE)")
 
 
+def _create_views(c: PgCluster, views: dict[str, str]) -> list[str]:
+    for name, sql in views.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${sql}$q$)")
+    return list(views)
+
+
 def test_full_operator_matrix_on_shared_pool(c: PgCluster) -> None:
     print("[3/6] Full operator matrix (7 active views on 1 shared slot, 1 pub, 2 pool workers)...")
     big_toast = "TOAST_P2_" + ("Z" * 12000) + "_TAIL"
@@ -214,9 +220,7 @@ def test_full_operator_matrix_on_shared_pool(c: PgCluster) -> None:
         "st_distinct": DISTINCT_SQL,
         "st_bag": BAG_SQL,
     }
-    for name, sql in views.items():
-        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${sql}$q$)")
-    all_views = ["sales_summary", *views]
+    all_views = ["sales_summary", *_create_views(c, views)]
     c.catchup(all_views)
 
     assert c.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name") == "dogpaddle_slot_shared"
@@ -437,6 +441,77 @@ def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:
     print("  -> PASS (full cleanup + clean fast stop)")
 
 
+def test_having_and_temporal_uuid(c: PgCluster) -> None:
+    print("[5b/6] HAVING (grouped + global) and DATE/TIMESTAMP/TIMESTAMPTZ/UUID...")
+    c.sql(
+        """
+        CREATE TABLE public.ev_typed (
+            id UUID PRIMARY KEY,
+            d DATE,
+            ts TIMESTAMP,
+            tstz TIMESTAMPTZ,
+            grp TEXT,
+            amt NUMERIC(12, 2)
+        );
+        """
+    )
+    views = {
+        "st_hv_grp": (
+            "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS total FROM public.ev_typed "
+            "GROUP BY grp HAVING COUNT(*) >= 2 AND SUM(amt) > 0"
+        ),
+        "st_hv_glob": "SELECT COUNT(*) AS cnt FROM public.ev_typed HAVING COUNT(*) > 0",
+        "st_typed": "SELECT id, d, ts, tstz, grp FROM public.ev_typed WHERE d >= DATE '2026-01-01' OR d IS NULL",
+        "st_typed_agg": (
+            "SELECT d, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(tstz) AS max_tstz "
+            "FROM public.ev_typed GROUP BY d HAVING COUNT(*) >= 1"
+        ),
+    }
+    names = _create_views(c, views)
+    c.catchup(names)
+    c.assert_equal("st_hv_glob", views["st_hv_glob"], "having-glob-empty")
+
+    def verify_all(tag: str) -> None:
+        c.catchup(names)
+        for name, sql in views.items():
+            c.assert_equal(name, sql, f"{tag}-{name}")
+
+    c.sql(
+        """
+        BEGIN;
+        SET LOCAL TIME ZONE '+08:00';
+        INSERT INTO public.ev_typed VALUES
+            ('11111111-1111-1111-1111-111111111111', '2026-03-01', '2026-03-01 10:00:00.1234', '2026-03-01 18:00:00+08', 'a', 10.50),
+            ('22222222-2222-2222-2222-222222222222', '1969-12-31', '1969-12-31 23:59:59.5', '2026-03-01 05:30:00-05:30', 'a', -2.00),
+            ('33333333-3333-3333-3333-333333333333', NULL, NULL, NULL, 'b', 5.00);
+        COMMIT;
+        """
+    )
+    verify_all("m3-init")
+
+    c.sql(
+        """
+        BEGIN;
+        SET LOCAL TIME ZONE '-05:00';
+        UPDATE public.ev_typed SET amt = -20.00 WHERE id = '11111111-1111-1111-1111-111111111111';
+        INSERT INTO public.ev_typed VALUES
+            ('44444444-4444-4444-4444-444444444444', '2026-03-01', '2026-03-02 00:00:01', '2026-03-02 01:00:00-05', 'b', 7.25);
+        COMMIT;
+        """
+    )
+    verify_all("m3-upd")
+
+    c.sql("TRUNCATE public.ev_typed;")
+    verify_all("m3-trunc")
+    for name in names:
+        assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')") == "t"
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name LIKE 'st_hv_%' OR view_name LIKE 'st_typed%'")) == 0,
+        err_msg="M3 test views were not dropped",
+    )
+    print("  -> PASS (HAVING grouped/global, DATE/TIMESTAMP/TIMESTAMPTZ multi-TZ, UUID)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\ndogpaddle.max_bootstrap_workers = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -445,6 +520,7 @@ def main() -> None:
         test_full_operator_matrix_on_shared_pool(c)
         test_live_dynamic_add_and_random_dml(c)
         test_guards_ddl_fuse_refresh_and_observability(c)
+        test_having_and_temporal_uuid(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

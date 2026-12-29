@@ -30,6 +30,9 @@ pub struct EngineLaunchConfig {
     pub storage: Option<StorageSpec>,
 }
 
+/// Consumer receiving bounded chunks of output deltas from a streaming DBSP step.
+pub type DeltaConsumer<'a> = dyn FnMut(Vec<(Row, i64)>) -> Result<(), String> + 'a;
+
 /// One live incremental compute engine instance.
 pub trait ComputeEngine {
     fn step(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<Vec<(Row, i64)>, String>;
@@ -37,6 +40,26 @@ pub trait ComputeEngine {
     fn push_mutations(&self, mutations: Vec<(usize, SourceMutation)>) -> Result<(), String>;
     /// Execute one atomic DBSP transaction across all staged mutations and return output deltas.
     fn commit_step(&self) -> Result<Vec<(Row, i64)>, String>;
+    /// Execute a step and stream output deltas in bounded chunks to `on_chunk`.
+    fn step_stream(
+        &self,
+        mutations: Vec<(usize, SourceMutation)>,
+        on_chunk: &mut DeltaConsumer<'_>,
+    ) -> Result<(), String> {
+        let deltas = self.step(mutations)?;
+        if !deltas.is_empty() {
+            on_chunk(deltas)?;
+        }
+        Ok(())
+    }
+    /// Commit staged mutations and stream output deltas in bounded chunks to `on_chunk`.
+    fn commit_step_stream(&self, on_chunk: &mut DeltaConsumer<'_>) -> Result<(), String> {
+        let deltas = self.commit_step()?;
+        if !deltas.is_empty() {
+            on_chunk(deltas)?;
+        }
+        Ok(())
+    }
     fn checkpoint(&self) -> Result<CheckpointInfo, String>;
     fn gc_checkpoints(&self, keep: Uuid) -> Result<(), String>;
     fn shutdown(self);

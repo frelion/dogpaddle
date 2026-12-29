@@ -73,9 +73,10 @@ fn compile_node(
             group_by,
             aggs,
             output_exprs,
+            having,
         } => {
             let stream = compile_node(circuit, input, sources)?;
-            aggregate::build_aggregate(circuit, stream, group_by, aggs, output_exprs)
+            aggregate::build_aggregate(circuit, stream, group_by, aggs, output_exprs, having.as_ref())
         }
 
         PlanNode::Distinct { input } => Ok(setop::build_distinct(compile_node(

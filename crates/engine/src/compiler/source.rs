@@ -94,10 +94,14 @@ impl DynamicCircuitHandles {
         Ok(())
     }
 
+    /// Take the raw output Z-set snapshot produced by the last DBSP step.
+    pub fn take_output_snapshot(&self) -> SpineSnapshot<OrdZSet<DbspRow>> {
+        SpineSnapshot::<OrdZSet<DbspRow>>::concat(&self.output.take_from_all())
+    }
+
     /// Drain the output Z-set deltas produced by the last DBSP step.
     pub fn take_output_deltas(&self) -> Vec<(Row, i64)> {
-        let snapshot = SpineSnapshot::<OrdZSet<DbspRow>>::concat(&self.output.take_from_all());
-        snapshot
+        self.take_output_snapshot()
             .iter()
             .filter(|(_, (), w)| *w != 0)
             .map(|(row, (), w)| (row.into_inner(), w))

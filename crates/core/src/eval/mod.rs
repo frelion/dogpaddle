@@ -253,6 +253,16 @@ pub fn cmp_non_null(lv: &Value, rv: &Value) -> Result<Ordering, EvalError> {
         (Value::Numeric(a), Value::Numeric(b)) => Ok(a.cmp(b)),
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
         (Value::Bytea(a), Value::Bytea(b)) => Ok(a.cmp(b)),
+        (Value::Date(a), Value::Date(b)) => Ok(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Ok(a.cmp(b)),
+        (Value::Timestamptz(a), Value::Timestamptz(b)) => Ok(a.cmp(b)),
+        (Value::Uuid(a), Value::Uuid(b)) => Ok(a.cmp(b)),
+        (Value::Date(d), Value::Timestamp(t)) => {
+            Ok((i64::from(*d) * crate::types::datetime::US_PER_DAY).cmp(t))
+        }
+        (Value::Timestamp(t), Value::Date(d)) => {
+            Ok(t.cmp(&(i64::from(*d) * crate::types::datetime::US_PER_DAY)))
+        }
         (a, b) if is_int(a) && is_int(b) => Ok(to_i64(a).cmp(&to_i64(b))),
         (a, Value::Numeric(b)) if is_int(a) => Ok(PgNumeric::from_i64(to_i64(a)).cmp(b)),
         (Value::Numeric(a), b) if is_int(b) => Ok(a.cmp(&PgNumeric::from_i64(to_i64(b)))),

@@ -10,10 +10,13 @@
 //! - **Streaming cold-start**: `run_initial_tx` accepts chunks inside one atomic
 //!   PG transaction alongside updating `dogpaddle.views`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use dogpaddle_core::plan::ColumnSpec;
-use dogpaddle_core::ports::{DeltaSink, InitialLoadPopulate, ViewRecord, ViewStatus};
+use dogpaddle_core::ports::{
+    DeltaSink, DeltaStreamProducer, InitialLoadPopulate, ViewRecord, ViewStatus,
+};
 use dogpaddle_core::protocol::Lsn;
 use dogpaddle_core::types::{PgType, Row, Value};
 use pgrx::datum::DatumWithOid;
@@ -24,9 +27,81 @@ use crate::kernel::shmem;
 use crate::kernel::spi_tx::run_bgw_spi_mut;
 
 const SINK_BATCH_SIZE: usize = 4000;
+const MAX_CACHED_PLANS: usize = 256;
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SpiDeltaSink;
+#[derive(Debug, Hash, PartialEq, Eq)]
+enum PlanCacheKey {
+    UpdateAppliedLsn,
+    BatchInsert(i64),
+    KeyedUpsert(i64),
+    KeyedDelete(i64, Vec<bool>),
+    BagDelete(i64, Vec<bool>),
+}
+
+impl PlanCacheKey {
+    fn matches_view(&self, view_id: i64) -> bool {
+        match self {
+            Self::UpdateAppliedLsn => false,
+            Self::BatchInsert(id)
+            | Self::KeyedUpsert(id)
+            | Self::KeyedDelete(id, _)
+            | Self::BagDelete(id, _) => *id == view_id,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SpiDeltaSink {
+    plans: RefCell<HashMap<PlanCacheKey, spi::OwnedPreparedStatement>>,
+}
+
+impl SpiDeltaSink {
+    fn evict_view(&self, view_id: i64) {
+        self.plans.borrow_mut().retain(|k, _| !k.matches_view(view_id));
+    }
+
+    fn ensure_plan(
+        &self,
+        client: &mut spi::SpiClient<'_>,
+        key: PlanCacheKey,
+        sql_fn: impl FnOnce() -> String,
+        arg_oids_fn: impl FnOnce() -> Vec<PgOid>,
+        err_ctx: &str,
+    ) -> Result<(), String> {
+        if self.plans.borrow().contains_key(&key) {
+            return Ok(());
+        }
+        let sql = sql_fn();
+        let oids = arg_oids_fn();
+        let owned = client
+            .prepare_mut(&sql, &oids)
+            .map_err(|e| format!("{err_ctx}: {e}"))?
+            .keep();
+        let mut cache = self.plans.borrow_mut();
+        if cache.len() >= MAX_CACHED_PLANS {
+            cache.clear();
+        }
+        cache.insert(key, owned);
+        Ok(())
+    }
+
+    fn exec_cached<'a>(
+        &self,
+        client: &mut spi::SpiClient<'a>,
+        key: &PlanCacheKey,
+        args: &[DatumWithOid<'_>],
+        err_ctx: &str,
+    ) -> Result<usize, String> {
+        let cache = self.plans.borrow();
+        let stmt = cache
+            .get(key)
+            .ok_or_else(|| format!("{err_ctx}: missing cached SPI plan"))?;
+        let table = client
+            .update(stmt, None, args)
+            .map_err(|e| format!("{err_ctx}: {e}"))?;
+        Ok(table.len())
+    }
+}
 
 fn array_oid_for_type(pg_type: PgType) -> PgOid {
     let oid = match pg_type {
@@ -34,7 +109,13 @@ fn array_oid_for_type(pg_type: PgType) -> PgOid {
         PgType::Int2 => PgBuiltInOids::INT2ARRAYOID,
         PgType::Int4 => PgBuiltInOids::INT4ARRAYOID,
         PgType::Int8 => PgBuiltInOids::INT8ARRAYOID,
-        PgType::Text | PgType::Numeric | PgType::Bytea => PgBuiltInOids::TEXTARRAYOID,
+        PgType::Text
+        | PgType::Numeric
+        | PgType::Bytea
+        | PgType::Date
+        | PgType::Timestamp
+        | PgType::Timestamptz
+        | PgType::Uuid => PgBuiltInOids::TEXTARRAYOID,
     };
     PgOid::BuiltIn(oid)
 }
@@ -88,7 +169,13 @@ fn values_to_array_datum<'a>(
             }
             Ok(DatumWithOid::from(out))
         }
-        PgType::Text | PgType::Numeric | PgType::Bytea => {
+        PgType::Text
+        | PgType::Numeric
+        | PgType::Bytea
+        | PgType::Date
+        | PgType::Timestamp
+        | PgType::Timestamptz
+        | PgType::Uuid => {
             let out: Vec<Option<String>> = vals.map(Value::to_pg_text).collect();
             Ok(DatumWithOid::from(out))
         }
@@ -147,6 +234,7 @@ impl DeltaSink for SpiDeltaSink {
         consistent_point: Lsn,
         populate: &mut InitialLoadPopulate<'_>,
     ) -> Result<(), String> {
+        self.evict_view(view.view_id);
         let target_q = quote_qualified(&view.target_schema, &view.target_table);
         let cols = &view.plan.output_columns;
         let key_cols = view.plan.unique_key_columns();
@@ -162,7 +250,15 @@ impl DeltaSink for SpiDeltaSink {
                 .map_err(|e| format!("{ctx}: {e}"))?;
 
             let mut write_chunk = |deltas: &[(Row, i64)]| {
-                apply_deltas_with_client(client, &target_q, cols, key_cols.as_deref(), deltas)
+                apply_deltas_with_client(
+                    self,
+                    client,
+                    view.view_id,
+                    &target_q,
+                    cols,
+                    key_cols.as_deref(),
+                    deltas,
+                )
             };
             let checkpoint_uuid = populate(&mut write_chunk)?;
 
@@ -192,6 +288,8 @@ impl DeltaSink for SpiDeltaSink {
         });
         if res.is_ok() {
             shmem::bump_catalog_epoch();
+        } else {
+            self.evict_view(view.view_id);
         }
         res
     }
@@ -202,6 +300,22 @@ impl DeltaSink for SpiDeltaSink {
         deltas: &[(Row, i64)],
         end_lsn: Lsn,
     ) -> Result<(), String> {
+        let mut sent = false;
+        self.apply_deltas_stream_tx(view, end_lsn, &mut |write_chunk| {
+            if !sent && !deltas.is_empty() {
+                sent = true;
+                write_chunk(deltas)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_deltas_stream_tx(
+        &self,
+        view: &ViewRecord,
+        end_lsn: Lsn,
+        produce: &mut DeltaStreamProducer<'_>,
+    ) -> Result<(), String> {
         let target_q = quote_qualified(&view.target_schema, &view.target_table);
         let cols = &view.plan.output_columns;
         let key_cols = view.plan.unique_key_columns();
@@ -211,30 +325,61 @@ impl DeltaSink for SpiDeltaSink {
             view.view_id
         );
 
-        run_bgw_spi_mut(&ctx, |client| {
+        let res = run_bgw_spi_mut(&ctx, |client| {
             client
                 .update("SET LOCAL dogpaddle.internal_apply = 'on'", None, &[])
                 .map_err(|e| format!("{ctx}: {e}"))?;
-            apply_deltas_with_client(client, &target_q, cols, key_cols.as_deref(), deltas)?;
-            client
-                .update(
+            let mut write_chunk = |deltas: &[(Row, i64)]| {
+                apply_deltas_with_client(
+                    self,
+                    client,
+                    view.view_id,
+                    &target_q,
+                    cols,
+                    key_cols.as_deref(),
+                    deltas,
+                )
+            };
+            produce(&mut write_chunk)?;
+            self.ensure_plan(
+                client,
+                PlanCacheKey::UpdateAppliedLsn,
+                || {
                     "UPDATE dogpaddle.views
                      SET applied_lsn = $1::pg_lsn, updated_at = now()
-                     WHERE view_id = $2",
-                    None,
-                    &[
-                        DatumWithOid::from(lsn_str.as_str()),
-                        DatumWithOid::from(view.view_id),
-                    ],
-                )
-                .map_err(|e| format!("{ctx}: {e}"))?;
+                     WHERE view_id = $2"
+                        .to_string()
+                },
+                || {
+                    vec![
+                        PgOid::BuiltIn(PgBuiltInOids::TEXTOID),
+                        PgOid::BuiltIn(PgBuiltInOids::INT8OID),
+                    ]
+                },
+                &ctx,
+            )?;
+            self.exec_cached(
+                client,
+                &PlanCacheKey::UpdateAppliedLsn,
+                &[
+                    DatumWithOid::from(lsn_str.as_str()),
+                    DatumWithOid::from(view.view_id),
+                ],
+                &ctx,
+            )?;
             Ok(())
-        })
+        });
+        if res.is_err() {
+            self.evict_view(view.view_id);
+        }
+        res
     }
 }
 
 fn apply_deltas_with_client(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     key_cols: Option<&[usize]>,
@@ -244,15 +389,15 @@ fn apply_deltas_with_client(
         return Ok(());
     }
     if !deltas.iter().any(|(_, w)| *w < 0) {
-        return exec_batch_insert(client, target_q, cols, deltas);
+        return exec_batch_insert(sink, client, view_id, target_q, cols, deltas);
     }
     if let Some(keys) = key_cols
-        && try_apply_keyed_deltas(client, target_q, cols, keys, deltas)?
+        && try_apply_keyed_deltas(sink, client, view_id, target_q, cols, keys, deltas)?
     {
         return Ok(());
     }
-    exec_batch_delete_bag(client, target_q, cols, deltas)?;
-    exec_batch_insert(client, target_q, cols, deltas)?;
+    exec_batch_delete_bag(sink, client, view_id, target_q, cols, deltas)?;
+    exec_batch_insert(sink, client, view_id, target_q, cols, deltas)?;
     Ok(())
 }
 
@@ -260,7 +405,9 @@ fn apply_deltas_with_client(
 /// Returns `Ok(false)` to fall back to the 2A universal bag path if any entry has
 /// non-unit weight or duplicate `+/-1` entries for the same key in this batch.
 fn try_apply_keyed_deltas(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     key_cols: &[usize],
@@ -298,10 +445,10 @@ fn try_apply_keyed_deltas(
     }
 
     if !delete_keys.is_empty() {
-        exec_keyed_deletes(client, target_q, cols, key_cols, delete_keys)?;
+        exec_keyed_deletes(sink, client, view_id, target_q, cols, key_cols, delete_keys)?;
     }
     if !upsert_rows.is_empty() {
-        exec_keyed_upserts(client, target_q, cols, key_cols, &upsert_rows)?;
+        exec_keyed_upserts(sink, client, view_id, target_q, cols, key_cols, &upsert_rows)?;
     }
     Ok(true)
 }
@@ -314,7 +461,9 @@ fn non_null_positions(mask: &[bool]) -> Vec<usize> {
 }
 
 fn exec_keyed_deletes(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     key_cols: &[usize],
@@ -324,22 +473,27 @@ fn exec_keyed_deletes(
     for key in delete_keys {
         by_mask.entry(key.null_mask()).or_default().push(key);
     }
+    let ctx = format!("keyed batch delete on {target_q} failed");
     for (mask, group_keys) in by_mask {
         let non_null_pos = non_null_positions(&mask);
-        let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
         if non_null_pos.is_empty() {
-            client
-                .update(&sql, None, &[])
-                .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
+            let sql = build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos);
+            client.update(&sql, None, &[]).map_err(|e| format!("{ctx}: {e}"))?;
             continue;
         }
-        let arg_oids: Vec<PgOid> = non_null_pos
-            .iter()
-            .map(|&pos| array_oid_for_type(cols[key_cols[pos]].pg_type))
-            .collect();
-        let stmt = client
-            .prepare_mut(&sql, &arg_oids)
-            .map_err(|e| format!("prepare keyed delete on {target_q} failed: {e}"))?;
+        let plan_key = PlanCacheKey::KeyedDelete(view_id, mask.clone());
+        sink.ensure_plan(
+            client,
+            PlanCacheKey::KeyedDelete(view_id, mask.clone()),
+            || build_keyed_delete_sql(target_q, cols, key_cols, &mask, &non_null_pos),
+            || {
+                non_null_pos
+                    .iter()
+                    .map(|&pos| array_oid_for_type(cols[key_cols[pos]].pg_type))
+                    .collect()
+            },
+            &ctx,
+        )?;
         for chunk in group_keys.chunks(SINK_BATCH_SIZE) {
             let mut args = Vec::with_capacity(non_null_pos.len());
             for &pos in &non_null_pos {
@@ -348,14 +502,11 @@ fn exec_keyed_deletes(
                     chunk.iter().map(|k| k.get(pos)),
                 )?);
             }
-            let table = client
-                .update(&stmt, None, &args)
-                .map_err(|e| format!("keyed batch delete on {target_q} failed: {e}"))?;
-            if table.len() != chunk.len() {
+            let deleted = sink.exec_cached(client, &plan_key, &args, &ctx)?;
+            if deleted != chunk.len() {
                 return Err(format!(
-                    "retraction rowcount mismatch on {target_q}: expected {}, deleted {}",
-                    chunk.len(),
-                    table.len()
+                    "retraction rowcount mismatch on {target_q}: expected {}, deleted {deleted}",
+                    chunk.len()
                 ));
             }
         }
@@ -364,29 +515,35 @@ fn exec_keyed_deletes(
 }
 
 fn exec_keyed_upserts(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     key_cols: &[usize],
     upsert_rows: &[&Row],
 ) -> Result<(), String> {
-    let sql = build_keyed_upsert_sql(target_q, cols, key_cols);
-    let arg_oids: Vec<PgOid> = cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect();
+    let ctx = format!("keyed batch upsert on {target_q} failed");
+    let plan_key = PlanCacheKey::KeyedUpsert(view_id);
+    sink.ensure_plan(
+        client,
+        PlanCacheKey::KeyedUpsert(view_id),
+        || build_keyed_upsert_sql(target_q, cols, key_cols),
+        || cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect(),
+        &ctx,
+    )?;
     let all_cols: Vec<usize> = (0..cols.len()).collect();
-    let stmt = client
-        .prepare_mut(&sql, &arg_oids)
-        .map_err(|e| format!("prepare keyed upsert on {target_q} failed: {e}"))?;
     for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
         let args = build_row_args(cols, &all_cols, chunk)?;
-        client
-            .update(&stmt, None, &args)
-            .map_err(|e| format!("keyed batch upsert on {target_q} failed: {e}"))?;
+        sink.exec_cached(client, &plan_key, &args, &ctx)?;
     }
     Ok(())
 }
 
 fn exec_batch_delete_bag(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     deltas: &[(Row, i64)],
@@ -401,30 +558,34 @@ fn exec_batch_delete_bag(
     if by_mask.is_empty() {
         return Ok(());
     }
+    let ctx = format!("batch bag delete on {target_q} failed");
     for (mask, neg) in by_mask {
         let non_null_cols = non_null_positions(&mask);
-        let sql = build_bag_delete_sql(target_q, cols, &mask, &non_null_cols);
-        let mut arg_oids: Vec<PgOid> = non_null_cols
-            .iter()
-            .map(|&col_i| array_oid_for_type(cols[col_i].pg_type))
-            .collect();
-        arg_oids.push(PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID));
-        let stmt = client
-            .prepare_mut(&sql, &arg_oids)
-            .map_err(|e| format!("prepare bag delete on {target_q} failed: {e}"))?;
+        let plan_key = PlanCacheKey::BagDelete(view_id, mask.clone());
+        sink.ensure_plan(
+            client,
+            PlanCacheKey::BagDelete(view_id, mask.clone()),
+            || build_bag_delete_sql(target_q, cols, &mask, &non_null_cols),
+            || {
+                let mut oids: Vec<PgOid> = non_null_cols
+                    .iter()
+                    .map(|&col_i| array_oid_for_type(cols[col_i].pg_type))
+                    .collect();
+                oids.push(PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID));
+                oids
+            },
+            &ctx,
+        )?;
         for chunk in neg.chunks(SINK_BATCH_SIZE) {
             let chunk_rows: Vec<&Row> = chunk.iter().map(|(r, _)| *r).collect();
             let mut args = build_row_args(cols, &non_null_cols, &chunk_rows)?;
             let cnt_vec: Vec<i64> = chunk.iter().map(|(_, c)| *c).collect();
             let expected: usize = cnt_vec.iter().map(|&c| c as usize).sum();
             args.push(DatumWithOid::from(cnt_vec));
-            let table = client
-                .update(&stmt, None, &args)
-                .map_err(|e| format!("batch bag delete on {target_q} failed: {e}"))?;
-            if table.len() != expected {
+            let deleted = sink.exec_cached(client, &plan_key, &args, &ctx)?;
+            if deleted != expected {
                 return Err(format!(
-                    "retraction rowcount mismatch on {target_q}: expected {expected}, deleted {}",
-                    table.len()
+                    "retraction rowcount mismatch on {target_q}: expected {expected}, deleted {deleted}"
                 ));
             }
         }
@@ -433,17 +594,23 @@ fn exec_batch_delete_bag(
 }
 
 fn exec_batch_insert(
+    sink: &SpiDeltaSink,
     client: &mut spi::SpiClient<'_>,
+    view_id: i64,
     target_q: &str,
     cols: &[ColumnSpec],
     deltas: &[(Row, i64)],
 ) -> Result<(), String> {
-    let sql = build_batch_insert_sql(target_q, cols);
-    let arg_oids: Vec<PgOid> = cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect();
+    let ctx = format!("batch insert on {target_q} failed");
+    let plan_key = PlanCacheKey::BatchInsert(view_id);
+    sink.ensure_plan(
+        client,
+        PlanCacheKey::BatchInsert(view_id),
+        || build_batch_insert_sql(target_q, cols),
+        || cols.iter().map(|c| array_oid_for_type(c.pg_type)).collect(),
+        &ctx,
+    )?;
     let all_cols: Vec<usize> = (0..cols.len()).collect();
-    let stmt = client
-        .prepare_mut(&sql, &arg_oids)
-        .map_err(|e| format!("prepare batch insert on {target_q} failed: {e}"))?;
     let mut batch: Vec<&Row> = Vec::with_capacity(SINK_BATCH_SIZE);
     for (row, weight) in deltas {
         if *weight <= 0 {
@@ -452,29 +619,16 @@ fn exec_batch_insert(
         for _ in 0..*weight {
             batch.push(row);
             if batch.len() == SINK_BATCH_SIZE {
-                flush_insert_chunk(client, target_q, &stmt, cols, &all_cols, &batch)?;
+                let args = build_row_args(cols, &all_cols, &batch)?;
+                sink.exec_cached(client, &plan_key, &args, &ctx)?;
                 batch.clear();
             }
         }
     }
     if !batch.is_empty() {
-        flush_insert_chunk(client, target_q, &stmt, cols, &all_cols, &batch)?;
+        let args = build_row_args(cols, &all_cols, &batch)?;
+        sink.exec_cached(client, &plan_key, &args, &ctx)?;
     }
-    Ok(())
-}
-
-fn flush_insert_chunk<'a>(
-    client: &mut spi::SpiClient<'a>,
-    target_q: &str,
-    stmt: &spi::PreparedStatement<'a>,
-    cols: &[ColumnSpec],
-    all_cols: &[usize],
-    chunk: &[&Row],
-) -> Result<(), String> {
-    let args = build_row_args(cols, all_cols, chunk)?;
-    client
-        .update(stmt, None, &args)
-        .map_err(|e| format!("batch insert on {target_q} failed: {e}"))?;
     Ok(())
 }
 
@@ -483,7 +637,12 @@ fn unnest_param_expr(param_idx: usize, pg_type: PgType) -> String {
         PgType::Bool | PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Text => {
             format!("${param_idx}::{}[]", pg_type.sql_name())
         }
-        PgType::Numeric | PgType::Bytea => {
+        PgType::Numeric
+        | PgType::Bytea
+        | PgType::Date
+        | PgType::Timestamp
+        | PgType::Timestamptz
+        | PgType::Uuid => {
             format!("${param_idx}::text[]::{}[]", pg_type.sql_name())
         }
     }

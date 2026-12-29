@@ -28,6 +28,10 @@ pub enum PgType {
     Numeric,
     Text,
     Bytea,
+    Date,
+    Timestamp,
+    Timestamptz,
+    Uuid,
 }
 
 impl PgType {
@@ -42,7 +46,11 @@ impl PgType {
             21 => Some(Self::Int2),               // INT2OID
             23 => Some(Self::Int4),               // INT4OID
             25 | 1042 | 1043 => Some(Self::Text), // TEXTOID, BPCHAROID, VARCHAROID
+            1082 => Some(Self::Date),             // DATEOID
+            1114 => Some(Self::Timestamp),        // TIMESTAMPOID
+            1184 => Some(Self::Timestamptz),      // TIMESTAMPTZOID
             1700 => Some(Self::Numeric),          // NUMERICOID
+            2950 => Some(Self::Uuid),             // UUIDOID
             _ => None,
         }
     }
@@ -58,6 +66,10 @@ impl PgType {
             Self::Numeric => "NUMERIC",
             Self::Text => "TEXT",
             Self::Bytea => "BYTEA",
+            Self::Date => "DATE",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Timestamptz => "TIMESTAMPTZ",
+            Self::Uuid => "UUID",
         }
     }
 
@@ -111,6 +123,15 @@ impl PgType {
             Self::Numeric => PgNumeric::parse(text).map(Value::Numeric),
             Self::Text => Ok(Value::Text(text.to_string())),
             Self::Bytea => parse_pg_bytea_text(text).map(Value::Bytea),
+            Self::Date => super::datetime::parse_pg_date(text).map(Value::Date),
+            Self::Timestamp => super::datetime::parse_pg_timestamp(text).map(Value::Timestamp),
+            Self::Timestamptz => super::datetime::parse_pg_timestamptz(text).map(Value::Timestamptz),
+            Self::Uuid => uuid::Uuid::parse_str(text.trim())
+                .map(|u| Value::Uuid(*u.as_bytes()))
+                .map_err(|e| ValueError::InvalidValue {
+                    ty: "uuid",
+                    detail: format!("{text}: {e}"),
+                }),
         }
     }
 }

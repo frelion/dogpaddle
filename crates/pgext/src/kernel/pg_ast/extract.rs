@@ -19,6 +19,9 @@ pub(super) fn extract_query(query: *mut pg_sys::Query) -> Result<PgQuery, String
     let q = unsafe { &*query };
 
     let body = if !q.setOperations.is_null() {
+        if !q.havingQual.is_null() {
+            return Err("HAVING on set operation is not supported".to_string());
+        }
         let mut output_columns = Vec::with_capacity(list_len(q.targetList));
         for tle_ptr in list_iter_ptr::<pg_sys::TargetEntry>(q.targetList) {
             // SAFETY: `tle_ptr` is a `TargetEntry` element of `q.targetList`.
@@ -75,11 +78,18 @@ pub(super) fn extract_query(query: *mut pg_sys::Query) -> Result<PgQuery, String
             group_clause.push(sgc.tleSortGroupRef);
         }
 
+        let having_qual = if q.havingQual.is_null() {
+            None
+        } else {
+            Some(extract_expr(q.havingQual, q.rtable)?)
+        };
+
         PgQueryBody::Select {
             from_list,
             where_qual,
             target_list,
             group_clause,
+            having_qual,
         }
     };
 
@@ -97,7 +107,6 @@ pub(super) fn extract_query(query: *mut pg_sys::Query) -> Result<PgQuery, String
         has_row_security: q.hasRowSecurity,
         has_grouping_sets: !q.groupingSets.is_null(),
         group_distinct: q.groupDistinct,
-        has_having: !q.havingQual.is_null(),
         has_sort_clause: !q.sortClause.is_null(),
         has_limit: !q.limitCount.is_null() || !q.limitOffset.is_null(),
         has_aggs: q.hasAggs,

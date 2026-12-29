@@ -17,7 +17,6 @@ pub struct PgQuery {
     pub has_row_security: bool,
     pub has_grouping_sets: bool,
     pub group_distinct: bool,
-    pub has_having: bool,
     pub has_sort_clause: bool,
     pub has_limit: bool,
     pub has_aggs: bool,
@@ -36,6 +35,7 @@ pub enum PgQueryBody {
         where_qual: Option<PgExpr>,
         target_list: Vec<PgTargetEntry>,
         group_clause: Vec<u32>,
+        having_qual: Option<PgExpr>,
     },
 }
 
