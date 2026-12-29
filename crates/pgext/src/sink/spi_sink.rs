@@ -131,7 +131,7 @@ impl DeltaSink for SpiDeltaSink {
 
             let cp_uuid_str = checkpoint_uuid.map(|u| u.to_string());
             let cp_lsn_str = cp_uuid_str.as_ref().map(|_| lsn_str.as_str());
-            client
+            let rows = client
                 .update(
                     "UPDATE dogpaddle.views
                      SET status = $1,
@@ -142,7 +142,7 @@ impl DeltaSink for SpiDeltaSink {
                          last_checkpoint_at = CASE WHEN $4 IS NOT NULL THEN now() ELSE last_checkpoint_at END,
                          last_error = NULL,
                          updated_at = now()
-                     WHERE view_id = $5",
+                     WHERE view_id = $5 AND status NOT IN ('dropping', 'invalid')",
                     None,
                     &[
                         DatumWithOid::from(ViewStatus::Active.as_str()),
@@ -153,6 +153,12 @@ impl DeltaSink for SpiDeltaSink {
                     ],
                 )
                 .map_err(|e| format!("{ctx}: {e}"))?;
+            if rows.is_empty() {
+                return Err(format!(
+                    "view {} was dropped or invalidated during bootstrap",
+                    view.view_id
+                ));
+            }
             Ok(())
         });
         if res.is_ok() {

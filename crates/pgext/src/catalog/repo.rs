@@ -98,7 +98,7 @@ impl PgCatalogRepo {
                          resync_count = resync_count + CASE WHEN applied_lsn IS NOT NULL AND status <> 'resyncing' THEN 1 ELSE 0 END,
                          last_error = NULL,
                          updated_at = now()
-                     WHERE view_id = $2",
+                     WHERE view_id = $2 AND status NOT IN ('dropping', 'invalid')",
                     None,
                     &[
                         DatumWithOid::from(ViewStatus::Resyncing.as_str()),
@@ -328,12 +328,19 @@ impl SupervisorCatalog for PgCatalogRepo {
         status: ViewStatus,
         last_error: Option<&str>,
     ) -> Result<(), String> {
+        let sql = if matches!(status, ViewStatus::Invalid | ViewStatus::Dropping) {
+            "UPDATE dogpaddle.views
+             SET status = $1, last_error = $2, updated_at = now()
+             WHERE view_id = $3"
+        } else {
+            "UPDATE dogpaddle.views
+             SET status = $1, last_error = $2, updated_at = now()
+             WHERE view_id = $3 AND status NOT IN ('dropping', 'invalid')"
+        };
         let res = run_bgw_tx_fallible(|| {
             Spi::connect_mut(|client| {
                 client.update(
-                    "UPDATE dogpaddle.views
-                     SET status = $1, last_error = $2, updated_at = now()
-                     WHERE view_id = $3",
+                    sql,
                     None,
                     &[
                         DatumWithOid::from(status.as_str()),

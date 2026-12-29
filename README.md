@@ -127,3 +127,15 @@ python3 tests/e2e_resilience.py
 python3 tests/e2e_bench.py
 python3 tests/e2e_chaos_fuzz.py
 ```
+
+## Docker 与权限模型
+
+```bash
+docker build -t dogpaddle:pg18 .
+docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 dogpaddle:pg18
+```
+
+- **普通业务角色**：默认可查 `dogpaddle.view_status`、调用 `dogpaddle.wait_for_sync`（`SECURITY DEFINER` + 固定 `search_path = pg_catalog, dogpaddle`）；目标表按需 `GRANT SELECT`。
+- **受控管理面**：`dogpaddle.views` / `dogpaddle.view_sources` 与 `create_streaming_table` / `drop_streaming_table` / `refresh_streaming_table` / `status` 均对 `PUBLIC` 回收权限，仅扩展拥有者（超级用户）或显式授权角色可执行。
+- **触发器安全**：防直写触发器与 DDL 熔断事件触发器均固定 `search_path = pg_catalog, dogpaddle`（DDL 熔断函数为 `SECURITY DEFINER`，普通表拥有者执行 `ALTER` / `DROP` 可正常触发熔断）。
+- **CI 门禁**：[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 `push`/`PR` 上自动执行 `entropy.py check`、纯 Rust 单测、PG 18 `pgrx test` 及 `e2e_correctness.py` / `e2e_resilience.py`。

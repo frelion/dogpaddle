@@ -471,7 +471,53 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
     assert "not found" in err_missing, err_missing
     err_invalid = c.sql("SELECT dogpaddle.wait_for_sync('st_join3', 1000)", expect_error=True)
     assert "invalid" in err_invalid, err_invalid
-    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status, wait_for_sync all verified)")
+
+    # Least-privilege non-superuser role checks (M4.3 security hardening).
+    c.sql("CREATE ROLE dp_app_user NOSUPERUSER LOGIN;")
+    try:
+        c.sql("GRANT SELECT ON public.sales_summary TO dp_app_user;")
+        cnt_out = c.sql("SET ROLE dp_app_user; SELECT count(*) FROM public.sales_summary;").splitlines()[-1]
+        assert int(cnt_out) > 0, cnt_out
+        vs_phase = c.sql(
+            "SET ROLE dp_app_user; "
+            "SELECT phase || ':' || progress_pct FROM dogpaddle.view_status "
+            "WHERE view_name = 'sales_summary';"
+        ).splitlines()[-1]
+        assert vs_phase == "streaming:100", vs_phase
+        synced_ns = c.sql(
+            "SET ROLE dp_app_user; SELECT dogpaddle.wait_for_sync('sales_summary', 5000);"
+        ).splitlines()[-1]
+        assert synced_ns in ("t", "true"), synced_ns
+        for denied_sql in (
+            "SET ROLE dp_app_user; SELECT * FROM dogpaddle.views;",
+            "SET ROLE dp_app_user; SELECT * FROM dogpaddle.status();",
+            "SET ROLE dp_app_user; SELECT dogpaddle.create_streaming_table('x', 'SELECT 1');",
+            "SET ROLE dp_app_user; SELECT dogpaddle.drop_streaming_table('sales_summary');",
+            "SET ROLE dp_app_user; SELECT dogpaddle.refresh_streaming_table('sales_summary');",
+        ):
+            err = c.sql(denied_sql, expect_error=True)
+            assert "permission denied" in err, f"expected permission denied for {denied_sql}: {err}"
+
+        # Non-superuser table owner ALTER TABLE must trip the SECURITY DEFINER DDL fuse cleanly.
+        c.sql("CREATE TABLE public.dp_ns_src (id INT PRIMARY KEY, v INT);")
+        c.sql("ALTER TABLE public.dp_ns_src OWNER TO dp_app_user;")
+        c.sql(
+            "SELECT dogpaddle.create_streaming_table('dp_ns_mv', "
+            "'SELECT id, v FROM public.dp_ns_src');"
+        )
+        c.catchup("dp_ns_mv")
+        c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src ADD COLUMN extra INT;")
+        assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'") == "invalid"
+        c.sql("SELECT dogpaddle.drop_streaming_table('dp_ns_mv');")
+        c.wait_until(
+            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")) == 0,
+            err_msg="dp_ns_mv was not dropped",
+        )
+        c.sql("DROP TABLE public.dp_ns_src;")
+    finally:
+        c.sql("REVOKE ALL ON public.sales_summary FROM dp_app_user;")
+        c.sql("DROP ROLE IF EXISTS dp_app_user;")
+    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status, wait_for_sync, non-superuser RBAC)")
 
 
 def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:

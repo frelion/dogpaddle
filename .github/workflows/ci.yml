@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libclang-dev libpq-dev \
+            postgresql-18 postgresql-server-dev-18
+          sudo systemctl stop postgresql || true
+
+      - name: Install Rust 1.100.0 and cargo-pgrx 0.20.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.100.0 --profile minimal --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" install --locked cargo-pgrx --version 0.20.1
+          "$HOME/.cargo/bin/cargo" pgrx init --pg18=/usr/lib/postgresql/18/bin/pg_config
+
+      - name: Run entropy gate
+        run: python3 scripts/entropy.py check
+
+      - name: Run pure Rust unit tests
+        run: cargo test --workspace --exclude dogpaddle
+
+      - name: Run PG 18 pgrx integration tests
+        run: cargo pgrx test pg18
+
+      - name: Install release extension and run PG 18 E2E suites
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          sudo env "PATH=$PATH" cargo pgrx install --release --pg-config /usr/lib/postgresql/18/bin/pg_config
+          python3 -u tests/e2e_correctness.py
+          python3 -u tests/e2e_resilience.py

@@ -41,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_dogpaddle_view_sources_relid
 CREATE OR REPLACE FUNCTION dogpaddle._block_direct_dml()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = pg_catalog, dogpaddle
 AS $$
 BEGIN
     IF current_setting('dogpaddle.internal_apply', true) IS DISTINCT FROM 'on' THEN
@@ -54,6 +55,7 @@ $$;
 CREATE OR REPLACE FUNCTION dogpaddle._block_direct_truncate()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = pg_catalog, dogpaddle
 AS $$
 BEGIN
     IF current_setting('dogpaddle.internal_apply', true) IS DISTINCT FROM 'on' THEN
@@ -67,6 +69,8 @@ $$;
 CREATE OR REPLACE FUNCTION dogpaddle._on_ddl_command_end()
 RETURNS event_trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, dogpaddle
 AS $$
 DECLARE
     cmd RECORD;
@@ -93,6 +97,8 @@ $$;
 CREATE OR REPLACE FUNCTION dogpaddle._on_sql_drop()
 RETURNS event_trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, dogpaddle
 AS $$
 DECLARE
     obj RECORD;
@@ -200,6 +206,19 @@ SELECT
     v.updated_at
 FROM dogpaddle.views v
 LEFT JOIN dogpaddle._bootstrap_progress() bp ON bp.view_id = v.view_id;
+
+GRANT USAGE ON SCHEMA dogpaddle TO PUBLIC;
+REVOKE ALL ON TABLE dogpaddle.views, dogpaddle.view_sources FROM PUBLIC;
+GRANT SELECT ON dogpaddle.view_status TO PUBLIC;
+ALTER FUNCTION dogpaddle.wait_for_sync(text, integer)
+    SECURITY DEFINER SET search_path = pg_catalog, dogpaddle;
+GRANT EXECUTE ON FUNCTION dogpaddle.wait_for_sync(text, integer) TO PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    dogpaddle.create_streaming_table(text, text),
+    dogpaddle.drop_streaming_table(text),
+    dogpaddle.refresh_streaming_table(text),
+    dogpaddle.status()
+FROM PUBLIC;
 "#,
     name = "dogpaddle_view_status",
     finalize

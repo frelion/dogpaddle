@@ -1,0 +1,5 @@
+target/
+.git/
+docs/demo/*.cast
+**/__pycache__/
+*.pyc
