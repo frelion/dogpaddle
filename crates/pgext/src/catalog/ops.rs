@@ -279,3 +279,63 @@ pub fn wait_for_sync_view(table_name_raw: &str, timeout_ms: i32) -> Result<bool,
     poll_sync_until(&view_name, target_lsn, deadline)
 }
 
+fn is_single_source_compatible(
+    src: &dogpaddle_core::plan::SourceTableSpec,
+    meta: &crate::frontend::RelationMeta,
+    raw_cols: &[(i16, String, u32)],
+) -> bool {
+    use dogpaddle_core::types::PgType;
+
+    if meta.relkind != "r"
+        || meta.relpersistence != "p"
+        || meta.schema != src.schema
+        || meta.table != src.table
+    {
+        return false;
+    }
+    for expected in &src.columns {
+        let Some((_, _, typoid)) = raw_cols.iter().find(|(_, name, _)| name == &expected.name)
+        else {
+            return false;
+        };
+        if PgType::from_pg_oid(*typoid) != Some(expected.pg_type) {
+            return false;
+        }
+    }
+    let Some(pk_idxs) = &src.pk_col_indices else {
+        return meta.relreplident == "f";
+    };
+    if meta.relreplident == "f" {
+        return true;
+    }
+    if meta.relreplident != "d" || meta.pk_attnums.len() != pk_idxs.len() {
+        return false;
+    }
+    meta.pk_attnums.iter().zip(pk_idxs.iter()).all(|(&att, &idx)| {
+        raw_cols
+            .iter()
+            .find(|(a, _, _)| *a == att)
+            .is_some_and(|(_, name, _)| name == &src.columns[idx].name)
+    })
+}
+
+fn check_source_ddl_compatible(def_json_str: &str, relid: u32) -> Result<bool, String> {
+    use dogpaddle_core::plan::LogicalPlan;
+
+    let plan: LogicalPlan = serde_json::from_str(def_json_str).map_err(|e| e.to_string())?;
+    let meta = crate::frontend::load_relation_meta(relid)?;
+    let raw_cols = crate::frontend::load_raw_table_columns(relid)?;
+    let matching: Vec<_> = plan.sources.iter().filter(|s| s.relid == relid).collect();
+    if matching.is_empty() {
+        return Ok(false);
+    }
+    Ok(matching
+        .into_iter()
+        .all(|src| is_single_source_compatible(src, &meta, &raw_cols)))
+}
+
+/// Fail-closed check whether an `ALTER TABLE` on `relid` keeps `def_json_str` compatible.
+pub fn is_source_ddl_compatible(def_json_str: &str, relid: u32) -> bool {
+    check_source_ddl_compatible(def_json_str, relid).unwrap_or(false)
+}
+

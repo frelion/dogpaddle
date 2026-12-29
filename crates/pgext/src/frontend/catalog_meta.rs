@@ -5,7 +5,7 @@ use dogpaddle_core::types::PgType;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
-pub(super) struct RelationMeta {
+pub(crate) struct RelationMeta {
     pub schema: String,
     pub table: String,
     pub relkind: String,
@@ -21,7 +21,7 @@ pub(super) fn pg_oid_to_type(oid: u32) -> Result<PgType, String> {
     })
 }
 
-pub(super) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
+pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
     let oid = pg_sys::Oid::from(relid);
     let (schema, table, relkind, relpersistence, relreplident): (
         String,
@@ -82,12 +82,9 @@ pub(super) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
     })
 }
 
-pub(super) fn load_table_columns(
-    relid: u32,
-    attnum_filter: Option<&[i16]>,
-) -> Result<Vec<(i16, ColumnSpec)>, String> {
+pub(crate) fn load_raw_table_columns(relid: u32) -> Result<Vec<(i16, String, u32)>, String> {
     let oid = pg_sys::Oid::from(relid);
-    let raw_cols: Vec<(i16, String, pg_sys::Oid)> = Spi::connect(|client| {
+    Spi::connect(|client| {
         let rows = client.select(
             "SELECT a.attnum::int2, a.attname::text, a.atttypid::oid
              FROM pg_catalog.pg_attribute a
@@ -101,13 +98,19 @@ pub(super) fn load_table_columns(
             out.push((
                 row.get::<i16>(1)?.unwrap(),
                 row.get::<String>(2)?.unwrap(),
-                row.get::<pg_sys::Oid>(3)?.unwrap(),
+                row.get::<pg_sys::Oid>(3)?.unwrap().to_u32(),
             ));
         }
         Ok::<_, spi::Error>(out)
     })
-    .map_err(|e| format!("failed to query columns for oid={relid}: {e}"))?;
+    .map_err(|e| format!("failed to query columns for oid={relid}: {e}"))
+}
 
+pub(super) fn load_table_columns(
+    relid: u32,
+    attnum_filter: Option<&[i16]>,
+) -> Result<Vec<(i16, ColumnSpec)>, String> {
+    let raw_cols = load_raw_table_columns(relid)?;
     let mut out = Vec::new();
     for (attnum, name, typoid) in raw_cols {
         if let Some(wanted) = attnum_filter
@@ -115,7 +118,7 @@ pub(super) fn load_table_columns(
         {
             continue;
         }
-        let pg_type = pg_oid_to_type(typoid.to_u32())
+        let pg_type = pg_oid_to_type(typoid)
             .map_err(|e| format!("column '{name}' on relid {relid}: {e}"))?;
         out.push((attnum, ColumnSpec { name, pg_type }));
     }

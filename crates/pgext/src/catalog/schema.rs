@@ -66,6 +66,48 @@ BEGIN
 END;
 $$;
 
+"#,
+    name = "dogpaddle_catalog_schema",
+    bootstrap
+);
+
+pgrx::extension_sql!(
+    r#"
+CREATE OR REPLACE FUNCTION dogpaddle._on_sql_drop()
+RETURNS event_trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, dogpaddle
+AS $$
+DECLARE
+    obj RECORD;
+BEGIN
+    IF to_regclass('dogpaddle.views') IS NULL THEN
+        RETURN;
+    END IF;
+    FOR obj IN SELECT objid, object_identity
+               FROM pg_event_trigger_dropped_objects()
+               WHERE objid IS NOT NULL
+                 AND object_type IN ('table', 'table column')
+    LOOP
+        UPDATE dogpaddle.views v
+        SET status = 'invalid',
+            last_error = 'source table dropped or altered by DDL (' || COALESCE(obj.object_identity, obj.objid::text) || ')',
+            updated_at = now()
+        FROM dogpaddle.view_sources s
+        WHERE v.view_id = s.view_id
+          AND s.source_relid = obj.objid
+          AND v.status NOT IN ('dropping', 'invalid')
+          AND NOT dogpaddle._source_ddl_compatible(v.definition_json, obj.objid);
+    END LOOP;
+END;
+$$;
+
+DROP EVENT TRIGGER IF EXISTS dogpaddle_sql_drop_trigger;
+CREATE EVENT TRIGGER dogpaddle_sql_drop_trigger
+    ON sql_drop
+    EXECUTE FUNCTION dogpaddle._on_sql_drop();
+
 CREATE OR REPLACE FUNCTION dogpaddle._on_ddl_command_end()
 RETURNS event_trigger
 LANGUAGE plpgsql
@@ -84,40 +126,13 @@ BEGIN
     LOOP
         UPDATE dogpaddle.views v
         SET status = 'invalid',
-            last_error = 'source table modified by DDL (' || cmd.command_tag || ' on ' || COALESCE(cmd.object_identity, cmd.objid::text) || ')',
+            last_error = 'source table modified by breaking DDL (' || cmd.command_tag || ' on ' || COALESCE(cmd.object_identity, cmd.objid::text) || ')',
             updated_at = now()
         FROM dogpaddle.view_sources s
         WHERE v.view_id = s.view_id
           AND s.source_relid = cmd.objid
-          AND v.status NOT IN ('dropping', 'invalid');
-    END LOOP;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION dogpaddle._on_sql_drop()
-RETURNS event_trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, dogpaddle
-AS $$
-DECLARE
-    obj RECORD;
-BEGIN
-    IF to_regclass('dogpaddle.views') IS NULL THEN
-        RETURN;
-    END IF;
-    FOR obj IN SELECT objid, object_identity
-               FROM pg_event_trigger_dropped_objects()
-               WHERE objid IS NOT NULL
-    LOOP
-        UPDATE dogpaddle.views v
-        SET status = 'invalid',
-            last_error = 'source table dropped by DDL (' || COALESCE(obj.object_identity, obj.objid::text) || ')',
-            updated_at = now()
-        FROM dogpaddle.view_sources s
-        WHERE v.view_id = s.view_id
-          AND s.source_relid = obj.objid
-          AND v.status NOT IN ('dropping', 'invalid');
+          AND v.status NOT IN ('dropping', 'invalid')
+          AND NOT dogpaddle._source_ddl_compatible(v.definition_json, cmd.objid);
     END LOOP;
 END;
 $$;
@@ -128,17 +143,6 @@ CREATE EVENT TRIGGER dogpaddle_ddl_end_trigger
     WHEN TAG IN ('ALTER TABLE')
     EXECUTE FUNCTION dogpaddle._on_ddl_command_end();
 
-DROP EVENT TRIGGER IF EXISTS dogpaddle_sql_drop_trigger;
-CREATE EVENT TRIGGER dogpaddle_sql_drop_trigger
-    ON sql_drop
-    EXECUTE FUNCTION dogpaddle._on_sql_drop();
-"#,
-    name = "dogpaddle_catalog_schema",
-    bootstrap
-);
-
-pgrx::extension_sql!(
-    r#"
 CREATE OR REPLACE VIEW dogpaddle.view_status AS
 SELECT
     v.view_id,
@@ -217,7 +221,8 @@ REVOKE EXECUTE ON FUNCTION
     dogpaddle.create_streaming_table(text, text),
     dogpaddle.drop_streaming_table(text),
     dogpaddle.refresh_streaming_table(text),
-    dogpaddle.status()
+    dogpaddle.status(),
+    dogpaddle._source_ddl_compatible(jsonb, oid)
 FROM PUBLIC;
 "#,
     name = "dogpaddle_view_status",

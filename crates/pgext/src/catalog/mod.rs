@@ -7,6 +7,7 @@ mod schema;
 
 pub use crate::kernel::{quote_ident, quote_qualified};
 pub use ops::{
-    create_streaming_table, request_drop_view, request_refresh_view, wait_for_sync_view,
+    create_streaming_table, is_source_ddl_compatible, request_drop_view, request_refresh_view,
+    wait_for_sync_view,
 };
 pub use repo::{PgCatalogRepo, load_view_record};

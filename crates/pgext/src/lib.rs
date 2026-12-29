@@ -119,6 +119,15 @@ mod dogpaddle {
         TableIterator::new(rows)
     }
 
+    /// Internal fail-closed DDL compatibility check called by `dogpaddle._on_ddl_command_end()`.
+    #[pg_extern]
+    fn _source_ddl_compatible(def_json: pgrx::JsonB, relid: pg_sys::Oid) -> bool {
+        let Ok(json_str) = serde_json::to_string(&def_json.0) else {
+            return false;
+        };
+        catalog::is_source_ddl_compatible(&json_str, relid.to_u32())
+    }
+
     /// Block until `table_name` has applied all WAL committed at call time, or until `timeout_ms`.
     #[pg_extern]
     fn wait_for_sync(table_name: &str, timeout_ms: default!(i32, 5000)) -> bool {

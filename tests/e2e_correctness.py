@@ -498,7 +498,8 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
             err = c.sql(denied_sql, expect_error=True)
             assert "permission denied" in err, f"expected permission denied for {denied_sql}: {err}"
 
-        # Non-superuser table owner ALTER TABLE must trip the SECURITY DEFINER DDL fuse cleanly.
+        # Smart DDL fuse: harmless ADD/DROP of unreferenced columns keeps view active;
+        # breaking ALTER TYPE on a referenced column still trips invalid cleanly.
         c.sql("CREATE TABLE public.dp_ns_src (id INT PRIMARY KEY, v INT);")
         c.sql("ALTER TABLE public.dp_ns_src OWNER TO dp_app_user;")
         c.sql(
@@ -506,8 +507,20 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
             "'SELECT id, v FROM public.dp_ns_src');"
         )
         c.catchup("dp_ns_mv")
-        c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src ADD COLUMN extra INT;")
-        assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'") == "invalid"
+        def _check_ns(expected_status: str, insert_sql: str | None = None, label: str = "") -> None:
+            st = c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")
+            assert st == expected_status, f"{label}: expected {expected_status}, got {st}"
+            if insert_sql:
+                c.sql(insert_sql)
+                assert c.sql("SELECT dogpaddle.wait_for_sync('dp_ns_mv', 10000)") in ("t", "true")
+                c.assert_equal("dp_ns_mv", "SELECT id, v FROM public.dp_ns_src", label)
+
+        c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src ADD COLUMN extra_json JSONB DEFAULT '{}'::jsonb;")
+        _check_ns("active", "INSERT INTO public.dp_ns_src VALUES (1, 10, '{\"k\":1}'), (2, 20, '{\"k\":2}');", "post-add-col")
+        c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src DROP COLUMN extra_json;")
+        _check_ns("active", "INSERT INTO public.dp_ns_src VALUES (3, 30);", "post-drop-unused-col")
+        c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src ALTER COLUMN v TYPE TEXT;")
+        _check_ns("invalid", label="post-alter-type")
         c.sql("SELECT dogpaddle.drop_streaming_table('dp_ns_mv');")
         c.wait_until(
             lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")) == 0,
@@ -517,7 +530,7 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
     finally:
         c.sql("REVOKE ALL ON public.sales_summary FROM dp_app_user;")
         c.sql("DROP ROLE IF EXISTS dp_app_user;")
-    print("  -> PASS (guards, DDL fuse, refresh, status()/view_status, wait_for_sync, non-superuser RBAC)")
+    print("  -> PASS (guards, smart DDL fuse, refresh, status()/view_status, wait_for_sync, non-superuser RBAC)")
 
 
 def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:
