@@ -78,6 +78,22 @@ pub fn journal_dir_bytes(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn remove_segment_files(segs: &[SegmentFile]) -> Result<(), String> {
+    for seg in segs {
+        match fs::remove_file(&seg.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to remove journal segment '{}': {e}",
+                    seg.path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn segment_path(dir: &Path, first_lsn: Lsn) -> PathBuf {
     dir.join(format!("seg_{:016x}.dpj", first_lsn.0))
 }

@@ -309,6 +309,59 @@ def test_cleanup_and_fast_stop(c: PgCluster, sales_id: int) -> None:
     print("  -> PASS (all storage/metadata cleaned + clean fast stop)")
 
 
+def test_primary_standby_ha_failover(c: PgCluster, sales_id: int) -> None:
+    print("[7/7] Real PG 18 Primary->Standby HA failover (pg_basebackup + promote)...")
+    c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "128"})
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    with c.clone_standby(PORT + 1) as stby:
+        assert stby.sql("SELECT pg_is_in_recovery()") in ("t", "true")
+        assert int(stby.sql("SELECT count(*) FROM public.sales_summary")) > 0
+        assert (
+            int(stby.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'dogpaddle%'"))
+            == 0
+        )
+
+        # Pre-failover DML on Primary, replicated to Hot Standby.
+        c.sql("INSERT INTO public.orders VALUES (901, 1, 'paid', 'ha', 33.500000, 'pre-fo');")
+        c.sql("UPDATE public.customers SET tier = 'vip' WHERE id = 1;")
+        c.catchup(["sales_summary", "cust_tier_cnt"])
+        primary_lsn = c.sql("SELECT pg_current_wal_lsn()::text")
+        stby.wait_until(
+            lambda: int(stby.sql(f"SELECT (pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '{primary_lsn}'::pg_lsn) >= 0)::int")) == 1,
+            timeout=20.0,
+            err_msg="standby did not replay up to primary_lsn",
+        )
+
+        # Hard-crash Primary and promote Standby.
+        c.stop_immediate()
+        stby.promote()
+
+        stby.wait_until(
+            lambda: int(stby.sql("SELECT count(*) FROM dogpaddle.views WHERE status = 'active'")) == 2
+            and int(stby.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1,
+            timeout=30.0,
+            err_msg="promoted standby did not recreate shared slot and restore active views",
+        )
+
+        # Post-failover DML on promoted Standby.
+        stby.sql("INSERT INTO public.orders VALUES (902, 2, 'paid', 'ha', 77.250000, 'post-fo');")
+        stby.sql("DELETE FROM public.orders WHERE id = 901;")
+        stby.sql("INSERT INTO public.customers VALUES (903, 'PostFO', 'gold');")
+        for v in ("sales_summary", "cust_tier_cnt"):
+            assert stby.sql(f"SELECT dogpaddle.wait_for_sync('{v}', 15000)") in ("t", "true")
+        stby.assert_equal("sales_summary", SALES_SQL, "t7-ha-sales")
+        stby.assert_equal("cust_tier_cnt", TIER_SQL, "t7-ha-tier")
+        st_row = stby.sql(
+            "SELECT supervisor_pid, decoder_pid, pool_workers_alive, active_views, error_views, invalid_views "
+            "FROM dogpaddle.status()"
+        )
+        sup, dec, alive, act, err, inv = [int(x) for x in st_row.split("|")]
+        assert sup > 0 and dec > 0 and alive == POOL_SIZE and (act, err, inv) == (2, 0, 0), st_row
+
+        test_cleanup_and_fast_stop(stby, sales_id)
+    print("  -> PASS (standby stood down in recovery; post-promote slot/resync/DML 0 diffs)")
+
+
 def main() -> None:
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\n"
     with PgCluster("dogpaddle-resilience-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
@@ -318,7 +371,7 @@ def main() -> None:
         test_missing_checkpoint_dir_self_heal(c, sales_id)
         test_rolling_journal_trim_and_shard_resync(c, tier_id % POOL_SIZE)
         test_wal_slot_lag_circuit_breaker(c)
-        test_cleanup_and_fast_stop(c, sales_id)
+        test_primary_standby_ha_failover(c, sales_id)
     print("\nALL E2E RESILIENCE TESTS PASSED!")
 
 

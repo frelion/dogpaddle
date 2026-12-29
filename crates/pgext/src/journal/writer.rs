@@ -1,8 +1,7 @@
 //! Append-only disk journal writer owned by the single Decoder BGW.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use dogpaddle_core::ports::JournalWriter;
@@ -11,7 +10,10 @@ use dogpaddle_core::wire::{JournalFrame, JournalTxChunk, JournalTxRecord, Segmen
 
 use crate::kernel::shmem;
 
-use super::{list_segments, read_next_frame, read_segment_header, read_trimmed_lsn, segment_path};
+use super::{
+    list_segments, read_next_frame, read_segment_header, read_trimmed_lsn, segment_path,
+    write_trimmed_lsn,
+};
 
 /// Append-only disk journal writer owned by the single Decoder BGW.
 pub struct FsJournalWriter {
@@ -194,6 +196,21 @@ impl JournalWriter for FsJournalWriter {
         }
         self.current_size = self.committed_size;
         self.in_streamed_tx = false;
+        Ok(())
+    }
+
+    fn reset_to_origin(&mut self, origin_lsn: Lsn) -> Result<(), String> {
+        self.current_file = None;
+        self.current_size = 0;
+        self.committed_size = 0;
+        self.in_streamed_tx = false;
+
+        // Publish trimmed_lsn BEFORE deleting stale segments so lagging readers
+        // never observe a silent gap after failover or manual slot recreation.
+        write_trimmed_lsn(&self.dir, origin_lsn)?;
+        super::remove_segment_files(&list_segments(&self.dir)?)?;
+        self.flushed_lsn = self.flushed_lsn.max(origin_lsn);
+        shmem::set_journal_flushed_lsn(self.flushed_lsn.0);
         Ok(())
     }
 }

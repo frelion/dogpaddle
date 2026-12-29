@@ -67,6 +67,12 @@ pub trait JournalWriter {
     /// Truncate any uncommitted chunks written by `append_tx_chunk` (e.g. on
     /// reconnect mid-transaction or duplicate commit `<= flushed_lsn`).
     fn abort_tx_chunks(&mut self) -> Result<(), String>;
+
+    /// Record that the shared replication slot was freshly created at `origin_lsn`
+    /// (e.g. cold start, manual slot drop, or Primary->Standby failover).
+    fn reset_to_origin(&mut self, _origin_lsn: Lsn) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Independent cursor-based journal reader used by each mounted view.

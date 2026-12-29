@@ -361,6 +361,8 @@ where
     let wal = wal_factory.connect()?;
     if !observer.query_slot_exists(SHARED_SLOT_NAME)? {
         let snap = wal.create_slot_export_snapshot(SHARED_SLOT_NAME)?;
+        journal.reset_to_origin(snap.consistent_point)?;
+        observer.on_safe_lsn(snap.consistent_point);
         observer.log(&format!(
             "dogpaddle[decoder]: created shared slot '{}' at consistent_point={}",
             snap.slot_name, snap.consistent_point

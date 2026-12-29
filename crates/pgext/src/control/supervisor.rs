@@ -21,7 +21,7 @@ use crate::kernel::config::{
 use crate::kernel::latch::{my_proc_pid, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
 use crate::kernel::shmem;
-use crate::kernel::spi_tx::query_local_conninfos;
+use crate::kernel::spi_tx::{is_in_recovery, query_local_conninfos};
 
 use super::storage::FsStateStore;
 
@@ -217,11 +217,16 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
         configured_worker_pool_size()
     );
 
-    let conn_infos = match query_local_conninfos(&dbname) {
-        Ok(info) => Some(info),
-        Err(err) => {
-            pgrx::warning!("dogpaddle: failed to query local PG settings: {err}");
-            None
+    let mut conn_infos = if is_in_recovery() {
+        pgrx::log!("dogpaddle: standby recovery in progress; supervisor standing by");
+        None
+    } else {
+        match query_local_conninfos(&dbname) {
+            Ok(info) => Some(info),
+            Err(err) => {
+                pgrx::warning!("dogpaddle: failed to query local PG settings: {err}");
+                None
+            }
         }
     };
 
@@ -232,6 +237,23 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
 
     while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
         process_sighup_if_received();
+
+        if is_in_recovery() {
+            host.drain_all();
+            continue;
+        }
+        if conn_infos.is_none() {
+            match query_local_conninfos(&dbname) {
+                Ok(info) => {
+                    pgrx::log!("dogpaddle: promoted out of recovery; supervisor activating");
+                    conn_infos = Some(info);
+                }
+                Err(err) => {
+                    pgrx::warning!("dogpaddle: failed to query local PG settings: {err}");
+                    continue;
+                }
+            }
+        }
 
         let current_epoch = shmem::catalog_epoch();
         if current_epoch != last_epoch {

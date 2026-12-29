@@ -92,6 +92,12 @@ pub fn with_latest_snapshot<T, F: FnOnce() -> T>(f: F) -> T {
     f()
 }
 
+/// Return `true` while PostgreSQL is in standby/crash recovery (`pg_is_in_recovery()`).
+pub fn is_in_recovery() -> bool {
+    // SAFETY: `RecoveryInProgress()` reads PG backend recovery state, safe on any BGW main thread.
+    unsafe { pg_sys::RecoveryInProgress() }
+}
+
 pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
     let (wal_level, data_directory, port, sock_dirs, user) = run_bgw_tx_fallible(|| {
         let wal_level: String = Spi::get_one("SHOW wal_level")

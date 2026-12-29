@@ -79,18 +79,7 @@ impl JournalAdmin for FsJournalAdmin {
         if let Some(trimmed) = plan.new_trimmed_lsn {
             write_trimmed_lsn(&self.dir, trimmed)?;
         }
-        for seg in &plan.doomed {
-            match fs::remove_file(&seg.path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!(
-                        "failed to remove journal segment '{}': {e}",
-                        seg.path.display()
-                    ));
-                }
-            }
-        }
+        super::remove_segment_files(&plan.doomed)?;
 
         Ok(JournalGcReport {
             removed_segments: plan.doomed.len(),

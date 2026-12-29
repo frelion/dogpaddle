@@ -222,6 +222,8 @@ class PgCluster:
                 f.write(f"{k} = {v}\n")
 
     def __enter__(self) -> PgCluster:
+        if self._started:
+            return self
         Path(self.sock).mkdir(parents=True, exist_ok=True)
         run(
             [
@@ -346,14 +348,52 @@ class PgCluster:
         vid, status, applied, cp_lsn, cp_uuid = row.split("|", 4)
         return int(vid), status, applied, cp_lsn, cp_uuid
 
+    def _pg_ctl(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), *args], check=check)
+
     def fast_stop(self, *, expect_clean_supervisor: bool = True) -> None:
-        run([str(PG_BIN / "pg_ctl"), "-D", str(self.data), "-m", "fast", "-w", "stop"])
+        self._pg_ctl("-m", "fast", "-w", "stop")
         self._started = False
         if expect_clean_supervisor:
             log_text = self.log.read_text(encoding="utf-8", errors="replace")
             assert "dogpaddle: supervisor BGW exited cleanly" in log_text, (
                 "supervisor did not log clean exit"
             )
+
+    def stop_immediate(self) -> None:
+        if self._started:
+            self._pg_ctl("-m", "immediate", "stop", check=False)
+            self._started = False
+
+    def promote(self, timeout: float = 20.0) -> None:
+        self._pg_ctl("promote")
+        self.wait_until(
+            lambda: self.sql("SELECT pg_is_in_recovery()") in ("f", "false"),
+            timeout=timeout,
+            err_msg="standby did not exit recovery after promote",
+        )
+
+    def clone_standby(self, port: int) -> PgCluster:
+        stby = PgCluster(f"dogpaddle-standby-{port}-", port)
+        Path(stby.sock).mkdir(parents=True, exist_ok=True)
+        run([
+            str(PG_BIN / "pg_basebackup"),
+            "-h", self.sock,
+            "-p", str(self.port),
+            "-D", str(stby.data),
+            "-R", "-X", "stream", "-c", "fast",
+        ])
+        with (stby.data / "postgresql.conf").open("a", encoding="utf-8") as f:
+            f.write(
+                f"\nunix_socket_directories = '{stby.sock}'\n"
+                f"port = {stby.port}\n"
+                "hot_standby = on\n"
+                f"dogpaddle.storage_dir = '{stby.storage}'\n"
+            )
+        stby._pg_ctl("-l", str(stby.log), "-w", "start")
+        stby._started = True
+        stby.wait_ready()
+        return stby
 
     def _proc_mem_mb(self, field: str) -> dict[str, float]:
         pm = int((self.data / "postmaster.pid").read_text().splitlines()[0])
