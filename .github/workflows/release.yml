@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and validate tag
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "${VERSION}" != "${CARGO_VERSION}" ]; then
+            echo "::error::Tag ${TAG} (version ${VERSION}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
+            exit 1
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "archive=dogpaddle-${TAG}-pg18-linux-x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" \
+            -t "${{ steps.meta.outputs.image }}:latest" \
+            .
+
+      - name: Smoke-test Docker image
+        run: |
+          CONTAINER="dogpaddle-smoke-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "${CONTAINER}" -e POSTGRES_PASSWORD=postgres \
+            "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+          for i in $(seq 1 30); do
+            if docker exec "${CONTAINER}" pg_isready -h 127.0.0.1 -U postgres -q; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec -i -u postgres "${CONTAINER}" psql -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+          CREATE EXTENSION dogpaddle;
+          CREATE TABLE public.orders (id INT PRIMARY KEY, grp TEXT NOT NULL, amount BIGINT NOT NULL);
+          INSERT INTO public.orders VALUES (1, 'a', 10), (2, 'a', 20);
+          SELECT dogpaddle.create_streaming_table('order_totals',
+              'SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM public.orders GROUP BY grp');
+          SELECT dogpaddle.wait_for_sync('order_totals', 15000);
+          INSERT INTO public.orders VALUES (3, 'a', 5);
+          SELECT dogpaddle.wait_for_sync('order_totals', 15000);
+          DO $$
+          DECLARE v_cnt bigint; v_total numeric;
+          BEGIN
+            SELECT cnt, total INTO v_cnt, v_total FROM public.order_totals WHERE grp = 'a';
+            IF v_cnt <> 3 OR v_total <> 35 THEN
+              RAISE EXCEPTION 'unexpected streaming result: cnt=%, total=%', v_cnt, v_total;
+            END IF;
+          END $$;
+          SELECT * FROM dogpaddle.status();
+          SQL
+
+      - name: Package precompiled PG 18 extension tarball
+        run: |
+          PKG="${{ steps.meta.outputs.archive }}"
+          mkdir -p "dist/${PKG}/lib" "dist/${PKG}/share/extension"
+          CID="$(docker create "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}")"
+          trap 'docker rm "${CID}" >/dev/null 2>&1 || true' EXIT
+          docker cp "${CID}:/usr/lib/postgresql/18/lib/dogpaddle.so" "dist/${PKG}/lib/"
+          docker cp "${CID}:/usr/share/postgresql/18/extension/dogpaddle.control" "dist/${PKG}/share/extension/"
+          docker cp "${CID}:/usr/share/postgresql/18/extension/dogpaddle--${{ steps.meta.outputs.version }}.sql" "dist/${PKG}/share/extension/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh "dist/${PKG}.tar.gz" "dist/${PKG}.tar.gz.sha256"
+
+      - name: Push Docker image to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+          docker push "${{ steps.meta.outputs.image }}:latest"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG="${{ steps.meta.outputs.archive }}"
+          IMAGE="${{ steps.meta.outputs.image }}:${TAG}"
+          cat <<'EOF' > dist/RELEASE_NOTES.md
+          DogPaddle __TAG__ — PostgreSQL 18 incremental materialized view extension powered by Feldera `dbsp` + Rust (`pgrx`).
+
+          ### Docker
+          ```bash
+          docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 __IMAGE__
+          ```
+
+          ### Precompiled PostgreSQL 18 (Linux x86_64)
+          ```bash
+          tar -xzf __PKG__.tar.gz
+          sudo cp __PKG__/lib/dogpaddle.so "$(pg_config --pkglibdir)/"
+          sudo cp __PKG__/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+          ```
+          Add `shared_preload_libraries = 'dogpaddle'` and `wal_level = logical` to `postgresql.conf`, restart PostgreSQL, then run `CREATE EXTENSION dogpaddle;`.
+          EOF
+          sed -i "s|__TAG__|${TAG}|g; s|__IMAGE__|${IMAGE}|g; s|__PKG__|${PKG}|g" dist/RELEASE_NOTES.md
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${PKG}.tar.gz" "dist/${PKG}.tar.gz.sha256" --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/${PKG}.tar.gz" \
+              "dist/${PKG}.tar.gz.sha256" \
+              --verify-tag \
+              --title "DogPaddle ${TAG}" \
+              --latest \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

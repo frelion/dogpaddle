@@ -15,7 +15,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain 1.100.0 --profile minimal \
+    | sh -s -- -y --default-toolchain stable --profile minimal \
  && cargo install --locked cargo-pgrx --version 0.20.1 \
  && cargo pgrx init --pg18=/usr/bin/pg_config
 
@@ -26,6 +26,9 @@ COPY crates ./crates
 RUN cargo pgrx install --release --pg-config /usr/bin/pg_config
 
 FROM postgres:18-bookworm
+
+LABEL org.opencontainers.image.source="https://github.com/frelion/dogpaddle" \
+      org.opencontainers.image.description="DBSP-powered incremental materialized views for PostgreSQL 18"
 
 COPY --from=builder /usr/lib/postgresql/18/lib/dogpaddle.so /usr/lib/postgresql/18/lib/
 COPY --from=builder /usr/share/postgresql/18/extension/dogpaddle* /usr/share/postgresql/18/extension/

@@ -131,11 +131,25 @@ python3 tests/e2e_chaos_fuzz.py
 ## Docker 与权限模型
 
 ```bash
+# 直接使用预构建镜像
+docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.0
+
+# 或本地从源码构建
 docker build -t dogpaddle:pg18 .
 docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 dogpaddle:pg18
 ```
 
+已有 PostgreSQL 18（Linux x86_64）也可直接下载 GitHub Release 的 `dogpaddle-v0.1.0-pg18-linux-x86_64.tar.gz`：
+
+```bash
+tar -xzf dogpaddle-v0.1.0-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.0-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.0-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+```
+
+在 `postgresql.conf` 中添加 `shared_preload_libraries = 'dogpaddle'` 与 `wal_level = logical` 并重启 PostgreSQL，然后执行 `CREATE EXTENSION dogpaddle;`。
+
 - **普通业务角色**：默认可查 `dogpaddle.view_status`、调用 `dogpaddle.wait_for_sync`（`SECURITY DEFINER` + 固定 `search_path = pg_catalog, dogpaddle`）；目标表按需 `GRANT SELECT`。
 - **受控管理面**：`dogpaddle.views` / `dogpaddle.view_sources` 与 `create_streaming_table` / `drop_streaming_table` / `refresh_streaming_table` / `status` 均对 `PUBLIC` 回收权限，仅扩展拥有者（超级用户）或显式授权角色可执行。
 - **触发器安全**：防直写触发器与 DDL 熔断事件触发器均固定 `search_path = pg_catalog, dogpaddle`（DDL 熔断函数为 `SECURITY DEFINER`，增删无关列/表参数不误伤活跃视图，破坏性 DDL 按 fail-closed 自动置 `invalid`）。
-- **CI 门禁**：[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 `push`/`PR` 上自动执行 `entropy.py check`、纯 Rust 单测、PG 18 `pgrx test` 及 `e2e_correctness.py` / `e2e_resilience.py`。
+- **CI/CD 门禁**：[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 `push`/`PR` 上自动执行 `entropy.py check`、纯 Rust 单测、PG 18 `pgrx test` 及 `e2e_correctness.py` / `e2e_resilience.py`；[.github/workflows/release.yml](.github/workflows/release.yml) 在推送 `v*` 标签时自动构建并冒烟验证 Docker 镜像、打包 PG 18 预编译包、推送 GHCR 并发布 GitHub Release。
