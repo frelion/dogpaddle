@@ -4,6 +4,8 @@
 mod catalog_meta;
 mod lower;
 mod lower_expr;
+mod lower_helpers;
+mod lower_ops;
 mod scope;
 mod validate;
 

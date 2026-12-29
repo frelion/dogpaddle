@@ -2,6 +2,7 @@
 //! `pg_analyze_and_rewrite_fixedparams`.
 
 mod extract;
+mod extract_expr;
 mod types;
 
 use std::ffi::CString;

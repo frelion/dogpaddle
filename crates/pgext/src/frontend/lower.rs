@@ -5,15 +5,15 @@ use std::collections::{HashMap, HashSet};
 use dogpaddle_core::plan::{
     ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SourceTableSpec,
 };
-use dogpaddle_core::types::PgType;
 
 use crate::kernel::pg_ast::{
-    PgBoolOp, PgExpr, PgFromNode, PgJoinKind, PgOpInfo, PgOutputColumn, PgQuery, PgQueryBody,
+    PgExpr, PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody,
     PgSetOp, PgTargetEntry,
 };
 
 use super::catalog_meta::{load_relation_meta, load_table_columns, pg_oid_to_type};
 use super::lower_expr::{lower_expr, lower_post_agg_expr};
+use super::lower_helpers::{build_output_col, flatten_and, try_extract_equi_pair};
 use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
 use super::validate::{validate_query_flags, validate_source_relation};
 
@@ -439,120 +439,3 @@ impl LowerCtx {
     }
 }
 
-fn build_output_col(tle: &PgTargetEntry, seen: &mut HashSet<String>) -> Result<ColumnSpec, String> {
-    let name = tle
-        .resname
-        .clone()
-        .unwrap_or_else(|| format!("col_{}", tle.resno));
-    if !seen.insert(name.clone()) {
-        return Err(format!(
-            "duplicate output column name '{name}' in SELECT list; add explicit column aliases"
-        ));
-    }
-    Ok(ColumnSpec {
-        name,
-        pg_type: pg_oid_to_type(tle.expr_type_oid)?,
-    })
-}
-
-fn flatten_and<'a>(expr: &'a PgExpr, out: &mut Vec<&'a PgExpr>) {
-    if let PgExpr::Bool {
-        op: PgBoolOp::And,
-        args,
-    } = expr
-    {
-        for a in args {
-            flatten_and(a, out);
-        }
-    } else {
-        out.push(expr);
-    }
-}
-
-fn try_extract_equi_pair(
-    qual: &PgExpr,
-    left_scope: &RowScope,
-    right_scope: &RowScope,
-) -> Result<Option<(Expr, Expr)>, String> {
-    let PgExpr::Op(op) = qual else {
-        return Ok(None);
-    };
-    if op.is_distinct || op.name != "=" || op.args.len() != 2 {
-        return Ok(None);
-    }
-    let (lhs, rhs) = (&op.args[0], &op.args[1]);
-    let mut lhs_vars = HashMap::new();
-    let mut rhs_vars = HashMap::new();
-    collect_vars_expr(lhs, &mut lhs_vars);
-    collect_vars_expr(rhs, &mut rhs_vars);
-    let lhs_rts: HashSet<i32> = lhs_vars.keys().copied().collect();
-    let rhs_rts: HashSet<i32> = rhs_vars.keys().copied().collect();
-
-    let (l_node, r_node) = if !lhs_rts.is_empty()
-        && lhs_rts.is_subset(&left_scope.rtindices)
-        && !rhs_rts.is_empty()
-        && rhs_rts.is_subset(&right_scope.rtindices)
-    {
-        (lhs, rhs)
-    } else if !lhs_rts.is_empty()
-        && lhs_rts.is_subset(&right_scope.rtindices)
-        && !rhs_rts.is_empty()
-        && rhs_rts.is_subset(&left_scope.rtindices)
-    {
-        (rhs, lhs)
-    } else {
-        return Ok(None);
-    };
-
-    let l_ty = pg_oid_to_type(expr_type_oid_of(l_node)?)?;
-    let r_ty = pg_oid_to_type(expr_type_oid_of(r_node)?)?;
-    let mut l_expr = lower_expr(l_node, left_scope, None)?;
-    let mut r_expr = lower_expr(r_node, right_scope, None)?;
-    if l_ty != r_ty {
-        let common = PgType::common_numeric(l_ty, r_ty)
-            .ok_or_else(|| format!("incompatible join key types {l_ty:?} and {r_ty:?}"))?;
-        if l_ty != common {
-            l_expr = Expr::Cast {
-                expr: Box::new(l_expr),
-                target: common,
-            };
-        }
-        if r_ty != common {
-            r_expr = Expr::Cast {
-                expr: Box::new(r_expr),
-                target: common,
-            };
-        }
-    }
-    Ok(Some((l_expr, r_expr)))
-}
-
-fn expr_type_oid_of(expr: &PgExpr) -> Result<u32, String> {
-    match expr {
-        PgExpr::Var { type_oid, .. }
-        | PgExpr::Const { type_oid, .. }
-        | PgExpr::Relabel {
-            result_type_oid: type_oid,
-            ..
-        }
-        | PgExpr::Op(PgOpInfo {
-            result_type_oid: type_oid,
-            ..
-        })
-        | PgExpr::Case {
-            result_type_oid: type_oid,
-            ..
-        }
-        | PgExpr::Coalesce {
-            result_type_oid: type_oid,
-            ..
-        } => Ok(*type_oid),
-        PgExpr::Func(f) => Ok(f.result_type_oid),
-        PgExpr::Agg(a) => Ok(a.result_type_oid),
-        PgExpr::Bool { .. }
-        | PgExpr::NullTest { .. }
-        | PgExpr::BoolTest { .. }
-        | PgExpr::ScalarArrayOp { .. } => Ok(16),
-        other => Err(format!("cannot infer type of expression {other:?}")),
-    }
-}

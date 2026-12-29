@@ -109,7 +109,7 @@ flowchart TB
 | **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING` 与 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct` 归纳唯一键推导）、`Expr`/`ScalarFunc`、DP `LIKE`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
 | **`core`** | `wire/` | 零拷贝 `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
 | **`core`** | `ports/` | 依赖倒置 Trait（`ComputeEngine`, `WalClient`, `Journal*`, `PublicationAdmin`, `DeltaSink`, `Catalog*`, `StateStore`, `WorkerHost`, `SlotAdmin`） | 无 |
-| **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker.rs`, `supervisor.rs`） | 无 |
+| **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker/`, `supervisor.rs`） | 无 |
 
 ---
 

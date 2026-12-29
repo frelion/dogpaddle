@@ -1,7 +1,16 @@
 #[pgrx::pg_schema]
 mod tests {
-    use super::super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use dogpaddle_core::ports::{JournalAdmin, JournalRead, JournalReader, JournalWriter};
+    use dogpaddle_core::types::Lsn;
+    use dogpaddle_core::wire::{JournalTxChunk, JournalTxRecord};
     use pgrx::prelude::*;
+
+    use crate::kernel::shmem;
+
+    use super::super::*;
 
 fn seg(first: u64, size: u64) -> SegmentFile {
     SegmentFile {

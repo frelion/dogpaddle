@@ -8,7 +8,7 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 use super::*;
-use crate::plan::{ColumnSpec, LogicalPlan, PlanNode, SourceTableSpec};
+use crate::plan::{ColumnSpec, LogicalPlan, PlanNode, SourceMutation, SourceTableSpec};
 use crate::ports::{CheckpointInfo, SlotSnapshot, SnapshotScanner, WalClient, WalClientFactory, WalEvent};
 use crate::protocol::bootstrap::{BootstrapDeps, run_bootstrap_view};
 use crate::types::{PgType, Row, Value};
