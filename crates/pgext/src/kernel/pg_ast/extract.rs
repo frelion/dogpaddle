@@ -6,10 +6,50 @@ use std::ffi::CStr;
 
 use pgrx::prelude::*;
 
-use super::extract_expr::{expr_type_oid, extract_expr};
+use super::extract_expr::extract_expr;
+use super::extract_helpers::{expr_collation_is_c, expr_type_oid, get_op_name};
 use super::types::{
-    PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody, PgSetOp, PgTargetEntry,
+    PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody, PgSetOp, PgSortItem,
+    PgTargetEntry,
 };
+
+fn extract_sort_clause(
+    sort_list: *mut pg_sys::List,
+    target_list: *mut pg_sys::List,
+) -> Result<Vec<PgSortItem>, String> {
+    let mut out = Vec::with_capacity(list_len(sort_list));
+    for sgc_ptr in list_iter_ptr::<pg_sys::SortGroupClause>(sort_list) {
+        // SAFETY: `sgc_ptr` is a `SortGroupClause` element of `q.sortClause`.
+        let sgc = unsafe { &*sgc_ptr };
+        let mut tle_expr: *mut pg_sys::Expr = std::ptr::null_mut();
+        for tle_ptr in list_iter_ptr::<pg_sys::TargetEntry>(target_list) {
+            // SAFETY: `tle_ptr` is a `TargetEntry` element of `q.targetList`.
+            let tle = unsafe { &*tle_ptr };
+            if tle.ressortgroupref == sgc.tleSortGroupRef {
+                tle_expr = tle.expr;
+                break;
+            }
+        }
+        if tle_expr.is_null() {
+            return Err(format!(
+                "missing TargetEntry for ORDER BY ressortgroupref={}",
+                sgc.tleSortGroupRef
+            ));
+        }
+        // SAFETY: `sgc.sortop` is a valid operator OID checked by PG analyzer.
+        let op_volatile = unsafe { pg_sys::op_volatile(sgc.sortop) as u8 };
+        out.push(PgSortItem {
+            ressortgroupref: sgc.tleSortGroupRef,
+            desc: sgc.reverse_sort,
+            nulls_first: sgc.nulls_first,
+            op_name: get_op_name(sgc.sortop)?,
+            op_volatile,
+            expr_type_oid: expr_type_oid(tle_expr)?.to_u32(),
+            collation_is_c: expr_collation_is_c(tle_expr),
+        });
+    }
+    Ok(out)
+}
 
 pub(super) fn extract_query(query: *mut pg_sys::Query) -> Result<PgQuery, String> {
     let mut cte_stack = Vec::new();
@@ -74,6 +114,7 @@ fn extract_query_body(
             output_columns.push(PgOutputColumn {
                 resno: tle.resno,
                 resname: cstr_to_string(tle.resname),
+                ressortgroupref: tle.ressortgroupref,
                 expr_type_oid: expr_type_oid(tle.expr)?.to_u32(),
             });
         }
@@ -135,6 +176,18 @@ fn extract_query_body(
         }
     };
 
+    let sort_clause = extract_sort_clause(q.sortClause, q.targetList)?;
+    let limit_count = if q.limitCount.is_null() {
+        None
+    } else {
+        Some(extract_expr(q.limitCount, q.rtable)?)
+    };
+    let limit_offset = if q.limitOffset.is_null() {
+        None
+    } else {
+        Some(extract_expr(q.limitOffset, q.rtable)?)
+    };
+
     Ok(PgQuery {
         is_select: q.commandType == pg_sys::CmdType::CMD_SELECT,
         has_window_funcs: q.hasWindowFuncs || !q.windowClause.is_null(),
@@ -148,8 +201,10 @@ fn extract_query_body(
         has_row_security: q.hasRowSecurity,
         has_grouping_sets: !q.groupingSets.is_null(),
         group_distinct: q.groupDistinct,
-        has_sort_clause: !q.sortClause.is_null(),
-        has_limit: !q.limitCount.is_null() || !q.limitOffset.is_null(),
+        sort_clause,
+        limit_count,
+        limit_offset,
+        limit_with_ties: q.limitOption == pg_sys::LimitOption::LIMIT_OPTION_WITH_TIES,
         has_aggs: q.hasAggs,
         has_distinct: !q.distinctClause.is_null(),
         body,

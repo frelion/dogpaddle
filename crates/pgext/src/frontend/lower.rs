@@ -3,17 +3,18 @@
 use std::collections::{HashMap, HashSet};
 
 use dogpaddle_core::plan::{
-    ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SourceTableSpec,
+    ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SortKeySpec, SourceTableSpec,
 };
 
 use crate::kernel::pg_ast::{
-    PgExpr, PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody,
-    PgSetOp, PgTargetEntry,
+    PgExpr, PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody, PgSetOp, PgSortItem,
+    PgTargetEntry,
 };
 
 use super::catalog_meta::{load_relation_meta, load_table_columns, pg_oid_to_type};
 use super::lower_expr::{lower_expr, lower_post_agg_expr};
 use super::lower_helpers::{build_output_col, flatten_and, try_extract_equi_pair};
+use super::lower_topk::{parse_topk_bounds, setop_order_by, wrap_topk};
 use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
 use super::validate::{validate_query_flags, validate_source_relation};
 
@@ -102,9 +103,10 @@ impl LowerCtx {
 
     fn lower_query(&mut self, q: &PgQuery) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         validate_query_flags(q)?;
+        let topk_bounds = parse_topk_bounds(q)?;
         match &q.body {
             PgQueryBody::SetOp { op, output_columns } => {
-                self.lower_setop_query(q.has_distinct, op, output_columns)
+                self.lower_setop_query(q.has_distinct, op, output_columns, &q.sort_clause, topk_bounds)
             }
             PgQueryBody::Select {
                 from_list,
@@ -120,6 +122,8 @@ impl LowerCtx {
                 target_list,
                 group_clause,
                 having_qual.as_ref(),
+                &q.sort_clause,
+                topk_bounds,
             ),
         }
     }
@@ -129,6 +133,8 @@ impl LowerCtx {
         has_distinct: bool,
         setop: &PgSetOp,
         output_columns: &[PgOutputColumn],
+        sort_clause: &[PgSortItem],
+        topk_bounds: Option<(usize, usize)>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         let mut top_cols = Vec::with_capacity(output_columns.len());
         for col in output_columns {
@@ -142,13 +148,17 @@ impl LowerCtx {
             });
         }
         let node = self.lower_setop_node(setop, &top_cols)?;
-        let node = if has_distinct {
+        let mut node = if has_distinct {
             PlanNode::Distinct {
                 input: Box::new(node),
             }
         } else {
             node
         };
+        if let Some((limit, offset)) = topk_bounds {
+            let order_by = setop_order_by(sort_clause, output_columns)?;
+            node = wrap_topk(node, order_by, limit, offset, top_cols.len(), false);
+        }
         Ok((node, top_cols))
     }
 
@@ -238,6 +248,8 @@ impl LowerCtx {
         target_list: &[PgTargetEntry],
         group_clause: &[u32],
         having_qual: Option<&PgExpr>,
+        sort_clause: &[PgSortItem],
+        topk_bounds: Option<(usize, usize)>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         if from_list.is_empty() {
             return Err("SELECT without FROM tables is not supported".to_string());
@@ -269,6 +281,12 @@ impl LowerCtx {
             };
         }
 
+        let (junk_tles, sort_refs) = if topk_bounds.is_some() {
+            super::lower_topk::select_sort_entries(sort_clause, target_list)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let is_agg = has_aggs || !group_clause.is_empty() || having_qual.is_some();
         let mut output_columns = Vec::new();
         let mut seen_names = HashSet::new();
@@ -290,8 +308,14 @@ impl LowerCtx {
 
             let mut aggs = Vec::new();
             let mut output_exprs = Vec::new();
-            for tle in target_list.iter().filter(|t| !t.resjunk) {
-                output_columns.push(build_output_col(tle, &mut seen_names)?);
+            for tle in target_list
+                .iter()
+                .filter(|t| !t.resjunk)
+                .chain(junk_tles.iter().copied())
+            {
+                if !tle.resjunk {
+                    output_columns.push(build_output_col(tle, &mut seen_names)?);
+                }
                 let out_expr = if tle.ressortgroupref != 0
                     && let Some(&g_idx) = sgref_to_idx.get(&tle.ressortgroupref)
                 {
@@ -313,8 +337,14 @@ impl LowerCtx {
             };
         } else {
             let mut exprs = Vec::new();
-            for tle in target_list.iter().filter(|t| !t.resjunk) {
-                output_columns.push(build_output_col(tle, &mut seen_names)?);
+            for tle in target_list
+                .iter()
+                .filter(|t| !t.resjunk)
+                .chain(junk_tles.iter().copied())
+            {
+                if !tle.resjunk {
+                    output_columns.push(build_output_col(tle, &mut seen_names)?);
+                }
                 exprs.push(lower_expr(&tle.expr, &scope, None)?);
             }
             plan = PlanNode::Project {
@@ -327,9 +357,33 @@ impl LowerCtx {
             return Err("SELECT must project at least one output column".to_string());
         }
         if has_distinct {
+            if !junk_tles.is_empty() {
+                return Err(
+                    "SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported"
+                        .to_string(),
+                );
+            }
             plan = PlanNode::Distinct {
                 input: Box::new(plan),
             };
+        }
+        if let Some((limit, offset)) = topk_bounds {
+            let order_by = sort_refs
+                .into_iter()
+                .map(|(idx, desc, nulls_first)| SortKeySpec {
+                    expr: Expr::Column(idx),
+                    desc,
+                    nulls_first,
+                })
+                .collect();
+            plan = wrap_topk(
+                plan,
+                order_by,
+                limit,
+                offset,
+                output_columns.len(),
+                !junk_tles.is_empty(),
+            );
         }
         Ok((plan, output_columns))
     }

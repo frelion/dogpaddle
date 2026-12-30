@@ -118,6 +118,10 @@ fn expr_type_oid_of(expr: &PgExpr) -> Result<u32, String> {
         | PgExpr::Coalesce {
             result_type_oid: type_oid,
             ..
+        }
+        | PgExpr::MinMax {
+            result_type_oid: type_oid,
+            ..
         } => Ok(*type_oid),
         PgExpr::Func(f) => Ok(f.result_type_oid),
         PgExpr::Agg(a) => Ok(a.result_type_oid),

@@ -253,6 +253,7 @@ mod tests {
                         input_type: None,
                         output_type: PgType::Int8,
                         distinct: false,
+                        filter: None,
                     },
                     AggSpec {
                         func: AggFunc::Sum,
@@ -260,6 +261,7 @@ mod tests {
                         input_type: Some(PgType::Numeric),
                         output_type: PgType::Numeric,
                         distinct: false,
+                        filter: None,
                     },
                     AggSpec {
                         func: AggFunc::Min,
@@ -267,6 +269,7 @@ mod tests {
                         input_type: Some(PgType::Numeric),
                         output_type: PgType::Numeric,
                         distinct: false,
+                        filter: None,
                     },
                     AggSpec {
                         func: AggFunc::Max,
@@ -274,6 +277,7 @@ mod tests {
                         input_type: Some(PgType::Numeric),
                         output_type: PgType::Numeric,
                         distinct: false,
+                        filter: None,
                     },
                 ],
                 output_exprs: vec![

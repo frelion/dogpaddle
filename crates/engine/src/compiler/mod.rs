@@ -6,10 +6,11 @@ mod aggregate;
 mod join;
 mod setop;
 mod source;
+mod topk;
 
 use dbsp::{OrdZSet, RootCircuit, Stream};
 use dogpaddle_core::eval::{eval_predicate, eval_row};
-use dogpaddle_core::plan::{LogicalPlan, PlanNode};
+use dogpaddle_core::plan::{LogicalPlan, PlanNode, SourceTableSpec, plan_node_is_unique};
 
 use crate::types::DbspRow;
 pub use source::{DynamicCircuitHandles, SourceHandle};
@@ -20,7 +21,7 @@ pub fn build_dynamic_circuit(
     plan: &LogicalPlan,
 ) -> Result<DynamicCircuitHandles, String> {
     let (source_handles, source_streams) = source::build_sources(circuit, &plan.sources)?;
-    let root_stream = compile_node(circuit, &plan.root, &source_streams)?;
+    let root_stream = compile_node(circuit, &plan.root, &source_streams, &plan.sources)?;
     let output = root_stream.accumulate_output();
     Ok(DynamicCircuitHandles::new(source_handles, output))
 }
@@ -29,6 +30,7 @@ fn compile_node(
     circuit: &mut RootCircuit,
     node: &PlanNode,
     sources: &[Stream<RootCircuit, OrdZSet<DbspRow>>],
+    sources_spec: &[SourceTableSpec],
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     match node {
         PlanNode::Scan { source_id } => sources
@@ -37,7 +39,7 @@ fn compile_node(
             .ok_or_else(|| format!("PlanNode::Scan references missing source_id {source_id}")),
 
         PlanNode::Filter { input, predicate } => {
-            let stream = compile_node(circuit, input, sources)?;
+            let stream = compile_node(circuit, input, sources, sources_spec)?;
             let pred = predicate.clone();
             Ok(stream.filter(move |row| {
                 eval_predicate(&pred, &row.0)
@@ -46,7 +48,7 @@ fn compile_node(
         }
 
         PlanNode::Project { input, exprs } => {
-            let stream = compile_node(circuit, input, sources)?;
+            let stream = compile_node(circuit, input, sources, sources_spec)?;
             let exprs = exprs.clone();
             Ok(stream.map(move |row| {
                 DbspRow(
@@ -65,8 +67,8 @@ fn compile_node(
             left_arity,
             right_arity,
         } => {
-            let left_stream = compile_node(circuit, left, sources)?;
-            let right_stream = compile_node(circuit, right, sources)?;
+            let left_stream = compile_node(circuit, left, sources, sources_spec)?;
+            let right_stream = compile_node(circuit, right, sources, sources_spec)?;
             join::build_join(
                 *kind,
                 left_stream,
@@ -85,18 +87,32 @@ fn compile_node(
             output_exprs,
             having,
         } => {
-            let stream = compile_node(circuit, input, sources)?;
+            let stream = compile_node(circuit, input, sources, sources_spec)?;
             aggregate::build_aggregate(circuit, stream, group_by, aggs, output_exprs, having.as_ref())
         }
 
         PlanNode::Distinct { input } => Ok(setop::build_distinct(compile_node(
-            circuit, input, sources,
+            circuit,
+            input,
+            sources,
+            sources_spec,
         )?)),
+
+        PlanNode::TopK {
+            input,
+            order_by,
+            limit,
+            offset,
+        } => {
+            let stream = compile_node(circuit, input, sources, sources_spec)?;
+            let unique = plan_node_is_unique(input, sources_spec);
+            topk::build_topk(circuit, stream, order_by, *limit, *offset, unique)
+        }
 
         PlanNode::UnionAll { inputs } => {
             let mut branches = Vec::with_capacity(inputs.len());
             for branch in inputs {
-                branches.push(compile_node(circuit, branch, sources)?);
+                branches.push(compile_node(circuit, branch, sources, sources_spec)?);
             }
             setop::build_union_all(branches)
         }

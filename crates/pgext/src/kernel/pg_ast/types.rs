@@ -1,6 +1,18 @@
 //! Safe, owned Rust representation of the analyzed & rewritten PostgreSQL 18
 //! `Query` tree. Contains **zero** `unsafe` or raw `pg_sys` pointers.
 
+/// Sort item extracted from PostgreSQL `Query::sortClause`.
+#[derive(Debug, Clone)]
+pub struct PgSortItem {
+    pub ressortgroupref: u32,
+    pub desc: bool,
+    pub nulls_first: bool,
+    pub op_name: String,
+    pub op_volatile: u8,
+    pub expr_type_oid: u32,
+    pub collation_is_c: bool,
+}
+
 /// Analyzed PostgreSQL `Query` snapshot extracted from `pg_sys::Query`.
 #[derive(Debug, Clone)]
 pub struct PgQuery {
@@ -16,8 +28,10 @@ pub struct PgQuery {
     pub has_row_security: bool,
     pub has_grouping_sets: bool,
     pub group_distinct: bool,
-    pub has_sort_clause: bool,
-    pub has_limit: bool,
+    pub sort_clause: Vec<PgSortItem>,
+    pub limit_count: Option<PgExpr>,
+    pub limit_offset: Option<PgExpr>,
+    pub limit_with_ties: bool,
     pub has_aggs: bool,
     pub has_distinct: bool,
     pub body: PgQueryBody,
@@ -42,6 +56,7 @@ pub enum PgQueryBody {
 pub struct PgOutputColumn {
     pub resno: i16,
     pub resname: Option<String>,
+    pub ressortgroupref: u32,
     pub expr_type_oid: u32,
 }
 
@@ -99,6 +114,7 @@ pub enum PgFromNode {
 pub struct PgOpInfo {
     pub name: String,
     pub is_distinct: bool,
+    pub is_nullif: bool,
     pub volatile: u8,
     pub returns_set: bool,
     pub result_type_oid: u32,
@@ -112,6 +128,7 @@ pub struct PgFuncInfo {
     pub name: String,
     pub volatile: u8,
     pub returns_set: bool,
+    pub is_variadic: bool,
     pub is_cast: bool,
     pub input_collation_is_c: bool,
     pub result_type_oid: u32,
@@ -123,12 +140,13 @@ pub struct PgFuncInfo {
 pub struct PgAggInfo {
     pub name: String,
     pub outer_level: bool,
-    pub has_filter: bool,
+    pub filter: Option<Box<PgExpr>>,
     pub has_order: bool,
     pub has_direct_args: bool,
     pub is_variadic: bool,
     pub is_distinct: bool,
     pub is_star: bool,
+    pub input_collation_is_c: bool,
     pub result_type_oid: u32,
     pub args: Vec<(PgExpr, u32)>,
 }
@@ -198,6 +216,12 @@ pub enum PgExpr {
     },
     Coalesce {
         result_type_oid: u32,
+        args: Vec<PgExpr>,
+    },
+    MinMax {
+        is_greatest: bool,
+        result_type_oid: u32,
+        input_collation_is_c: bool,
         args: Vec<PgExpr>,
     },
     Func(PgFuncInfo),

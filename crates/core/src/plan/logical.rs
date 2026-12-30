@@ -28,10 +28,17 @@ impl LogicalPlan {
     }
 }
 
+/// Check whether `node` is guaranteed to emit rows with unique identity (`NULLS NOT DISTINCT`).
+pub fn plan_node_is_unique(node: &PlanNode, sources: &[SourceTableSpec]) -> bool {
+    node_unique_key(node, sources).is_some()
+}
+
 fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
     match node {
         PlanNode::Scan { source_id } => sources.get(*source_id).map(|s| s.columns.len()),
-        PlanNode::Filter { input, .. } | PlanNode::Distinct { input } => node_arity(input, sources),
+        PlanNode::Filter { input, .. }
+        | PlanNode::Distinct { input }
+        | PlanNode::TopK { input, .. } => node_arity(input, sources),
         PlanNode::Project { exprs, .. }
         | PlanNode::Aggregate {
             output_exprs: exprs,
@@ -124,6 +131,7 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             let n = node_arity(input, sources)?;
             (n > 0).then(|| (0..n).collect())
         }
+        PlanNode::TopK { input, .. } => node_unique_key(input, sources),
         PlanNode::UnionAll { .. } => None,
     }
 }
@@ -157,6 +165,14 @@ pub enum JoinKind {
     Left,
     Right,
     Full,
+}
+
+/// Sort key specification inside [`PlanNode::TopK`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SortKeySpec {
+    pub expr: Expr,
+    pub desc: bool,
+    pub nulls_first: bool,
 }
 
 /// Relational operator tree compiled dynamically into a DBSP circuit.
@@ -193,6 +209,13 @@ pub enum PlanNode {
     },
     Distinct {
         input: Box<PlanNode>,
+    },
+    TopK {
+        input: Box<PlanNode>,
+        order_by: Vec<SortKeySpec>,
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
     },
     UnionAll {
         inputs: Vec<PlanNode>,
@@ -236,6 +259,7 @@ mod tests {
                     input_type: None,
                     output_type: PgType::Int8,
                     distinct: false,
+                    filter: None,
                 }],
                 output_exprs: vec![Expr::Column(2), Expr::Column(1), Expr::Column(0)],
                 having: None,
@@ -255,6 +279,7 @@ mod tests {
                     input_type: None,
                     output_type: PgType::Int8,
                     distinct: false,
+                    filter: None,
                 }],
                 output_exprs: vec![Expr::Column(0)],
                 having: None,

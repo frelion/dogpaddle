@@ -91,6 +91,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                     input_type: None,
                     output_type: PgType::Int8,
                     distinct: false,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Sum,
@@ -98,6 +99,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                     input_type: Some(PgType::Numeric),
                     output_type: PgType::Numeric,
                     distinct: false,
+                    filter: None,
                 },
             ],
             output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
@@ -438,6 +440,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
                     input_type: None,
                     output_type: PgType::Int8,
                     distinct: false,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Min,
@@ -445,6 +448,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
                     input_type: Some(PgType::Int4),
                     output_type: PgType::Int4,
                     distinct: false,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Max,
@@ -452,6 +456,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
                     input_type: Some(PgType::Int4),
                     output_type: PgType::Int4,
                     distinct: false,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Avg,
@@ -459,6 +464,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
                     input_type: Some(PgType::Int4),
                     output_type: PgType::Numeric,
                     distinct: false,
+                    filter: None,
                 },
             ],
             output_exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2), Expr::Column(3)],
@@ -532,6 +538,7 @@ fn having_grouped_and_global_aggregates() {
         input_type: None,
         output_type: PgType::Int8,
         distinct: false,
+        filter: None,
     };
 
     // Grouped: SELECT g, COUNT(*) FROM sales GROUP BY g HAVING COUNT(*) >= 2
@@ -835,6 +842,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
                     input_type: None,
                     output_type: PgType::Int8,
                     distinct: false,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Count,
@@ -842,6 +850,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
                     input_type: Some(PgType::Numeric),
                     output_type: PgType::Int8,
                     distinct: true,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Sum,
@@ -849,6 +858,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
                     input_type: Some(PgType::Numeric),
                     output_type: PgType::Numeric,
                     distinct: true,
+                    filter: None,
                 },
                 AggSpec {
                     func: AggFunc::Avg,
@@ -856,6 +866,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
                     input_type: Some(PgType::Numeric),
                     output_type: PgType::Numeric,
                     distinct: true,
+                    filter: None,
                 },
             ],
             output_exprs: vec![
@@ -985,5 +996,191 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     let r = mv.keys().next().unwrap();
     assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0"));
     assert_eq!(r.get(1).to_pg_text().as_deref(), Some("1.000"));
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn filter_bool_aggs_and_topk_semantics() {
+    use dogpaddle_core::plan::SortKeySpec;
+
+    let src = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>, pk: Option<Vec<usize>>| {
+        SourceTableSpec {
+            source_id,
+            relid: (source_id + 1) as u32,
+            schema: "public".into(),
+            table: table.into(),
+            columns: cols
+                .into_iter()
+                .map(|(n, t)| ColumnSpec {
+                    name: n.into(),
+                    pg_type: t,
+                })
+                .collect(),
+            pk_col_indices: pk,
+        }
+    };
+
+    // 1. FILTER short-circuit + BOOL_OR / BOOL_AND + retractions.
+    let agg_plan = LogicalPlan {
+        sources: vec![src(
+            0,
+            "t_filt",
+            vec![
+                ("id", PgType::Int8),
+                ("g", PgType::Text),
+                ("x", PgType::Int4),
+                ("b", PgType::Bool),
+            ],
+            Some(vec![0]),
+        )],
+        output_columns: vec![
+            ColumnSpec { name: "g".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "fcnt".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "fsum".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "bor".into(), pg_type: PgType::Bool },
+            ColumnSpec { name: "band".into(), pg_type: PgType::Bool },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![Expr::Column(1)],
+            aggs: vec![
+                AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                    filter: Some(Expr::Binary {
+                        op: BinaryOp::Neq,
+                        left: Box::new(Expr::Column(2)),
+                        right: Box::new(Expr::Literal(Value::Int32(0))),
+                    }),
+                },
+                AggSpec {
+                    func: AggFunc::Sum,
+                    // Would panic with division by zero if FILTER didn't short-circuit!
+                    arg: Some(Expr::Binary {
+                        op: BinaryOp::Div,
+                        left: Box::new(Expr::Literal(Value::Int32(100))),
+                        right: Box::new(Expr::Column(2)),
+                    }),
+                    input_type: Some(PgType::Int4),
+                    output_type: PgType::Int8,
+                    distinct: false,
+                    filter: Some(Expr::Binary {
+                        op: BinaryOp::Neq,
+                        left: Box::new(Expr::Column(2)),
+                        right: Box::new(Expr::Literal(Value::Int32(0))),
+                    }),
+                },
+                AggSpec {
+                    func: AggFunc::BoolOr,
+                    arg: Some(Expr::Column(3)),
+                    input_type: Some(PgType::Bool),
+                    output_type: PgType::Bool,
+                    distinct: false,
+                    filter: None,
+                },
+                AggSpec {
+                    func: AggFunc::BoolAnd,
+                    arg: Some(Expr::Column(3)),
+                    input_type: Some(PgType::Bool),
+                    output_type: PgType::Bool,
+                    distinct: false,
+                    filter: None,
+                },
+            ],
+            output_exprs: vec![
+                Expr::Column(0),
+                Expr::Column(1),
+                Expr::Column(2),
+                Expr::Column(3),
+                Expr::Column(4),
+            ],
+            having: None,
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &agg_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), Value::Text("a".into()), Value::Int32(0), Value::Null]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), Value::Text("a".into()), Value::Int32(4), Value::Bool(true)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), Value::Text("a".into()), Value::Int32(5), Value::Bool(false)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(4)]), row: Row::new(vec![Value::Int64(4), Value::Text("b".into()), Value::Int32(0), Value::Null]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    let rows: Vec<_> = mv.keys().cloned().collect();
+    assert_eq!(
+        rows,
+        vec![
+            Row::new(vec![Value::Text("a".into()), Value::Int64(2), Value::Int64(45), Value::Bool(true), Value::Bool(false)]),
+            Row::new(vec![Value::Text("b".into()), Value::Int64(0), Value::Null, Value::Null, Value::Null]),
+        ]
+    );
+    handles.push_mutations(vec![(0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(3)]) })]).unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(
+        mv.keys().next().unwrap(),
+        &Row::new(vec![Value::Text("a".into()), Value::Int64(1), Value::Int64(25), Value::Bool(true), Value::Bool(true)])
+    );
+    dbsp.kill().unwrap();
+
+    // 2. Bag TopK with duplicate multiplicities (offset=1, limit=2) and retraction.
+    let bag_topk_plan = LogicalPlan {
+        sources: vec![src(
+            0,
+            "t_bag",
+            vec![("tag", PgType::Text), ("score", PgType::Int4)],
+            None,
+        )],
+        output_columns: vec![
+            ColumnSpec { name: "tag".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "score".into(), pg_type: PgType::Int4 },
+        ],
+        root: PlanNode::TopK {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            order_by: vec![
+                SortKeySpec { expr: Expr::Column(1), desc: true, nulls_first: false },
+                SortKeySpec { expr: Expr::Column(0), desc: false, nulls_first: false },
+            ],
+            limit: 2,
+            offset: 1,
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &bag_topk_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    let mk_bag = |t: &str, s: i32, w: i64| {
+        (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text(t.into()), Value::Int32(s)]), weight: w })
+    };
+    handles
+        .push_mutations(vec![
+            mk_bag("a", 100, 2),
+            mk_bag("b", 90, 2),
+            mk_bag("c", 80, 1),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.get(&Row::new(vec![Value::Text("a".into()), Value::Int32(100)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Text("b".into()), Value::Int32(90)])), Some(&1));
+    assert_eq!(mv.values().sum::<i64>(), 2);
+
+    handles.push_mutations(vec![mk_bag("a", 100, -1)]).unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.get(&Row::new(vec![Value::Text("b".into()), Value::Int32(90)])), Some(&2));
+    assert_eq!(mv.len(), 1);
     dbsp.kill().unwrap();
 }

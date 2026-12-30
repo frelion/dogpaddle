@@ -21,14 +21,35 @@ pub(super) fn build_aggregate(
     having: Option<&Expr>,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     let gb_exprs = group_by.to_vec();
-    let agg_arg_exprs: Vec<Option<Expr>> = aggs.iter().map(|a| a.arg.clone()).collect();
+    let agg_specs_in: Vec<(Option<Expr>, Option<Expr>)> = aggs
+        .iter()
+        .map(|a| (a.arg.clone(), a.filter.clone()))
+        .collect();
+    let has_any_filter = aggs.iter().any(|a| a.filter.is_some());
 
     let indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, AggInput>> =
         stream.map_index(move |row| {
             let raw_gk = eval_row(&gb_exprs, &row.0)
                 .unwrap_or_else(|e| panic!("group by eval error: {e}"));
-            let mut args = Vec::with_capacity(agg_arg_exprs.len());
-            for arg_opt in &agg_arg_exprs {
+            let mut args = Vec::with_capacity(agg_specs_in.len());
+            let mut filter_mask = if has_any_filter {
+                Vec::with_capacity(agg_specs_in.len())
+            } else {
+                Vec::new()
+            };
+            for (arg_opt, filt_opt) in &agg_specs_in {
+                let pass = match filt_opt {
+                    Some(f) => eval_predicate(f, &row.0)
+                        .unwrap_or_else(|err| panic!("agg FILTER eval error: {err}")),
+                    None => true,
+                };
+                if has_any_filter {
+                    filter_mask.push(pass);
+                }
+                if !pass {
+                    args.push(Value::Null);
+                    continue;
+                }
                 match arg_opt {
                     Some(e) => args.push(
                         eval_expr(e, &row.0)
@@ -39,6 +60,7 @@ pub(super) fn build_aggregate(
             }
             let input = AggInput {
                 key_dscales: MaxDscales(raw_gk.extract_numeric_dscales()),
+                filter_mask,
                 args: DbspRow::new(args),
             };
             (DbspRow(raw_gk.canonicalize_keys()), input)

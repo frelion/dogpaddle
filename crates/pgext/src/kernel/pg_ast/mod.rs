@@ -3,6 +3,7 @@
 
 mod extract;
 mod extract_expr;
+mod extract_helpers;
 mod types;
 
 use std::ffi::CString;
@@ -14,6 +15,8 @@ pub use types::*;
 
 /// PostgreSQL `PROVOLATILE_IMMUTABLE` constant (`'i'`).
 pub const PROVOLATILE_IMMUTABLE: u8 = pg_sys::PROVOLATILE_IMMUTABLE;
+/// PostgreSQL `PROVOLATILE_STABLE` constant (`'s'`).
+pub const PROVOLATILE_STABLE: u8 = pg_sys::PROVOLATILE_STABLE;
 
 /// Parse, analyze, rewrite, and extract a single SQL `SELECT` query into a
 /// safe owned [`PgQuery`] value.

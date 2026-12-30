@@ -95,10 +95,14 @@ def test_fail_closed(c: PgCluster) -> None:
         ("volatile now()", "SELECT id, now() AS ts FROM customers"),
         ("float SUM", "SELECT SUM(score) AS s FROM float_metrics"),
         ("float AVG", "SELECT AVG(score) AS a FROM float_metrics"),
-        ("text MIN", "SELECT tier, MIN(name) AS m FROM customers GROUP BY tier"),
-        ("text MAX", "SELECT tier, MAX(name) AS m FROM customers GROUP BY tier"),
-        ("ORDER BY", "SELECT id, name FROM customers ORDER BY id"),
-        ("LIMIT", "SELECT id, name FROM customers LIMIT 5"),
+        ("text MIN (non-C)", 'SELECT tier, MIN(name COLLATE "unicode") AS m FROM customers GROUP BY tier'),
+        ("text MAX (non-C)", 'SELECT tier, MAX(name COLLATE "unicode") AS m FROM customers GROUP BY tier'),
+        ("GREATEST (non-C)", 'SELECT id, GREATEST(name COLLATE "unicode", tier COLLATE "unicode") AS g FROM customers'),
+        ("ORDER BY (no LIMIT)", "SELECT id, name FROM customers ORDER BY id"),
+        ("ORDER BY (non-C)", 'SELECT id, name FROM customers ORDER BY name COLLATE "unicode" LIMIT 5'),
+        ("FETCH WITH TIES", "SELECT id, name FROM customers ORDER BY id FETCH FIRST 5 ROWS WITH TIES"),
+        ("LIMIT (no ORDER BY)", "SELECT id, name FROM customers LIMIT 5"),
+        ("CONCAT_WS(date)", "SELECT id, CONCAT_WS(',', '2026-01-01'::date, name) AS s FROM customers"),
         ("CROSS JOIN", "SELECT c.id, o.id AS oid FROM customers c CROSS JOIN orders o"),
         ("subquery", "SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders)"),
         ("WITH RECURSIVE", "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"),
@@ -817,6 +821,98 @@ def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
     print("  -> PASS (exact dscale, select_div_scale, numeric(p,s), ::int4/8, 1.0=1.00 keys, bag delete)")
 
 
+def test_phase_c_financial_sql_and_topk(c: PgCluster) -> None:
+    print("[Correctness] Testing Phase C (FILTER, BOOL_OR/AND, 7 scalar funcs, C text MIN/MAX, Top-K)...")
+    c.sql(
+        """
+        CREATE TABLE public.fin_tx (
+            id INT PRIMARY KEY,
+            acct TEXT,
+            status TEXT,
+            amt NUMERIC(14, 2),
+            flag BOOL,
+            note TEXT
+        );
+        CREATE TABLE public.fin_bag (
+            tag TEXT,
+            score INT
+        );
+        ALTER TABLE public.fin_bag REPLICA IDENTITY FULL;
+        INSERT INTO public.fin_tx VALUES
+            (1, 'a', 'paid',    125.50, true,  '  ok  '),
+            (2, 'a', 'void',    0.00,   NULL,  'xxbadxx'),
+            (3, 'b', 'paid',    200.00, false, E' \t tab \t '),
+            (4, 'b', 'paid',    -50.25, true,  'note_b'),
+            (5, 'c', 'void',    10.00,  NULL,  NULL),
+            (6, 'd', 'paid',    75.00,  true,  'zeta');
+        INSERT INTO public.fin_bag VALUES
+            ('a', 100), ('a', 100), ('a', 100),
+            ('b', 90),  ('b', 90),
+            ('c', 80);
+        """
+    )
+    views = {
+        "st_c_filter_bool": (
+            "SELECT acct, "
+            "COUNT(*) FILTER (WHERE status = 'paid') AS paid_cnt, "
+            "SUM(amt) FILTER (WHERE status = 'paid') AS paid_sum, "
+            "SUM((100 / NULLIF(amt, 0))::numeric(14, 2)) FILTER (WHERE amt <> 0) AS inv_sum, "
+            "BOOL_OR(flag) AS any_flag, "
+            "BOOL_AND(flag) AS all_flag, "
+            "EVERY(flag) AS every_flag, "
+            "MIN(note) AS min_note, "
+            "MAX(note) AS max_note "
+            "FROM public.fin_tx GROUP BY acct"
+        ),
+        "st_c_scalars": (
+            "SELECT id, "
+            "ROUND(amt) AS r0, ROUND(amt, 1) AS r1, ROUND(amt, -1) AS rn1, "
+            "ABS(amt) AS aamt, NULLIF(amt, 0) AS namt, "
+            "BTRIM(note) AS bt1, BTRIM(note, 'x') AS bt2, LTRIM(note) AS lt1, RTRIM(note) AS rt1, "
+            "GREATEST(amt, 0, -10) AS gr, LEAST(amt, 100) AS ls, "
+            "CONCAT_WS('|', acct, status, amt, flag, NULL) AS cws "
+            "FROM public.fin_tx"
+        ),
+        "st_c_topk_grp": (
+            "SELECT acct, "
+            "SUM(amt) FILTER (WHERE status = 'paid') AS paid_total, "
+            "BOOL_OR(flag) AS any_flag "
+            "FROM public.fin_tx GROUP BY acct "
+            "ORDER BY paid_total DESC NULLS LAST, acct ASC LIMIT 2"
+        ),
+        "st_c_topk_junk": (
+            "SELECT id, acct FROM public.fin_tx "
+            "ORDER BY ABS(amt) DESC, id ASC LIMIT 3 OFFSET 1"
+        ),
+        "st_c_topk_bag0": (
+            "SELECT tag, score FROM public.fin_bag ORDER BY score DESC, tag ASC LIMIT 2 OFFSET 0"
+        ),
+        "st_c_topk_bag2": (
+            "SELECT tag, score FROM public.fin_bag ORDER BY score DESC, tag ASC LIMIT 2 OFFSET 2"
+        ),
+    }
+    names = _create_views(c, views)
+    _verify_views(c, views, "phase-c-init")
+
+    # Mutate: evict rank #1, flip booleans/status, add high row, and retract bag duplicates.
+    c.sql(
+        """
+        BEGIN;
+        DELETE FROM public.fin_tx WHERE id = 3;
+        UPDATE public.fin_tx SET status = 'paid', amt = 300.00, flag = true WHERE id = 5;
+        UPDATE public.fin_tx SET flag = false WHERE id = 6;
+        INSERT INTO public.fin_tx VALUES (7, 'e', 'paid', -125.00, false, '  new  ');
+        DELETE FROM public.fin_bag WHERE ctid IN (
+            SELECT ctid FROM public.fin_bag WHERE tag = 'a' LIMIT 2
+        );
+        COMMIT;
+        """
+    )
+    _verify_views(c, views, "phase-c-mut")
+    _drop_views(c, names, "Phase C")
+    print("  -> PASS (FILTER short-circuit, BOOL_OR/AND/EVERY, 7 scalar funcs, C text MIN/MAX, unique/bag Top-K)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -828,6 +924,7 @@ def main() -> None:
         test_having_and_temporal_uuid(c)
         test_m4_1_sql_extensions(c)
         test_numeric_full_pg18_semantics(c)
+        test_phase_c_financial_sql_and_topk(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

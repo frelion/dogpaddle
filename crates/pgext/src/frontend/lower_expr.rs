@@ -4,11 +4,14 @@
 use dogpaddle_core::plan::{AggSpec, Expr, UnaryOp};
 use dogpaddle_core::types::Value;
 
-use crate::kernel::pg_ast::{PgBoolTest, PgExpr, PgNullTest};
+use crate::kernel::pg_ast::{PgExpr, PgNullTest};
 
 use super::catalog_meta::pg_oid_to_type;
 use super::scope::RowScope;
-use super::lower_ops::{build_bool_expr, build_op_expr, lower_func_call, lower_scalar_array_op, maybe_cast};
+use super::lower_ops::{
+    build_bool_expr, build_op_expr, lower_bool_test, lower_func_call, lower_minmax,
+    lower_scalar_array_op, maybe_cast,
+};
 use super::validate::{validate_aggregate, validate_operator};
 
 fn contains_agg(expr: &PgExpr) -> bool {
@@ -18,7 +21,9 @@ fn contains_agg(expr: &PgExpr) -> bool {
         | PgExpr::NullTest { arg, .. }
         | PgExpr::BoolTest { arg, .. } => contains_agg(arg),
         PgExpr::Op(op) => op.args.iter().any(contains_agg),
-        PgExpr::Bool { args, .. } | PgExpr::Coalesce { args, .. } => args.iter().any(contains_agg),
+        PgExpr::Bool { args, .. } | PgExpr::Coalesce { args, .. } | PgExpr::MinMax { args, .. } => {
+            args.iter().any(contains_agg)
+        }
         PgExpr::Func(f) => f.args.iter().any(contains_agg),
         PgExpr::ScalarArrayOp { lhs, elements, .. } => {
             contains_agg(lhs) || elements.iter().any(contains_agg)
@@ -57,6 +62,9 @@ pub(super) fn lower_expr(
             Ok(Expr::Column(idx))
         }
         PgExpr::Const { type_oid, text } => {
+            if *type_oid == 705 && text.is_none() {
+                return Ok(Expr::Literal(Value::Null));
+            }
             let ty = pg_oid_to_type(*type_oid)?;
             match text {
                 None => Ok(Expr::Literal(Value::Null)),
@@ -112,19 +120,7 @@ pub(super) fn lower_expr(
             })
         }
         PgExpr::BoolTest { kind, arg } => {
-            let op = match kind {
-                PgBoolTest::IsTrue => UnaryOp::IsTrue,
-                PgBoolTest::IsNotTrue => UnaryOp::IsNotTrue,
-                PgBoolTest::IsFalse => UnaryOp::IsFalse,
-                PgBoolTest::IsNotFalse => UnaryOp::IsNotFalse,
-                PgBoolTest::IsUnknown => UnaryOp::IsNull,
-                PgBoolTest::IsNotUnknown => UnaryOp::IsNotNull,
-                PgBoolTest::Unsupported => return Err("unsupported BoolTestType".to_string()),
-            };
-            Ok(Expr::Unary {
-                op,
-                expr: Box::new(lower_expr(arg, scope, case_arg)?),
-            })
+            lower_bool_test(*kind, lower_expr(arg, scope, case_arg)?)
         }
         PgExpr::Case {
             result_type_oid,
@@ -163,6 +159,18 @@ pub(super) fn lower_expr(
                 lowered.push(lower_expr(a, scope, case_arg)?);
             }
             Ok(Expr::Coalesce(lowered))
+        }
+        PgExpr::MinMax {
+            is_greatest,
+            result_type_oid,
+            input_collation_is_c,
+            args,
+        } => {
+            let mut lowered = Vec::with_capacity(args.len());
+            for a in args {
+                lowered.push(lower_expr(a, scope, case_arg)?);
+            }
+            lower_minmax(*is_greatest, *result_type_oid, *input_collation_is_c, lowered)
         }
         PgExpr::Func(f) => {
             let mut lowered = Vec::with_capacity(f.args.len());
@@ -223,12 +231,25 @@ pub(super) fn lower_post_agg_expr(
             } else {
                 Some(lower_expr(&agg.args[0].0, scope, None)?)
             };
+            let filter = match &agg.filter {
+                Some(f) => {
+                    if contains_agg(f) {
+                        return Err(
+                            "nested aggregates inside FILTER (WHERE ...) are not supported"
+                                .to_string(),
+                        );
+                    }
+                    Some(lower_expr(f, scope, None)?)
+                }
+                None => None,
+            };
             let spec = AggSpec {
                 func,
                 arg,
                 input_type,
                 output_type,
                 distinct: if agg.is_star { false } else { agg.is_distinct },
+                filter,
             };
             let idx = aggs.iter().position(|a| a == &spec).unwrap_or_else(|| {
                 let i = aggs.len();
@@ -275,6 +296,9 @@ pub(super) fn lower_post_agg_expr(
                 expr: Box::new(lower_post_agg_expr(arg, scope, group_by, aggs)?),
             })
         }
+        PgExpr::BoolTest { kind, arg } => {
+            lower_bool_test(*kind, lower_post_agg_expr(arg, scope, group_by, aggs)?)
+        }
         PgExpr::Coalesce {
             result_type_oid,
             args,
@@ -285,6 +309,18 @@ pub(super) fn lower_post_agg_expr(
                 lowered.push(lower_post_agg_expr(a, scope, group_by, aggs)?);
             }
             Ok(Expr::Coalesce(lowered))
+        }
+        PgExpr::MinMax {
+            is_greatest,
+            result_type_oid,
+            input_collation_is_c,
+            args,
+        } => {
+            let mut lowered = Vec::with_capacity(args.len());
+            for a in args {
+                lowered.push(lower_post_agg_expr(a, scope, group_by, aggs)?);
+            }
+            lower_minmax(*is_greatest, *result_type_oid, *input_collation_is_c, lowered)
         }
         PgExpr::Case {
             result_type_oid,

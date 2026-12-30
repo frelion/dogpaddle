@@ -58,9 +58,9 @@ SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删�
 
 ## SQL 速查（AI 必读）
 
-- **支持**：`INNER/LEFT/RIGHT/FULL OUTER JOIN`、非递归 `WITH` CTE、`FROM` 子查询、`WHERE`（`IN`/`BETWEEN`/`LIKE`）、`GROUP BY`/`HAVING`/全局聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` 及 `DISTINCT` 聚合）、`DISTINCT`、`UNION`/`UNION ALL`、不可变标量函数（`LOWER`/`UPPER` 限 `C` Collation、`LENGTH`/`CHAR_LENGTH`、`SUBSTR`/`SUBSTRING`、`DATE_TRUNC`/`EXTRACT`）。
+- **支持**：`INNER/LEFT/RIGHT/FULL OUTER JOIN`、非递归 `WITH` CTE、`FROM` 子查询、`WHERE`（`IN`/`BETWEEN`/`LIKE`）、`GROUP BY`/`HAVING`/全局聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_OR`/`BOOL_AND`/`EVERY`、`DISTINCT` 聚合与 `FILTER (WHERE ...)`）、`DISTINCT`、`UNION`/`UNION ALL`、Top-K（`ORDER BY ... LIMIT K [OFFSET M]`）、不可变标量函数（`LOWER`/`UPPER`/文本 `MIN`/`MAX`/`GREATEST`/`LEAST` 限 `C` Collation、`LENGTH`/`CHAR_LENGTH`、`SUBSTR`/`SUBSTRING`、`BTRIM`/`LTRIM`/`RTRIM`/`TRIM`、`ROUND`/`ABS`/`NULLIF`/`CONCAT_WS`、`DATE_TRUNC`/`EXTRACT`）。
 - **类型**：`BOOL`/`INT2`/`INT4`/`INT8`/`NUMERIC`/`TEXT`/`BYTEA`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`。
-- **明确拒绝（Fail-Closed）**：`ORDER BY`、`LIMIT/OFFSET`、`DISTINCT ON`、窗口函数 `OVER`、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、`FILTER (WHERE)`、浮点 `SUM`/`AVG`、文本 `MIN`/`MAX`、非 `C` Collation 文本排序/大小写转换、易变函数（`NOW()`/`RANDOM()`）、分区/外部/`UNLOGGED`/`TEMP` 表与视图。
+- **明确拒绝（Fail-Closed）**：无 `LIMIT` 的 `ORDER BY`、无 `ORDER BY` 的 `LIMIT`、`FETCH ... WITH TIES`、`DISTINCT ON`、窗口函数 `OVER`、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、浮点 `SUM`/`AVG`、非 `C` Collation 文本排序/最值/大小写转换、易变函数（`NOW()`/`RANDOM()`）、分区/外部/`UNLOGGED`/`TEMP` 表与视图。
 
 > 完整白名单与改写示例见 [`docs/USAGE.md`](docs/USAGE.md#3-sql-写作契约fail-closed-白名单)。
 

@@ -70,11 +70,16 @@ pub(super) fn collect_vars_expr(expr: &PgExpr, out: &mut HashMap<i32, HashSet<i1
         | PgExpr::NullTest { arg, .. }
         | PgExpr::BoolTest { arg, .. } => collect_vars_expr(arg, out),
         PgExpr::Op(op) => op.args.iter().for_each(|a| collect_vars_expr(a, out)),
-        PgExpr::Bool { args, .. } | PgExpr::Coalesce { args, .. } => {
+        PgExpr::Bool { args, .. } | PgExpr::Coalesce { args, .. } | PgExpr::MinMax { args, .. } => {
             args.iter().for_each(|a| collect_vars_expr(a, out));
         }
         PgExpr::Func(f) => f.args.iter().for_each(|a| collect_vars_expr(a, out)),
-        PgExpr::Agg(a) => a.args.iter().for_each(|(e, _)| collect_vars_expr(e, out)),
+        PgExpr::Agg(a) => {
+            a.args.iter().for_each(|(e, _)| collect_vars_expr(e, out));
+            if let Some(f) = &a.filter {
+                collect_vars_expr(f, out);
+            }
+        }
         PgExpr::ScalarArrayOp { lhs, elements, .. } => {
             collect_vars_expr(lhs, out);
             elements.iter().for_each(|e| collect_vars_expr(e, out));

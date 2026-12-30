@@ -169,30 +169,31 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ### 3.3 支持的 SQL 语法与算子
 
-- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`。
+- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`、一等 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`，支持 `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST`）。
 - **连接**：多表 `INNER JOIN`、`LEFT OUTER JOIN`、`RIGHT OUTER JOIN`、`FULL OUTER JOIN`。
-- **聚合函数**（支持 `DISTINCT` 参数）：
+- **聚合函数**（支持 `DISTINCT` 参数与 `FILTER (WHERE ...)` 短路过滤）：
   - `COUNT(*)`、`COUNT(x)`
   - `SUM(x)`、`AVG(x)`：仅限 `INT2`/`INT4`/`INT8`/`NUMERIC`
-  - `MIN(x)`、`MAX(x)`：仅限 `INT2`/`INT4`/`INT8`/`NUMERIC`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`（拒绝依赖 Collation 的文本 `MIN`/`MAX`）
+  - `BOOL_OR(x)`、`BOOL_AND(x)`、`EVERY(x)`：仅限 `BOOL`
+  - `MIN(x)`、`MAX(x)`：支持 `INT2`/`INT4`/`INT8`/`NUMERIC`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ` 及 **`C`/`POSIX` Collation 的 `TEXT`**
 - **表达式与运算符**：
   - 比较：`=`、`<>`、`<`、`<=`、`>`、`>=`、`IS [NOT] DISTINCT FROM`（文本 `<`/`<=`/`>`/`>=` **仅限 `C`/`POSIX` Collation**）
   - 算术与字符串：`+`、`-`、`*`、`/`、一元 `-`、`||`（仅 `TEXT`）
-  - 逻辑与空值：`AND`、`OR`、`NOT`、`IS [NOT] NULL`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`CASE ... WHEN ... THEN ... ELSE ... END`、`COALESCE(...)`
+  - 逻辑与空值：`AND`、`OR`、`NOT`、`IS [NOT] NULL`、`IS [NOT] TRUE/FALSE/UNKNOWN`、`CASE ... WHEN ... THEN ... ELSE ... END`、`COALESCE(...)`、`NULLIF(a, b)`
   - 谓词：`IN (常量/表达式列表)`、`NOT IN (...)`、`BETWEEN`、`LIKE`、`NOT LIKE`
-  - 标量函数（均要求 `IMMUTABLE`）：`LOWER(text)` / `UPPER(text)`（**仅限 `C`/`POSIX` Collation**）、`LENGTH(text)` / `CHAR_LENGTH(text)`、`SUBSTR(text, int[, int])` / `SUBSTRING(...)`、`DATE_TRUNC(text, timestamp)`、`EXTRACT(text, date|timestamp)`
+  - 标量函数：`LOWER(text)` / `UPPER(text)` / `GREATEST(...)` / `LEAST(...)`（文本**仅限 `C`/`POSIX` Collation**）、`LENGTH(text)` / `CHAR_LENGTH(text)`、`SUBSTR(text, int[, int])` / `SUBSTRING(...)`、`BTRIM`/`LTRIM`/`RTRIM`/`TRIM`、`ROUND(numeric[, int])`、`ABS(int/numeric)`、`CONCAT_WS(sep, ...)`（仅确定性类型，拒绝 `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`BYTEA` 与 `VARIADIC`）、`DATE_TRUNC(text, timestamp)`、`EXTRACT(text, date|timestamp)`
 
 ### 3.4 明确拒绝的语法与改写方案
 
 | 不支持 | 替代写法 |
 | --- | --- |
-| `ORDER BY` / `LIMIT` / `OFFSET` | 在流式表定义中去掉，查询结果表时再加 `ORDER BY ... LIMIT ...` |
+| 无 `LIMIT` 的 `ORDER BY` / 无 `ORDER BY` 的 `LIMIT` / `FETCH ... WITH TIES` | Top-K 请同时写 `ORDER BY ... LIMIT K [OFFSET M]`；纯排序请在查询结果表时再加 `ORDER BY` |
 | `SELECT DISTINCT ON (...)` | 改用 `SELECT DISTINCT` 或 `GROUP BY` |
 | 窗口函数（`OVER (...)`） | 改用 `GROUP BY` 汇总或在查询端计算 |
 | 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询） | 改写为 `JOIN` 或非递归 `WITH` CTE / `FROM` 派生子查询 |
 | `WITH RECURSIVE`、数据修改 CTE | 拆到普通表或业务逻辑中 |
 | `GROUPING SETS` / `ROLLUP` / `CUBE` | 拆成多条 `GROUP BY` 用 `UNION ALL` 合并 |
-| `AGG(...) FILTER (WHERE ...)` | 改写为 `SUM(CASE WHEN ... THEN ... ELSE 0 END)` |
+| 非 `C`/`POSIX` Collation 文本 `ORDER BY`/`MIN`/`MAX`/`GREATEST`/`LEAST` | 显式加 `COLLATE "C"` 或在查询端排序 |
 | 易变函数（`NOW()`、`CURRENT_TIMESTAMP`、`RANDOM()`） | 禁止进入增量定义，在查询端过滤时间窗口 |
 | `FOR UPDATE` / `FOR SHARE`、RLS | 不支持，改用无锁查询与普通表 |
 

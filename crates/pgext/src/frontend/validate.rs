@@ -3,7 +3,9 @@
 use dogpaddle_core::plan::AggFunc;
 use dogpaddle_core::types::PgType;
 
-use crate::kernel::pg_ast::{PROVOLATILE_IMMUTABLE, PgAggInfo, PgFuncInfo, PgOpInfo, PgQuery};
+use crate::kernel::pg_ast::{
+    PROVOLATILE_IMMUTABLE, PROVOLATILE_STABLE, PgAggInfo, PgFuncInfo, PgOpInfo, PgQuery,
+};
 
 use super::catalog_meta::{RelationMeta, pg_oid_to_type};
 
@@ -41,14 +43,19 @@ pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
             "GROUPING SETS / ROLLUP / CUBE / GROUP BY DISTINCT are not supported".to_string(),
         );
     }
-    if q.has_sort_clause {
+    if q.limit_with_ties {
+        return Err("FETCH ... WITH TIES is not supported on streaming tables".to_string());
+    }
+    if !q.sort_clause.is_empty() && q.limit_count.is_none() {
         return Err(
-            "ORDER BY is not supported on streaming tables (query the streaming table with ORDER BY instead)"
+            "ORDER BY without LIMIT is not supported on streaming tables (add LIMIT N for Top-K, or query the streaming table with ORDER BY)"
                 .to_string(),
         );
     }
-    if q.has_limit {
-        return Err("LIMIT / OFFSET is not supported on streaming tables".to_string());
+    if q.sort_clause.is_empty() && (q.limit_count.is_some() || q.limit_offset.is_some()) {
+        return Err(
+            "LIMIT / OFFSET without ORDER BY is not supported on streaming tables".to_string(),
+        );
     }
     Ok(())
 }
@@ -98,7 +105,10 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
 }
 
 pub(super) fn validate_function(f: &PgFuncInfo) -> Result<(), String> {
-    if f.volatile != PROVOLATILE_IMMUTABLE {
+    // PG marks `concat_ws` STABLE solely because some argument types format via
+    // sessionGUCs; `lower_ops.rs` restricts arguments to strictly deterministic types.
+    let allowed_stable = f.name == "concat_ws" && f.volatile == PROVOLATILE_STABLE;
+    if f.volatile != PROVOLATILE_IMMUTABLE && !allowed_stable {
         return Err(format!(
             "function '{}' is not IMMUTABLE (volatility='{}'); only IMMUTABLE expressions are permitted in streaming tables",
             f.name, f.volatile as char
@@ -107,22 +117,29 @@ pub(super) fn validate_function(f: &PgFuncInfo) -> Result<(), String> {
     if f.returns_set {
         return Err(format!("set-returning function '{}' is not supported", f.name));
     }
+    if f.is_variadic {
+        return Err(format!(
+            "VARIADIC array call on function '{}' is not supported",
+            f.name
+        ));
+    }
     Ok(())
 }
 
-pub(super) fn validate_aggregate(agg: &PgAggInfo) -> Result<(AggFunc, PgType, Option<PgType>), String> {
+pub(super) fn validate_aggregate(
+    agg: &PgAggInfo,
+) -> Result<(AggFunc, PgType, Option<PgType>), String> {
     let fname = &agg.name;
     if agg.outer_level {
         return Err(format!("outer aggregate '{fname}' is not supported"));
-    }
-    if agg.has_filter {
-        return Err(format!("aggregate FILTER (WHERE ...) on '{fname}' is not supported yet"));
     }
     if agg.has_order {
         return Err(format!("aggregate ORDER BY on '{fname}' is not supported"));
     }
     if agg.has_direct_args || agg.is_variadic {
-        return Err(format!("ordered-set/variadic aggregate '{fname}' is not supported"));
+        return Err(format!(
+            "ordered-set/variadic aggregate '{fname}' is not supported"
+        ));
     }
 
     let output_type = pg_oid_to_type(agg.result_type_oid)
@@ -143,14 +160,16 @@ pub(super) fn validate_aggregate(agg: &PgAggInfo) -> Result<(AggFunc, PgType, Op
     }
     let arg_oid = agg.args[0].1;
     let input_type = pg_oid_to_type(arg_oid).map_err(|e| {
-        format!("aggregate '{fname}' has unsupported argument type (float4/float8 aggregates are intentionally rejected for exact IVM): {e}")
+        format!(
+            "aggregate '{fname}' has unsupported argument type (float4/float8 aggregates are intentionally rejected for exact IVM): {e}"
+        )
     })?;
 
     let is_numeric = matches!(
         input_type,
         PgType::Int2 | PgType::Int4 | PgType::Int8 | PgType::Numeric
     );
-    let is_ordered = is_numeric
+    let is_non_text_ordered = is_numeric
         || matches!(
             input_type,
             PgType::Date | PgType::Timestamp | PgType::Timestamptz
@@ -169,21 +188,32 @@ pub(super) fn validate_aggregate(agg: &PgAggInfo) -> Result<(AggFunc, PgType, Op
                 "AVG({input_type:?}) is not supported (only exact integer and NUMERIC types)"
             ));
         }
-        "min" if is_ordered => AggFunc::Min,
-        "min" => {
-            return Err(format!(
-                "MIN({input_type:?}) is rejected (collation-dependent text MIN/MAX is disabled for exact semantics)"
-            ));
+        "bool_or" if input_type == PgType::Bool => AggFunc::BoolOr,
+        "bool_and" | "every" if input_type == PgType::Bool => AggFunc::BoolAnd,
+        "min" | "max" if input_type == PgType::Text => {
+            if !agg.input_collation_is_c {
+                return Err(format!(
+                    "{}({input_type:?}) with non-C collation is rejected for deterministic IVM",
+                    fname.to_ascii_uppercase()
+                ));
+            }
+            if fname == "min" {
+                AggFunc::Min
+            } else {
+                AggFunc::Max
+            }
         }
-        "max" if is_ordered => AggFunc::Max,
-        "max" => {
+        "min" if is_non_text_ordered => AggFunc::Min,
+        "max" if is_non_text_ordered => AggFunc::Max,
+        "min" | "max" => {
             return Err(format!(
-                "MAX({input_type:?}) is rejected (collation-dependent text MIN/MAX is disabled for exact semantics)"
+                "{}({input_type:?}) is not supported for deterministic IVM",
+                fname.to_ascii_uppercase()
             ));
         }
         other => {
             return Err(format!(
-                "unsupported aggregate function '{other}' (supported: COUNT, SUM, AVG, MIN, MAX)"
+                "unsupported aggregate function '{other}' (supported: COUNT, SUM, AVG, MIN, MAX, BOOL_OR, BOOL_AND, EVERY)"
             ));
         }
     };

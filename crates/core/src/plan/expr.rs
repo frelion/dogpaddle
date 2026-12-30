@@ -14,6 +14,9 @@ pub struct AggSpec {
     pub output_type: PgType,
     /// `COUNT(DISTINCT x)` etc.
     pub distinct: bool,
+    /// Optional `FILTER (WHERE ...)` predicate evaluated before `arg` (short-circuit).
+    #[serde(default)]
+    pub filter: Option<Expr>,
 }
 
 /// Supported deterministic aggregate functions.
@@ -25,6 +28,8 @@ pub enum AggFunc {
     Min,
     Max,
     Avg,
+    BoolOr,
+    BoolAnd,
 }
 
 /// Pure, immutable scalar expression tree.
@@ -69,6 +74,15 @@ pub enum ScalarFunc {
     Substring,
     DateTrunc,
     Extract,
+    Round,
+    Abs,
+    NullIf,
+    Btrim,
+    Ltrim,
+    Rtrim,
+    Greatest,
+    Least,
+    ConcatWs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

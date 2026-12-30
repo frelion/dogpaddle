@@ -78,6 +78,21 @@ pub(super) fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Exp
         }
         ("date_trunc", &[25, 1114]) => ScalarFunc::DateTrunc,
         ("extract", &[25, 1082 | 1114]) => ScalarFunc::Extract,
+        ("round", &[1700]) | ("round", &[1700, 23]) => ScalarFunc::Round,
+        ("abs", &[21 | 23 | 20 | 1700]) => ScalarFunc::Abs,
+        ("btrim", &[t]) if is_text_oid(t) => ScalarFunc::Btrim,
+        ("btrim", &[t, t2]) if is_text_oid(t) && is_text_oid(t2) => ScalarFunc::Btrim,
+        ("ltrim", &[t]) if is_text_oid(t) => ScalarFunc::Ltrim,
+        ("ltrim", &[t, t2]) if is_text_oid(t) && is_text_oid(t2) => ScalarFunc::Ltrim,
+        ("rtrim", &[t]) if is_text_oid(t) => ScalarFunc::Rtrim,
+        ("rtrim", &[t, t2]) if is_text_oid(t) && is_text_oid(t2) => ScalarFunc::Rtrim,
+        ("concat_ws", tys)
+            if tys.len() >= 2
+                && is_text_oid(tys[0])
+                && tys[1..].iter().all(|&oid| is_deterministic_concat_ws_oid(oid)) =>
+        {
+            ScalarFunc::ConcatWs
+        }
         _ => {
             return Err(format!(
                 "function '{}' is not supported in streaming tables",
@@ -86,6 +101,54 @@ pub(super) fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Exp
         }
     };
     Ok(Expr::Func { func, args })
+}
+
+fn is_deterministic_concat_ws_oid(oid: u32) -> bool {
+    matches!(oid, 16 | 20 | 21 | 23 | 25 | 705 | 1042 | 1043 | 1700 | 2950)
+}
+
+pub(super) fn lower_minmax(
+    is_greatest: bool,
+    result_type_oid: u32,
+    input_collation_is_c: bool,
+    args: Vec<Expr>,
+) -> Result<Expr, String> {
+    let label = if is_greatest { "GREATEST()" } else { "LEAST()" };
+    pg_oid_to_type(result_type_oid)?;
+    if is_text_oid(result_type_oid) {
+        require_c_collation(label, input_collation_is_c)?;
+    }
+    if args.is_empty() {
+        return Err(format!("{label} requires at least 1 argument"));
+    }
+    Ok(Expr::Func {
+        func: if is_greatest {
+            ScalarFunc::Greatest
+        } else {
+            ScalarFunc::Least
+        },
+        args,
+    })
+}
+
+pub(super) fn lower_bool_test(
+    kind: crate::kernel::pg_ast::PgBoolTest,
+    arg: Expr,
+) -> Result<Expr, String> {
+    use crate::kernel::pg_ast::PgBoolTest;
+    let op = match kind {
+        PgBoolTest::IsTrue => UnaryOp::IsTrue,
+        PgBoolTest::IsNotTrue => UnaryOp::IsNotTrue,
+        PgBoolTest::IsFalse => UnaryOp::IsFalse,
+        PgBoolTest::IsNotFalse => UnaryOp::IsNotFalse,
+        PgBoolTest::IsUnknown => UnaryOp::IsNull,
+        PgBoolTest::IsNotUnknown => UnaryOp::IsNotNull,
+        PgBoolTest::Unsupported => return Err("unsupported BoolTestType".to_string()),
+    };
+    Ok(Expr::Unary {
+        op,
+        expr: Box::new(arg),
+    })
 }
 
 pub(super) fn lower_scalar_array_op(
@@ -100,6 +163,7 @@ pub(super) fn lower_scalar_array_op(
     let op_info = PgOpInfo {
         name: op_name.to_string(),
         is_distinct: false,
+        is_nullif: false,
         volatile,
         returns_set: false,
         result_type_oid: 16,
@@ -147,6 +211,15 @@ pub(super) fn build_bool_expr(op: PgBoolOp, mut args: Vec<Expr>) -> Result<Expr,
 }
 
 pub(super) fn build_op_expr(op: &PgOpInfo, mut args: Vec<Expr>) -> Result<Expr, String> {
+    if op.is_nullif {
+        if op.name != "=" || args.len() != 2 {
+            return Err(format!("unexpected NullIfExpr operator '{}'", op.name));
+        }
+        return Ok(Expr::Func {
+            func: ScalarFunc::NullIf,
+            args,
+        });
+    }
     if op.is_distinct {
         if op.name != "=" || args.len() != 2 {
             return Err(format!("unexpected DistinctExpr operator '{}'", op.name));
