@@ -226,7 +226,6 @@ mod tests {
         LogicalPlan {
             sources: vec![SourceTableSpec {
                 source_id: 0,
-                relid: 1,
                 schema: "public".into(),
                 table: "items".into(),
                 columns: vec![

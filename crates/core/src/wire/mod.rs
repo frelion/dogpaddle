@@ -8,7 +8,7 @@ pub use journal::{
     CHUNK_MAGIC, Crc32Hasher, FRAME_MAGIC, JOURNAL_VERSION, JournalFrame, JournalTxChunk,
     JournalTxRecord, JournalWireError, SEGMENT_MAGIC, SegmentHeader, crc32,
 };
-pub use mapper::{DecodedPlanDml, MappedSourceRelation, decode_plan_dml};
+pub use mapper::{DecodedPlanDml, MappedSourceRelation, RelationCache, decode_plan_dml};
 pub use pgoutput::{
     OldTupleKind, PgOutputError, PgOutputHeader, PgOutputMessage, RelationColumn, RelationMsg,
     TupleField, decode_pgoutput, peek_pgoutput_header,

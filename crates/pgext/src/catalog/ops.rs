@@ -99,13 +99,14 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
 
         for src in &plan.sources {
             client.update(
-                "INSERT INTO dogpaddle.view_sources (view_id, source_relid)
-                 VALUES ($1, $2::oid)
+                "INSERT INTO dogpaddle.view_sources (view_id, source_schema, source_table)
+                 VALUES ($1, $2, $3)
                  ON CONFLICT DO NOTHING",
                 None,
                 &[
                     DatumWithOid::from(id),
-                    DatumWithOid::from(pg_sys::Oid::from(src.relid)),
+                    DatumWithOid::from(src.schema.as_str()),
+                    DatumWithOid::from(src.table.as_str()),
                 ],
             )?;
         }
@@ -154,6 +155,74 @@ pub fn request_refresh_view(view_name_raw: &str) -> Result<bool, String> {
         Ok::<_, spi::Error>(!rows.is_empty())
     })
     .map_err(|e| format!("failed to request refresh for streaming table '{view_name}': {e}"))
+}
+
+pub fn request_pause_view(view_name_raw: &str) -> Result<bool, String> {
+    let view_name = normalize_view_lookup(view_name_raw)?;
+    Spi::connect_mut(|client| {
+        let rows = client.update(
+            "UPDATE dogpaddle.views
+             SET status = $1, updated_at = now()
+             WHERE view_name = $2
+               AND status IN ('active', 'initializing', 'resyncing', 'refresh_requested')",
+            None,
+            &[
+                DatumWithOid::from(ViewStatus::Paused.as_str()),
+                DatumWithOid::from(view_name.as_str()),
+            ],
+        )?;
+        Ok::<_, spi::Error>(!rows.is_empty())
+    })
+    .map_err(|e| format!("failed to pause streaming table '{view_name}': {e}"))
+}
+
+pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
+    let view_name = normalize_view_lookup(view_name_raw)?;
+    Spi::connect_mut(|client| {
+        let rows = client.update(
+            "UPDATE dogpaddle.views
+             SET status = CASE
+                     WHEN checkpoint_lsn IS NOT NULL
+                      AND checkpoint_uuid IS NOT NULL
+                      AND applied_lsn IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_replication_slots
+                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                      )
+                     THEN 'active'
+                     ELSE 'resyncing'
+                 END,
+                 checkpoint_lsn = CASE
+                     WHEN checkpoint_lsn IS NOT NULL
+                      AND checkpoint_uuid IS NOT NULL
+                      AND applied_lsn IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_replication_slots
+                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                      )
+                     THEN checkpoint_lsn
+                     ELSE NULL
+                 END,
+                 checkpoint_uuid = CASE
+                     WHEN checkpoint_lsn IS NOT NULL
+                      AND checkpoint_uuid IS NOT NULL
+                      AND applied_lsn IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_replication_slots
+                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                      )
+                     THEN checkpoint_uuid
+                     ELSE NULL
+                 END,
+                 last_error = NULL,
+                 updated_at = now()
+             WHERE view_name = $1 AND status = 'paused'",
+            None,
+            &[DatumWithOid::from(view_name.as_str())],
+        )?;
+        Ok::<_, spi::Error>(!rows.is_empty())
+    })
+    .map_err(|e| format!("failed to resume streaming table '{view_name}': {e}"))
 }
 
 struct ViewSyncState {
@@ -208,7 +277,10 @@ fn evaluate_sync_state(
     else {
         return Err(format!("streaming table '{view_name}' not found"));
     };
-    if matches!(status.as_str(), "error" | "invalid" | "dropping") {
+    if matches!(
+        status.as_str(),
+        "error" | "invalid" | "dropping" | "paused"
+    ) {
         let detail = last_error.unwrap_or_default();
         if detail.is_empty() {
             return Err(format!(
@@ -325,7 +397,11 @@ fn check_source_ddl_compatible(def_json_str: &str, relid: u32) -> Result<bool, S
     let plan: LogicalPlan = serde_json::from_str(def_json_str).map_err(|e| e.to_string())?;
     let meta = crate::frontend::load_relation_meta(relid)?;
     let raw_cols = crate::frontend::load_raw_table_columns(relid)?;
-    let matching: Vec<_> = plan.sources.iter().filter(|s| s.relid == relid).collect();
+    let matching: Vec<_> = plan
+        .sources
+        .iter()
+        .filter(|s| s.schema == meta.schema && s.table == meta.table)
+        .collect();
     if matching.is_empty() {
         return Ok(false);
     }

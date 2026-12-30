@@ -373,6 +373,138 @@ def test_primary_standby_ha_failover(c: PgCluster, sales_id: int) -> None:
     print("  -> PASS (standby stood down in recovery; post-promote slot/resync/DML 0 diffs)")
 
 
+def test_pause_resume_lifecycle(c: PgCluster) -> None:
+    print("[8/9] Pause/resume lifecycle (partial warm resume + all-paused cold resync)...")
+    c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "128"})
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    resync_before = int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'"))
+
+    # Partial pause: cust_tier_cnt paused while sales_summary stays active.
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "f"
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'") == "paused"
+    assert c.sql("SELECT phase FROM dogpaddle.view_status WHERE view_name = 'cust_tier_cnt'") == "paused"
+    assert int(c.sql("SELECT paused_views FROM dogpaddle.status()")) == 1
+    err_p = c.sql("SELECT dogpaddle.wait_for_sync('cust_tier_cnt', 2000)", expect_error=True)
+    assert "paused" in err_p, err_p
+
+    c.sql("INSERT INTO public.customers VALUES (801, 'paused_tier', 'bio');")
+    c.sql("INSERT INTO public.orders VALUES (801, 801, 'paid', 'books', 12.500000, 'p801');")
+    c.catchup("sales_summary")
+    c.assert_equal("sales_summary", SALES_SQL, "t8-partial-pause-sales")
+    assert int(c.sql("SELECT count(*) FROM public.cust_tier_cnt WHERE tier = 'paused_tier'")) == 0
+
+    assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
+    c.catchup("cust_tier_cnt")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t8-partial-resume-tier")
+    resync_after = int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'"))
+    assert resync_after == resync_before, f"expected warm resume without resync: {resync_before} -> {resync_after}"
+
+    # All-views-paused: shared slot drops cleanly; resume must cold-resync with 0 diffs.
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('sales_summary')") == "t"
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 0,
+        timeout=15.0,
+        err_msg="shared slot was not dropped when all views paused",
+    )
+    c.sql("INSERT INTO public.customers VALUES (802, 'gap_tier', 'bio2');")
+    c.sql("INSERT INTO public.orders VALUES (802, 802, 'paid', 'music', 44.000000, 'p802');")
+    c.sql("UPDATE public.orders SET amount = 19.500000 WHERE id = 801;")
+    c.sql("DELETE FROM public.orders WHERE id = 801;")
+
+    assert c.sql("SELECT dogpaddle.resume_streaming_table('sales_summary')") == "t"
+    assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE status = 'active'")) == 2,
+        timeout=30.0,
+        err_msg="paused views did not cold-resync after resume",
+    )
+    c.catchup(["sales_summary", "cust_tier_cnt"])
+    c.assert_equal("sales_summary", SALES_SQL, "t8-all-resume-sales")
+    c.assert_equal("cust_tier_cnt", TIER_SQL, "t8-all-resume-tier")
+    print("  -> PASS (partial warm resume + all-paused slot drop & gap-free cold resync)")
+
+
+def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
+    from harness import DBNAME, PG_BIN, run
+
+    print("[9/9] Real pg_dump / psql restore into fresh cluster with shifted OIDs...")
+    bag_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.bag_dump GROUP BY k"
+    c.sql(
+        "CREATE TABLE public.bag_dump (k TEXT, v INT);"
+        "ALTER TABLE public.bag_dump REPLICA IDENTITY FULL;"
+        "INSERT INTO public.bag_dump VALUES ('x', 10), ('x', 20), ('y', 5);"
+    )
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_bag_dump', $q${bag_sql}$q$)")
+    c.wait_active("st_bag_dump")
+    c.catchup(["sales_summary", "cust_tier_cnt", "st_bag_dump"])
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
+
+    tbls = ("public.customers", "public.orders", "public.bag_dump")
+    src_oids = {t: c.sql(f"SELECT '{t}'::regclass::oid") for t in tbls}
+    dump_path = c.tmp / "dogpaddle_dump.sql"
+    run([str(PG_BIN / "pg_dump"), "-h", c.sock, "-p", str(c.port), "-d", DBNAME, "-f", str(dump_path)])
+
+    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\n"
+    try:
+        with PgCluster("dogpaddle-restore-", PORT + 20, conf, init_overrides=BASE_OVERRIDES) as dst:
+            dst.sql("".join(f"CREATE TABLE public._oid_shift_{i} (id INT);" for i in range(10)))
+            run([
+                str(PG_BIN / "psql"), "-h", dst.sock, "-p", str(dst.port), "-d", DBNAME,
+                "-X", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", str(dump_path),
+            ])
+            for t in tbls:
+                dst_oid = dst.sql(f"SELECT '{t}'::regclass::oid")
+                assert dst_oid != src_oids[t], f"OID did not shift for {t}: {dst_oid}"
+            cols = dst.sql(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'dogpaddle' AND table_name = 'view_sources' ORDER BY column_name"
+            ).splitlines()
+            assert cols == ["source_schema", "source_table", "view_id"], cols
+
+            dst.wait_until(
+                lambda: int(dst.sql(
+                    "SELECT count(*) FROM dogpaddle.views "
+                    "WHERE view_name IN ('sales_summary', 'st_bag_dump') AND status = 'active'"
+                )) == 2,
+                timeout=30.0,
+                err_msg="restored active views did not auto-resync",
+            )
+            assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'") == "paused"
+
+            dst.sql(
+                "INSERT INTO public.customers VALUES (950, 'restored', 'r');"
+                "INSERT INTO public.orders VALUES (950, 950, 'paid', 'dump', 55.250000, 'r');"
+                "INSERT INTO public.bag_dump VALUES ('z', 7), ('x', 3);"
+                "DELETE FROM public.bag_dump WHERE k = 'y' AND v = 5;"
+            )
+            dst.catchup(["sales_summary", "st_bag_dump"])
+            dst.assert_equal("sales_summary", SALES_SQL, "t9-restore-sales")
+            dst.assert_equal("st_bag_dump", bag_sql, "t9-restore-bag")
+
+            assert dst.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
+            dst.wait_active("cust_tier_cnt")
+            dst.catchup("cust_tier_cnt")
+            dst.assert_equal("cust_tier_cnt", TIER_SQL, "t9-restore-tier")
+
+            dst.sql("ALTER TABLE public.bag_dump ADD COLUMN extra INT;")
+            assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_dump'") == "active"
+            dst.sql("ALTER TABLE public.bag_dump ALTER COLUMN v TYPE TEXT;")
+            assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_dump'") == "invalid"
+    finally:
+        c.sql("SELECT dogpaddle.drop_streaming_table('st_bag_dump');")
+        c.wait_until(
+            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'st_bag_dump'")) == 0,
+            err_msg="st_bag_dump drop timed out",
+        )
+        c.sql("DROP TABLE IF EXISTS public.bag_dump;")
+        assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
+        c.wait_active("cust_tier_cnt")
+        c.catchup(["sales_summary", "cust_tier_cnt"])
+    print("  -> PASS (shifted OIDs, active auto-resync, paused preserved, bag DML + DDL fuse)")
+
+
 def main() -> None:
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\n"
     with PgCluster("dogpaddle-resilience-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
@@ -382,6 +514,8 @@ def main() -> None:
         test_missing_checkpoint_dir_self_heal(c, sales_id)
         test_rolling_journal_trim_and_shard_resync(c, tier_id % POOL_SIZE)
         test_wal_slot_lag_circuit_breaker(c)
+        test_pause_resume_lifecycle(c)
+        test_pg_dump_restore_new_oids(c)
         test_primary_standby_ha_failover(c, sales_id)
     print("\nALL E2E RESILIENCE TESTS PASSED!")
 

@@ -470,3 +470,88 @@ fn manual_refresh_resets_resync_backoff_immediately() {
     assert!(workers.bootstraps.contains(&1));
 }
 
+#[test]
+fn partial_pause_unpins_gc_and_preserves_state() {
+    let cat = FakeCatalog {
+        entries: vec![
+            entry(1, ViewStatus::Active, Some(Lsn(500)), &["orders"]),
+            entry(2, ViewStatus::Paused, Some(Lsn(100)), &["orders"]),
+        ],
+        shared_slot_exists: Some(Lsn(500)),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers {
+        decoder: true,
+        pools: HashSet::from([0, 1]),
+        bootstraps: HashSet::from([2]),
+    };
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+
+    let mut deps = SupervisorDeps {
+        catalog: &cat,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: None,
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
+
+    assert!(workers.decoder);
+    assert!(!workers.bootstraps.contains(&2));
+    assert!(store.removed.borrow().is_empty());
+    assert_eq!(journal.gc_calls.borrow().as_slice(), &[(Some(Lsn(500)), 64 * 1024 * 1024)]);
+}
+
+#[test]
+fn all_paused_drops_slot_clears_journal_and_invalidates_paused_state() {
+    let cat = FakeCatalog {
+        entries: vec![entry(2, ViewStatus::Paused, Some(Lsn(100)), &["orders"])],
+        shared_slot_exists: Some(Lsn(100)),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers {
+        decoder: true,
+        pools: HashSet::from([0, 1]),
+        bootstraps: HashSet::from([2]),
+    };
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+
+    let mut deps = SupervisorDeps {
+        catalog: &cat,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: None,
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
+
+    assert!(!workers.decoder);
+    assert!(workers.pools.is_empty());
+    assert!(workers.bootstraps.is_empty());
+    assert_eq!(slots.dropped.borrow().as_slice(), &[SHARED_SLOT_NAME]);
+    assert!(pubs.dropped.borrow().is_empty());
+    assert!(*journal.removed_all.borrow());
+    assert_eq!(store.removed.borrow().as_slice(), &[2]);
+}
+
+

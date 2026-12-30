@@ -34,7 +34,6 @@ fn sample_view(
         plan: LogicalPlan {
             sources: vec![SourceTableSpec {
                 source_id: 0,
-                relid,
                 schema: "public".to_string(),
                 table: format!("t_{relid}"),
                 columns: vec![ColumnSpec {
@@ -410,7 +409,10 @@ fn pool_worker_mounts_multiple_views_microbatches_and_isolates_faults() {
     let v4 = sample_view(4, REL_B, ViewStatus::Active, Some(Lsn(100)), Some(Lsn(100)), Some(Uuid::from_u128(4)));
 
     let r1 = Rc::new(RefCell::new(VecDeque::from([JournalRead::Batch {
-        relations: vec![pgoutput_relation(REL_A, "id")],
+        relations: vec![
+            pgoutput_relation(REL_A, "id"),
+            pgoutput_relation(REL_UNRELATED, "id"),
+        ],
         txs: vec![
             JournalTxRecord {
                 commit_lsn: Lsn(150),
@@ -650,7 +652,10 @@ fn pool_worker_streams_tx_chunks_into_engine_and_commits_once() {
     );
     let stream = VecDeque::from([
         JournalRead::TxChunk {
-            relations: vec![pgoutput_relation(REL_A, "id")],
+            relations: vec![
+                pgoutput_relation(REL_A, "id"),
+                pgoutput_relation(REL_UNRELATED, "id"),
+            ],
             commit_lsn: Lsn(500),
             chunk: JournalTxChunk {
                 rel_ids: vec![REL_A],
@@ -918,8 +923,7 @@ fn make_mounted_view(
         watermark: LsnWatermark::from_persisted(Lsn(cp), Lsn(applied)).unwrap(),
         cursor_lsn: Lsn(applied),
         mounted_cp_uuid: Uuid::from_u128(view_id as u128),
-        view_rel_ids: HashSet::from([REL_A]),
-        relations: HashMap::new(),
+        relations: RelationCache::default(),
         tx_since_checkpoint: 0,
         last_checkpoint_at: Instant::now(),
         pending_empty_lsn: None,
@@ -1029,4 +1033,77 @@ fn memory_guard_hard_circuit_breaks_heaviest_view_at_120_pct() {
     assert!(mounted.contains_key(&2));
     assert_eq!(trace.borrow().statuses, vec![(1, ViewStatus::Error)]);
 }
+
+#[test]
+fn pool_worker_binds_shifted_runtime_oid_and_detects_truncate() {
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let v1 = sample_view(
+        1,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(100)),
+        Some(Lsn(100)),
+        Some(Uuid::from_u128(1)),
+    );
+    let shifted_oid: u32 = 77777;
+    let mut shifted_rel = vec![b'R'];
+    shifted_rel.extend_from_slice(&shifted_oid.to_be_bytes());
+    shifted_rel.extend_from_slice(b"public\0");
+    shifted_rel.extend_from_slice(format!("t_{REL_A}\0").as_bytes());
+    shifted_rel.push(b'd');
+    shifted_rel.extend_from_slice(&1u16.to_be_bytes());
+    shifted_rel.push(0x01);
+    shifted_rel.extend_from_slice(b"id\0");
+    shifted_rel.extend_from_slice(&20u32.to_be_bytes());
+    shifted_rel.extend_from_slice(&(-1i32).to_be_bytes());
+
+    let stream = Rc::new(RefCell::new(VecDeque::from([
+        JournalRead::Batch {
+            relations: vec![shifted_rel],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(150),
+                rel_ids: vec![shifted_oid],
+                payloads: vec![pgoutput_insert(shifted_oid, "42")],
+            }],
+        },
+        JournalRead::Batch {
+            relations: vec![],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(200),
+                rel_ids: vec![shifted_oid],
+                payloads: vec![pgoutput_truncate(shifted_oid)],
+            }],
+        },
+    ])));
+    let deps = PoolWorkerDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: Rc::new(RefCell::new(2)),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::from([stream])),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![v1]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &FakeObserver {
+            trace: trace.clone(),
+            cfg: default_cfg(10),
+            shutdown: Cell::new(false),
+        },
+    };
+    run_pool_worker(0, 1, &deps).unwrap();
+    let t = trace.borrow();
+    assert_eq!(t.sink_deltas, vec![(1, Lsn(150), 1)]);
+    assert_eq!(t.resyncs, vec![1]);
+}
+
 

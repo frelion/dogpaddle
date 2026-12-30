@@ -68,6 +68,81 @@ class _PsqlSession:
             lines.append(stripped)
 
 
+def bench_oltp_write_overhead(c: PgCluster) -> None:
+    print("[bench 0] OLTP write-latency baseline (300 single-row INSERT/UPDATE/DELETE txns)")
+    txns = 300
+
+    def measure(label: str, insert_fn, update_fn, delete_fn, base_p50: float | None = None) -> float:
+        times: list[float] = []
+        with _PsqlSession(c) as sess:
+            for fn in (insert_fn, update_fn, delete_fn):
+                for i in range(1, txns + 1):
+                    t0 = time.monotonic()
+                    sess.query(fn(i))
+                    times.append((time.monotonic() - t0) * 1000.0)
+        times.sort()
+        total_s = sum(times) / 1000.0
+        tps = len(times) / total_s if total_s > 0 else 0.0
+        p50 = times[len(times) // 2]
+        p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
+        p99 = times[min(len(times) - 1, int(len(times) * 0.99))]
+        delta = "" if base_p50 is None else f" (p50 {p50 - base_p50:+.3f}ms, {(p50 / base_p50 - 1) * 100:+.1f}%)"
+        print(f"  -> {label}: {tps:.0f} TPS | p50={p50:.3f}ms p95={p95:.3f}ms p99={p99:.3f}ms{delta}")
+        return p50
+
+    c.sql(
+        "CREATE TABLE public.oltp_pk (id BIGINT PRIMARY KEY, grp INT NOT NULL, val BIGINT NOT NULL);"
+        "CREATE TABLE public.oltp_bag (k INT NOT NULL, g INT NOT NULL, val INT NOT NULL, pad TEXT NOT NULL);"
+        "ALTER TABLE public.oltp_bag REPLICA IDENTITY FULL;"
+    )
+    pk_ins = lambda i: f"INSERT INTO public.oltp_pk VALUES ({i}, {i % 10}, {i})"
+    pk_upd = lambda i: f"UPDATE public.oltp_pk SET val = val + 1 WHERE id = {i}"
+    pk_del = lambda i: f"DELETE FROM public.oltp_pk WHERE id = {i}"
+    pad = "x" * 2048
+    bag_ins = lambda i: f"INSERT INTO public.oltp_bag VALUES ({i}, {i % 10}, {i}, '{pad}')"
+    bag_upd = lambda i: f"UPDATE public.oltp_bag SET val = val + 1 WHERE k = {i}"
+    bag_del = lambda i: f"DELETE FROM public.oltp_bag WHERE k = {i}"
+
+    base_p50 = measure("0 views (bare PG)", pk_ins, pk_upd, pk_del)
+
+    pk_q = "SELECT grp, COUNT(*) AS n, SUM(val) AS s FROM public.oltp_pk GROUP BY grp"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_v0', $q${pk_q}$q$)")
+    c.wait_active("oltp_v0")
+    measure("1 active view (PK)", pk_ins, pk_upd, pk_del, base_p50)
+    c.catchup("oltp_v0")
+    c.assert_equal("public.oltp_v0", pk_q, "oltp-1-pk")
+
+    for k in range(1, 10):
+        c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_v{k}', $q${pk_q}$q$)")
+    for k in range(1, 10):
+        c.wait_active(f"oltp_v{k}")
+    measure("10 active views (hot PK)", pk_ins, pk_upd, pk_del, base_p50)
+    c.catchup([f"oltp_v{k}" for k in range(10)])
+    for k in range(10):
+        c.assert_equal(f"public.oltp_v{k}", pk_q, f"oltp-10-pk-{k}")
+
+    for k in range(10):
+        c.sql(f"SELECT dogpaddle.drop_streaming_table('oltp_v{k}')")
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0,
+        err_msg="oltp PK views did not drop",
+    )
+
+    bag_q = "SELECT g, COUNT(*) AS n, SUM(val) AS s FROM public.oltp_bag GROUP BY g"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_bag_v', $q${bag_q}$q$)")
+    c.wait_active("oltp_bag_v")
+    measure("1 active view (RI FULL 2KB)", bag_ins, bag_upd, bag_del, base_p50)
+    c.catchup("oltp_bag_v")
+    c.assert_equal("public.oltp_bag_v", bag_q, "oltp-bag-2kb")
+
+    c.sql("SELECT dogpaddle.drop_streaming_table('oltp_bag_v')")
+    c.wait_until(
+        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0,
+        err_msg="oltp_bag_v did not drop",
+    )
+    c.sql("DROP TABLE public.oltp_pk, public.oltp_bag;")
+
+
 def bench_bootstrap_and_fanout(c: PgCluster) -> None:
     print("[bench 1] 100k-row streaming cold-start join bootstrap + 10k fan-out UPDATE")
     c.sql(
@@ -283,6 +358,7 @@ def main() -> None:
         "dogpaddle.checkpoint_interval_tx = 500\n"
     )
     with PgCluster("dogpaddle-bench-", PORT, conf) as c:
+        bench_oltp_write_overhead(c)
         bench_bootstrap_and_fanout(c)
         bench_incremental_vs_refresh(c)
         bench_upsert_coalescing(c)

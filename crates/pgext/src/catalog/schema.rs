@@ -30,13 +30,14 @@ CREATE TABLE IF NOT EXISTS dogpaddle.views (
 );
 
 CREATE TABLE IF NOT EXISTS dogpaddle.view_sources (
-    view_id      BIGINT NOT NULL REFERENCES dogpaddle.views(view_id) ON DELETE CASCADE,
-    source_relid OID NOT NULL,
-    PRIMARY KEY (view_id, source_relid)
+    view_id       BIGINT NOT NULL REFERENCES dogpaddle.views(view_id) ON DELETE CASCADE,
+    source_schema TEXT NOT NULL,
+    source_table  TEXT NOT NULL,
+    PRIMARY KEY (view_id, source_schema, source_table)
 );
 
-CREATE INDEX IF NOT EXISTS idx_dogpaddle_view_sources_relid
-    ON dogpaddle.view_sources (source_relid);
+CREATE INDEX IF NOT EXISTS idx_dogpaddle_view_sources_name
+    ON dogpaddle.view_sources (source_schema, source_table);
 
 CREATE OR REPLACE FUNCTION dogpaddle._block_direct_dml()
 RETURNS trigger
@@ -66,6 +67,27 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION dogpaddle._sanitize_restored_view()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, dogpaddle
+AS $$
+BEGIN
+    NEW.applied_lsn := NULL;
+    NEW.checkpoint_lsn := NULL;
+    NEW.checkpoint_uuid := NULL;
+    IF NEW.status = 'active' THEN
+        NEW.status := 'resyncing';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS dogpaddle_sanitize_restore ON dogpaddle.views;
+CREATE TRIGGER dogpaddle_sanitize_restore
+    BEFORE INSERT ON dogpaddle.views
+    FOR EACH ROW EXECUTE FUNCTION dogpaddle._sanitize_restored_view();
+
 "#,
     name = "dogpaddle_catalog_schema",
     bootstrap
@@ -85,10 +107,11 @@ BEGIN
     IF to_regclass('dogpaddle.views') IS NULL THEN
         RETURN;
     END IF;
-    FOR obj IN SELECT objid, object_identity
+    FOR obj IN SELECT objid, object_type, object_identity, address_names
                FROM pg_event_trigger_dropped_objects()
                WHERE objid IS NOT NULL
                  AND object_type IN ('table', 'table column')
+                 AND array_length(address_names, 1) >= 2
     LOOP
         UPDATE dogpaddle.views v
         SET status = 'invalid',
@@ -96,9 +119,13 @@ BEGIN
             updated_at = now()
         FROM dogpaddle.view_sources s
         WHERE v.view_id = s.view_id
-          AND s.source_relid = obj.objid
+          AND s.source_schema = obj.address_names[1]
+          AND s.source_table = obj.address_names[2]
           AND v.status NOT IN ('dropping', 'invalid')
-          AND NOT dogpaddle._source_ddl_compatible(v.definition_json, obj.objid);
+          AND (
+              obj.object_type = 'table'
+              OR NOT dogpaddle._source_ddl_compatible(v.definition_json, obj.objid)
+          );
     END LOOP;
 END;
 $$;
@@ -129,18 +156,33 @@ BEGIN
             last_error = 'source table modified by breaking DDL (' || cmd.command_tag || ' on ' || COALESCE(cmd.object_identity, cmd.objid::text) || ')',
             updated_at = now()
         FROM dogpaddle.view_sources s
+        JOIN pg_catalog.pg_namespace n ON n.nspname = s.source_schema
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.source_table
         WHERE v.view_id = s.view_id
-          AND s.source_relid = cmd.objid
+          AND c.oid = cmd.objid
           AND v.status NOT IN ('dropping', 'invalid')
           AND NOT dogpaddle._source_ddl_compatible(v.definition_json, cmd.objid);
     END LOOP;
+    UPDATE dogpaddle.views v
+    SET status = 'invalid',
+        last_error = 'source table missing or renamed (' || quote_ident(s.source_schema) || '.' || quote_ident(s.source_table) || ')',
+        updated_at = now()
+    FROM dogpaddle.view_sources s
+    WHERE v.view_id = s.view_id
+      AND v.status NOT IN ('dropping', 'invalid')
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_namespace n
+          JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
+          WHERE n.nspname = s.source_schema AND c.relname = s.source_table
+      );
 END;
 $$;
 
 DROP EVENT TRIGGER IF EXISTS dogpaddle_ddl_end_trigger;
 CREATE EVENT TRIGGER dogpaddle_ddl_end_trigger
     ON ddl_command_end
-    WHEN TAG IN ('ALTER TABLE')
+    WHEN TAG IN ('ALTER TABLE', 'ALTER SCHEMA')
     EXECUTE FUNCTION dogpaddle._on_ddl_command_end();
 
 CREATE OR REPLACE VIEW dogpaddle.view_status AS
@@ -198,10 +240,10 @@ SELECT
     v.write_mode,
     v.query_sql,
     ARRAY(
-        SELECT s.source_relid::regclass::text
+        SELECT quote_ident(s.source_schema) || '.' || quote_ident(s.source_table)
         FROM dogpaddle.view_sources s
         WHERE s.view_id = v.view_id
-        ORDER BY s.source_relid
+        ORDER BY s.source_schema, s.source_table
     ) AS source_tables,
     v.last_applied_at,
     v.last_checkpoint_at,
@@ -211,8 +253,13 @@ SELECT
 FROM dogpaddle.views v
 LEFT JOIN dogpaddle._bootstrap_progress() bp ON bp.view_id = v.view_id;
 
+SELECT pg_catalog.pg_extension_config_dump('dogpaddle.views', '');
+SELECT pg_catalog.pg_extension_config_dump('dogpaddle.views_view_id_seq', '');
+SELECT pg_catalog.pg_extension_config_dump('dogpaddle.view_sources', '');
+
 GRANT USAGE ON SCHEMA dogpaddle TO PUBLIC;
 REVOKE ALL ON TABLE dogpaddle.views, dogpaddle.view_sources FROM PUBLIC;
+REVOKE ALL ON SEQUENCE dogpaddle.views_view_id_seq FROM PUBLIC;
 GRANT SELECT ON dogpaddle.view_status TO PUBLIC;
 ALTER FUNCTION dogpaddle.wait_for_sync(text, integer)
     SECURITY DEFINER SET search_path = pg_catalog, dogpaddle;
@@ -221,8 +268,13 @@ REVOKE EXECUTE ON FUNCTION
     dogpaddle.create_streaming_table(text, text),
     dogpaddle.drop_streaming_table(text),
     dogpaddle.refresh_streaming_table(text),
+    dogpaddle.pause_streaming_table(text),
+    dogpaddle.resume_streaming_table(text),
     dogpaddle.status(),
-    dogpaddle._source_ddl_compatible(jsonb, oid)
+    dogpaddle._source_ddl_compatible(jsonb, oid),
+    dogpaddle._on_sql_drop(),
+    dogpaddle._on_ddl_command_end(),
+    dogpaddle._sanitize_restored_view()
 FROM PUBLIC;
 "#,
     name = "dogpaddle_view_status",

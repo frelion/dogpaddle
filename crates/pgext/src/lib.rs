@@ -63,10 +63,22 @@ mod dogpaddle {
     fn create_streaming_table(table_name: &str, query_sql: &str) -> i64 {
         match catalog::create_streaming_table(table_name, query_sql) {
             Ok(id) => {
-                shmem::bump_catalog_epoch();
+                shmem::schedule_catalog_epoch_bump();
                 id
             }
             Err(err) => pgrx::error!("dogpaddle.create_streaming_table failed: {err}"),
+        }
+    }
+
+    fn run_bool_ddl(op: &str, res: Result<bool, String>) -> bool {
+        match res {
+            Ok(found) => {
+                if found {
+                    shmem::schedule_catalog_epoch_bump();
+                }
+                found
+            }
+            Err(err) => pgrx::error!("dogpaddle.{op} failed: {err}"),
         }
     }
 
@@ -75,29 +87,32 @@ mod dogpaddle {
     /// storage directory, and catalog rows).
     #[pg_extern]
     fn drop_streaming_table(table_name: &str) -> bool {
-        match catalog::request_drop_view(table_name) {
-            Ok(found) => {
-                if found {
-                    shmem::bump_catalog_epoch();
-                }
-                found
-            }
-            Err(err) => pgrx::error!("dogpaddle.drop_streaming_table failed: {err}"),
-        }
+        run_bool_ddl("drop_streaming_table", catalog::request_drop_view(table_name))
     }
 
     /// Trigger a full consistent-snapshot resync of a streaming table.
     #[pg_extern]
     fn refresh_streaming_table(table_name: &str) -> bool {
-        match catalog::request_refresh_view(table_name) {
-            Ok(found) => {
-                if found {
-                    shmem::bump_catalog_epoch();
-                }
-                found
-            }
-            Err(err) => pgrx::error!("dogpaddle.refresh_streaming_table failed: {err}"),
-        }
+        run_bool_ddl(
+            "refresh_streaming_table",
+            catalog::request_refresh_view(table_name),
+        )
+    }
+
+    /// Pause incremental maintenance of a streaming table without dropping it.
+    #[pg_extern]
+    fn pause_streaming_table(table_name: &str) -> bool {
+        run_bool_ddl("pause_streaming_table", catalog::request_pause_view(table_name))
+    }
+
+    /// Resume a paused streaming table (warm-resumes when the shared slot is continuous,
+    /// otherwise triggers a consistent cold-start resync).
+    #[pg_extern]
+    fn resume_streaming_table(table_name: &str) -> bool {
+        run_bool_ddl(
+            "resume_streaming_table",
+            catalog::request_resume_view(table_name),
+        )
     }
 
     /// Internal lock-free snapshot of active bootstrap progress slots (used by `dogpaddle.view_status`).
@@ -140,6 +155,7 @@ mod dogpaddle {
     struct StatusSqlSnapshot {
         active: i64,
         initializing: i64,
+        paused: i64,
         error: i64,
         invalid: i64,
         slot_lag: Option<i64>,
@@ -151,12 +167,14 @@ mod dogpaddle {
         Spi::connect(|client| {
             let mut active = 0i64;
             let mut initializing = 0i64;
+            let mut paused = 0i64;
             let mut error = 0i64;
             let mut invalid = 0i64;
             let mut rows = client.select(
                 "SELECT
                     count(*) FILTER (WHERE status = 'active')::bigint,
                     count(*) FILTER (WHERE status IN ('initializing', 'refresh_requested', 'resyncing'))::bigint,
+                    count(*) FILTER (WHERE status = 'paused')::bigint,
                     count(*) FILTER (WHERE status = 'error')::bigint,
                     count(*) FILTER (WHERE status = 'invalid')::bigint
                  FROM dogpaddle.views",
@@ -166,8 +184,9 @@ mod dogpaddle {
             if let Some(row) = rows.next() {
                 active = row.get::<i64>(1)?.unwrap_or(0);
                 initializing = row.get::<i64>(2)?.unwrap_or(0);
-                error = row.get::<i64>(3)?.unwrap_or(0);
-                invalid = row.get::<i64>(4)?.unwrap_or(0);
+                paused = row.get::<i64>(3)?.unwrap_or(0);
+                error = row.get::<i64>(4)?.unwrap_or(0);
+                invalid = row.get::<i64>(5)?.unwrap_or(0);
             }
             let slot_lag = client
                 .select(
@@ -192,6 +211,7 @@ mod dogpaddle {
             Ok(StatusSqlSnapshot {
                 active,
                 initializing,
+                paused,
                 error,
                 invalid,
                 slot_lag,
@@ -219,6 +239,7 @@ mod dogpaddle {
             name!(memory_budget_mb, i32),
             name!(active_views, i64),
             name!(initializing_views, i64),
+            name!(paused_views, i64),
             name!(error_views, i64),
             name!(invalid_views, i64),
             name!(slot_lag_bytes, Option<i64>),
@@ -258,6 +279,7 @@ mod dogpaddle {
             memory_budget_mb,
             snap.active,
             snap.initializing,
+            snap.paused,
             snap.error,
             snap.invalid,
             snap.slot_lag,

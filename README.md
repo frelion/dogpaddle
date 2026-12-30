@@ -47,9 +47,11 @@ SELECT dogpaddle.wait_for_sync('public.sales_summary', 5000);
 SELECT * FROM public.sales_summary;
 
 -- 监控与维护
-SELECT * FROM dogpaddle.status();                                 -- 全局 16 列快照（error_views / invalid_views 告警）
+SELECT * FROM dogpaddle.status();                                 -- 全局 17 列快照（paused_views / error_views / invalid_views）
 SELECT view_name, status, phase, progress_pct, lag_seconds, last_error
 FROM dogpaddle.view_status;                                       -- 单视图 28 列详情
+SELECT dogpaddle.pause_streaming_table('public.sales_summary');   -- 暂停维护（保留目标表，恢复时热续传或自动冷启动）
+SELECT dogpaddle.resume_streaming_table('public.sales_summary');  -- 恢复维护
 SELECT dogpaddle.refresh_streaming_table('public.sales_summary'); -- 手动重同步并重置退避
 SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删除与资源清理
 ```
@@ -101,8 +103,8 @@ flowchart LR
 ```
 
 - **三层正交架构**：`crates/core`（零 PG/DBSP 纯内核）← `crates/engine`（DBSP 编译与隔离运行时）← `crates/pgext`（唯一依赖 `pgrx`/`libpq` 的 PG 18 适配层）。
-- **生产韧性**：共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换（`pg_basebackup` + `promote`）自愈、智能 DDL 熔断（增删未引用列不误伤视图）、Checkpoint 错峰、`vruntime` 公平调度与自适应微批、90%/120% RSS 自保与重同步指数退避（1s..30s，5 次止损）。
-- **实测基准**（4 vCPU · PG 18.7 `--release` · 4 视图）：100 万行冷启动 `11.6–14.6s`，持续高压写入 `~38–39k rows/s`（`Decoder` 仅占 `1.7%` CPU），10 万行单事务尖刺 `~1s` 追平，120s 20 视图并发 + 双 `SIGTERM` 全程 `0 diff`。
+- **生产韧性**：无 OID 可移植目录（`pg_dump`/`pg_restore` 自动清旧 LSN 自愈）、`pause`/`resume`（含提交后唤醒与原子写回守卫）、共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换（`pg_basebackup` + `promote`）自愈、智能 DDL 熔断（增删未引用列不误伤，`RENAME`/`SET SCHEMA` 自动失效）、隐藏超级用户 `dogpaddle.internal_apply` 防越权、90%/120% RSS 自保与重同步指数退避。
+- **实测基准**（4 vCPU · PG 18.7 `--release`）：100 万行冷启动 `11.6–14.6s`，持续高压写入 `~38–39k rows/s`（`Decoder` 占 `1.7%` CPU）；单会话同步写 OLTP 基线（300× `INSERT/UPDATE/DELETE`）：裸 PG `321 TPS / p50 3.01ms` → 1 活跃 PK 视图 `200 TPS / p50 4.72ms (+1.71ms)` → 10 热点 PK 视图 `151 TPS / p50 6.55ms (+3.54ms)`。
 
 ---
 

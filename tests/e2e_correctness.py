@@ -495,15 +495,33 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
         for denied_sql in (
             "SET ROLE dp_app_user; SELECT * FROM dogpaddle.views;",
             "SET ROLE dp_app_user; SELECT * FROM dogpaddle.status();",
+            "SET ROLE dp_app_user; SELECT nextval('dogpaddle.views_view_id_seq');",
             "SET ROLE dp_app_user; SELECT dogpaddle.create_streaming_table('x', 'SELECT 1');",
             "SET ROLE dp_app_user; SELECT dogpaddle.drop_streaming_table('sales_summary');",
             "SET ROLE dp_app_user; SELECT dogpaddle.refresh_streaming_table('sales_summary');",
+            "SET ROLE dp_app_user; SELECT dogpaddle.pause_streaming_table('sales_summary');",
+            "SET ROLE dp_app_user; SELECT dogpaddle.resume_streaming_table('sales_summary');",
         ):
             err = c.sql(denied_sql, expect_error=True)
             assert "permission denied" in err, f"expected permission denied for {denied_sql}: {err}"
 
+        # Even with direct DML/TRUNCATE grants on the target table, non-superuser cannot
+        # bypass the guard triggers via dogpaddle.internal_apply.
+        c.sql("GRANT INSERT, UPDATE, DELETE, TRUNCATE ON public.sales_summary TO dp_app_user;")
+        err_guc = c.sql(
+            "SET ROLE dp_app_user; SET dogpaddle.internal_apply = 'on';", expect_error=True
+        )
+        assert "permission denied" in err_guc, err_guc
+        for blocked_sql in (
+            "SET ROLE dp_app_user; DELETE FROM public.sales_summary;",
+            "SET ROLE dp_app_user; TRUNCATE public.sales_summary;",
+        ):
+            err_blk = c.sql(blocked_sql, expect_error=True)
+            assert "cannot " in err_blk, f"expected guard trigger error for {blocked_sql}: {err_blk}"
+        c.sql("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.sales_summary FROM dp_app_user;")
+
         # Smart DDL fuse: harmless ADD/DROP of unreferenced columns keeps view active;
-        # breaking ALTER TYPE on a referenced column still trips invalid cleanly.
+        # breaking ALTER TYPE, RENAME TO, or SET SCHEMA trips invalid cleanly.
         c.sql("CREATE TABLE public.dp_ns_src (id INT PRIMARY KEY, v INT);")
         c.sql("ALTER TABLE public.dp_ns_src OWNER TO dp_app_user;")
         c.sql(
@@ -531,10 +549,32 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
             err_msg="dp_ns_mv was not dropped",
         )
         c.sql("DROP TABLE public.dp_ns_src;")
+
+        # OID-free RENAME TO and SET SCHEMA must also trip invalid cleanly.
+        c.sql("CREATE SCHEMA dp_alt_ns;")
+        for mv_name, ddl_sql in (
+            ("dp_ren_mv", "ALTER TABLE public.dp_ren_src RENAME TO dp_ren_src_moved;"),
+            ("dp_sch_mv", "ALTER TABLE public.dp_ren_src SET SCHEMA dp_alt_ns;"),
+        ):
+            c.sql("CREATE TABLE public.dp_ren_src (id INT PRIMARY KEY, v INT);")
+            c.sql(
+                f"SELECT dogpaddle.create_streaming_table('{mv_name}', "
+                "'SELECT id, v FROM public.dp_ren_src');"
+            )
+            c.catchup(mv_name)
+            c.sql(ddl_sql)
+            assert c.sql(f"SELECT status FROM dogpaddle.views WHERE view_name = '{mv_name}'") == "invalid"
+            c.sql(f"SELECT dogpaddle.drop_streaming_table('{mv_name}');")
+            c.wait_until(
+                lambda n=mv_name: int(c.sql(f"SELECT count(*) FROM dogpaddle.views WHERE view_name = '{n}'")) == 0,
+                err_msg=f"{mv_name} was not dropped",
+            )
+            c.sql("DROP TABLE IF EXISTS public.dp_ren_src, public.dp_ren_src_moved, dp_alt_ns.dp_ren_src;")
+        c.sql("DROP SCHEMA dp_alt_ns;")
     finally:
         c.sql("REVOKE ALL ON public.sales_summary FROM dp_app_user;")
         c.sql("DROP ROLE IF EXISTS dp_app_user;")
-    print("  -> PASS (guards, smart DDL fuse, refresh, status()/view_status, wait_for_sync, non-superuser RBAC)")
+    print("  -> PASS (guards, smart DDL fuse, RENAME/SET SCHEMA, refresh, status()/view_status, wait_for_sync, non-superuser RBAC)")
 
 
 def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:

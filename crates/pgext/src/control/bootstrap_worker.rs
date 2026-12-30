@@ -24,7 +24,8 @@ fn estimate_source_rows(view_id: i64) -> i64 {
                 .select(
                     "SELECT COALESCE(SUM(GREATEST(c.reltuples, 0))::bigint, 0)
                      FROM dogpaddle.view_sources s
-                     JOIN pg_class c ON c.oid = s.source_relid
+                     JOIN pg_catalog.pg_namespace n ON n.nspname = s.source_schema
+                     JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.source_table
                      WHERE s.view_id = $1",
                     Some(1),
                     &[DatumWithOid::from(view_id)],

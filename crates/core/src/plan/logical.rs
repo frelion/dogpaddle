@@ -147,7 +147,6 @@ pub struct ColumnSpec {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceTableSpec {
     pub source_id: usize,
-    pub relid: u32,
     pub schema: String,
     pub table: String,
     /// Columns projected out of this source table (in the exact order emitted by `Scan`).
@@ -320,7 +319,6 @@ mod tests {
     fn src(id: usize, ncols: usize, pk: Option<Vec<usize>>) -> SourceTableSpec {
         SourceTableSpec {
             source_id: id,
-            relid: (id + 1) as u32,
             schema: "public".into(),
             table: format!("t{id}"),
             columns: (0..ncols).map(|i| col(&format!("c{i}"), PgType::Int8)).collect(),

@@ -142,7 +142,7 @@ impl DeltaSink for SpiDeltaSink {
                          last_checkpoint_at = CASE WHEN $4 IS NOT NULL THEN now() ELSE last_checkpoint_at END,
                          last_error = NULL,
                          updated_at = now()
-                     WHERE view_id = $5 AND status NOT IN ('dropping', 'invalid')",
+                     WHERE view_id = $5 AND status NOT IN ('dropping', 'invalid', 'paused')",
                     None,
                     &[
                         DatumWithOid::from(ViewStatus::Active.as_str()),
@@ -234,7 +234,7 @@ impl DeltaSink for SpiDeltaSink {
                          last_apply_ms = CASE WHEN $2 > 0 THEN $4 ELSE last_apply_ms END,
                          last_applied_at = now(),
                          updated_at = now()
-                     WHERE view_id = $5"
+                     WHERE view_id = $5 AND status = 'active'"
                         .to_string()
                 },
                 || {
@@ -248,7 +248,7 @@ impl DeltaSink for SpiDeltaSink {
                 },
                 &ctx,
             )?;
-            self.exec_cached(
+            let updated = self.exec_cached(
                 client,
                 &PlanCacheKey::UpdateAppliedLsn,
                 &[
@@ -260,6 +260,12 @@ impl DeltaSink for SpiDeltaSink {
                 ],
                 &ctx,
             )?;
+            if updated == 0 {
+                return Err(format!(
+                    "view {} is no longer active; rolling back incremental apply",
+                    view.view_id
+                ));
+            }
             Ok(())
         });
         if res.is_err() {

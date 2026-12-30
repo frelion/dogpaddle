@@ -333,6 +333,13 @@ impl FsJournalReader {
 
 impl JournalReader for FsJournalReader {
     fn read_after(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String> {
+        let trimmed = read_trimmed_lsn(&self.dir);
+        if trimmed > after_lsn {
+            self.reset_cursor();
+            return Ok(JournalRead::Trimmed {
+                earliest_lsn: trimmed,
+            });
+        }
         if max_txs == 0 {
             return Ok(JournalRead::Empty);
         }
@@ -341,14 +348,6 @@ impl JournalReader for FsJournalReader {
         let flushed = Lsn(shmem::journal_flushed_lsn());
         if flushed > Lsn::ZERO && flushed <= after_lsn {
             return Ok(JournalRead::Empty);
-        }
-
-        let trimmed = read_trimmed_lsn(&self.dir);
-        if trimmed > after_lsn {
-            self.reset_cursor();
-            return Ok(JournalRead::Trimmed {
-                earliest_lsn: trimmed,
-            });
         }
 
         if let Some(res) = self.read_active_tail(after_lsn, max_txs)? {

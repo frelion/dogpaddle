@@ -10,7 +10,7 @@
 //! ONLY unmount and transition that single view — sibling views in the same
 //! shard continue processing without interruption.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -19,7 +19,7 @@ use crate::ports::{
     ComputeEngine, ComputeEngineFactory, DeltaSink, EngineLaunchConfig, JournalRead, JournalReader,
     JournalReaderFactory, StateStore, StorageSpec, ViewCatalog, ViewRecord, ViewStatus,
 };
-use crate::wire::MappedSourceRelation;
+use crate::wire::RelationCache;
 
 use super::{Lsn, LsnWatermark};
 
@@ -77,8 +77,7 @@ pub(super) struct MountedView<E: ComputeEngine, R: JournalReader> {
     pub(super) cursor_lsn: Lsn,
     /// Checkpoint UUID used when this instance was warm-mounted.
     pub(super) mounted_cp_uuid: Uuid,
-    pub(super) view_rel_ids: HashSet<u32>,
-    pub(super) relations: HashMap<u32, MappedSourceRelation>,
+    pub(super) relations: RelationCache,
     pub(super) tx_since_checkpoint: u64,
     pub(super) last_checkpoint_at: Instant,
     /// Latest unrelated/empty commit LSN not yet persisted to `dogpaddle.views.applied_lsn`.
@@ -423,7 +422,6 @@ where
         watermark.has_uncheckpointed()
     ));
 
-    let view_rel_ids = view.plan.sources.iter().map(|s| s.relid).collect();
     let last_checkpoint_at = Instant::now()
         .checked_sub(initial_checkpoint_time_offset(
             view.view_id,
@@ -437,8 +435,7 @@ where
         watermark,
         cursor_lsn: checkpoint_lsn,
         mounted_cp_uuid: checkpoint_uuid,
-        view_rel_ids,
-        relations: HashMap::new(),
+        relations: RelationCache::default(),
         tx_since_checkpoint: initial_checkpoint_tx_offset(view.view_id, cfg.checkpoint_interval_tx),
         last_checkpoint_at,
         pending_empty_lsn: None,

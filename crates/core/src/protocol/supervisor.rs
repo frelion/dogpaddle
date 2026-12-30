@@ -311,6 +311,17 @@ where
             backoff.clear(entry.view_id);
             true
         }
+        ViewStatus::Paused => {
+            backoff.clear(entry.view_id);
+            if deps.workers.is_bootstrap_running(entry.view_id) {
+                deps.observer.log(&format!(
+                    "dogpaddle: stopping bootstrap worker for paused streaming table '{}'",
+                    entry.view_name
+                ));
+                deps.workers.terminate_bootstrap(entry.view_id);
+            }
+            true
+        }
         ViewStatus::Invalid | ViewStatus::Error => {
             backoff.clear(entry.view_id);
             if deps.workers.is_bootstrap_running(entry.view_id) {
@@ -331,6 +342,7 @@ where
 
 fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
+    entries: &[crate::ports::ViewScheduleEntry],
     summary: &RunnableSummary,
     remaining_after_drops: usize,
     slot_fuse_tripped: bool,
@@ -349,7 +361,20 @@ fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
             deps.workers.terminate_decoder();
         }
         if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
-            let _ = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME);
+            if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
+                deps.observer.warn(&format!(
+                    "dogpaddle: failed to drop idle shared slot '{SHARED_SLOT_NAME}': {err}"
+                ));
+            }
+            // Dropping the shared slot breaks WAL continuity; clear journal and paused
+            // checkpoints so later resume forces a consistent cold-start resync.
+            if let Err(err) = deps.journal.remove_all() {
+                deps.observer
+                    .warn(&format!("dogpaddle: failed to clear idle journal: {err}"));
+            }
+            for entry in entries.iter().filter(|e| e.status == ViewStatus::Paused) {
+                deps.state_store.remove_dir(entry.view_id);
+            }
         }
         if remaining_after_drops == 0 {
             let _ = deps
@@ -442,7 +467,7 @@ fn reconcile_once_at<C, H, A, P, J, S, O>(
         })
         .count();
 
-    reconcile_idle_or_gc(deps, &summary, remaining_after_drops, slot_fuse_tripped);
+    reconcile_idle_or_gc(deps, &entries, &summary, remaining_after_drops, slot_fuse_tripped);
 }
 
 #[cfg(test)]

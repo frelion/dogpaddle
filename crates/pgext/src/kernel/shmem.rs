@@ -180,6 +180,42 @@ pub fn bump_catalog_epoch() {
     wake_all_pool_workers();
 }
 
+thread_local! {
+    static XACT_CB_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_EPOCH_BUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "C-unwind" fn on_catalog_xact_event(
+    event: pgrx::pg_sys::XactEvent::Type,
+    _arg: *mut std::ffi::c_void,
+) {
+    match event {
+        pgrx::pg_sys::XactEvent::XACT_EVENT_COMMIT
+        | pgrx::pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT => {
+            if PENDING_EPOCH_BUMP.with(|f| f.replace(false)) {
+                bump_catalog_epoch();
+            }
+        }
+        pgrx::pg_sys::XactEvent::XACT_EVENT_ABORT
+        | pgrx::pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
+            PENDING_EPOCH_BUMP.with(|f| f.set(false));
+        }
+        _ => {}
+    }
+}
+
+/// Defer `bump_catalog_epoch()` until the enclosing SQL transaction commits so
+/// background workers never observe a pre-commit catalog snapshot and miss the change.
+pub fn schedule_catalog_epoch_bump() {
+    if !XACT_CB_REGISTERED.with(|f| f.replace(true)) {
+        // SAFETY: Registered once per backend with a static C-unwind callback and null arg.
+        unsafe {
+            pgrx::pg_sys::RegisterXactCallback(Some(on_catalog_xact_event), std::ptr::null_mut());
+        }
+    }
+    PENDING_EPOCH_BUMP.with(|f| f.set(true));
+}
+
 pub fn catalog_epoch() -> u64 {
     CATALOG_EPOCH.get().load(Ordering::SeqCst)
 }

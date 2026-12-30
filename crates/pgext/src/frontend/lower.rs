@@ -90,7 +90,6 @@ impl LowerCtx {
         }
         self.sources.push(SourceTableSpec {
             source_id,
-            relid,
             schema: meta.schema,
             table: meta.table,
             columns,

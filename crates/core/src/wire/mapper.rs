@@ -1,12 +1,53 @@
 //! Pure-Rust mapping from decoded `pgoutput` messages to [`SourceMutation`]s,
 //! including fail-closed schema-drift and replica-identity verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::plan::{LogicalPlan, SourceMutation, SourceTableSpec};
 use crate::types::{PgType, Row, RowPatch, Value};
 
 use super::{OldTupleKind, PgOutputMessage, RelationMsg, TupleField};
+
+/// Per-view cache mapping runtime `pgoutput` relation OIDs to either a bound
+/// [`MappedSourceRelation`] or an ignored unrelated table.
+#[derive(Debug, Default, Clone)]
+pub struct RelationCache {
+    mapped: HashMap<u32, MappedSourceRelation>,
+    ignored: HashSet<u32>,
+}
+
+impl RelationCache {
+    /// Return `false` only when every `rel_id` in the tx is already known unrelated.
+    pub fn is_tx_relevant(&self, rel_ids: &[u32]) -> bool {
+        rel_ids.iter().any(|id| !self.ignored.contains(id))
+    }
+
+    pub fn is_ignored(&self, rel_id: u32) -> bool {
+        self.ignored.contains(&rel_id)
+    }
+
+    pub fn get(&self, rel_id: u32) -> Option<&MappedSourceRelation> {
+        self.mapped.get(&rel_id)
+    }
+
+    pub fn contains_mapped(&self, rel_id: u32) -> bool {
+        self.mapped.contains_key(&rel_id)
+    }
+
+    pub fn register(&mut self, rel: &RelationMsg, plan: &LogicalPlan) -> Result<(), String> {
+        match MappedSourceRelation::from_relation_msg(rel, plan)? {
+            Some(m) => {
+                self.ignored.remove(&rel.rel_id);
+                self.mapped.insert(rel.rel_id, m);
+            }
+            None => {
+                self.mapped.remove(&rel.rel_id);
+                self.ignored.insert(rel.rel_id);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Column index mapping resolved from `pgoutput` `'R'` (`RelationMsg`) for one
 /// physical source table.
@@ -23,7 +64,11 @@ impl MappedSourceRelation {
         rel: &RelationMsg,
         plan: &LogicalPlan,
     ) -> Result<Option<Self>, String> {
-        let Some(src) = plan.sources.iter().find(|s| s.relid == rel.rel_id) else {
+        let Some(src) = plan
+            .sources
+            .iter()
+            .find(|s| s.schema == rel.namespace && s.table == rel.name)
+        else {
             return Ok(None);
         };
         Self::bind_source(rel, src).map(Some)
@@ -194,22 +239,16 @@ fn decode_pk_update(
 /// Translate one decoded `pgoutput` message into [`DecodedPlanDml`].
 pub fn decode_plan_dml(
     msg: PgOutputMessage<'_>,
-    relations: &mut HashMap<u32, MappedSourceRelation>,
+    relations: &mut RelationCache,
     plan: &LogicalPlan,
 ) -> Result<DecodedPlanDml, String> {
     match msg {
-        PgOutputMessage::Relation(rel) => {
-            match MappedSourceRelation::from_relation_msg(&rel, plan) {
-                Ok(Some(mapped)) => {
-                    relations.insert(rel.rel_id, mapped);
-                    Ok(DecodedPlanDml::Ignore)
-                }
-                Ok(None) => Ok(DecodedPlanDml::Ignore),
-                Err(drift) => Ok(DecodedPlanDml::SchemaDrift(drift)),
-            }
-        }
+        PgOutputMessage::Relation(rel) => match relations.register(&rel, plan) {
+            Ok(()) => Ok(DecodedPlanDml::Ignore),
+            Err(drift) => Ok(DecodedPlanDml::SchemaDrift(drift)),
+        },
         PgOutputMessage::Insert { rel_id, new_tuple } => {
-            let Some(mapped) = relations.get(&rel_id) else {
+            let Some(mapped) = relations.get(rel_id) else {
                 return Ok(DecodedPlanDml::Ignore);
             };
             let row = mapped.parse_patch(&new_tuple)?.into_full_row().ok_or_else(|| {
@@ -228,7 +267,7 @@ pub fn decode_plan_dml(
             old_tuple,
             new_tuple,
         } => {
-            let Some(mapped) = relations.get(&rel_id) else {
+            let Some(mapped) = relations.get(rel_id) else {
                 return Ok(DecodedPlanDml::Ignore);
             };
             let new_patch = mapped.parse_patch(&new_tuple)?;
@@ -270,7 +309,7 @@ pub fn decode_plan_dml(
             old_kind,
             old_tuple,
         } => {
-            let Some(mapped) = relations.get(&rel_id) else {
+            let Some(mapped) = relations.get(rel_id) else {
                 return Ok(DecodedPlanDml::Ignore);
             };
             if let Some(pk_indices) = &mapped.pk_col_indices {
@@ -299,10 +338,7 @@ pub fn decode_plan_dml(
             }
         }
         PgOutputMessage::Truncate { rel_ids, .. } => {
-            if rel_ids
-                .iter()
-                .any(|&id| plan.sources.iter().any(|s| s.relid == id))
-            {
+            if rel_ids.iter().any(|&id| relations.contains_mapped(id)) {
                 Ok(DecodedPlanDml::NeedsResync)
             } else {
                 Ok(DecodedPlanDml::Ignore)
@@ -326,7 +362,6 @@ mod tests {
         LogicalPlan {
             sources: vec![SourceTableSpec {
                 source_id: 0,
-                relid: 100,
                 schema: "public".to_string(),
                 table: "items".to_string(),
                 columns: vec![
@@ -372,7 +407,7 @@ mod tests {
     #[test]
     fn pk_update_toast_patch_and_pk_change() {
         let plan = sample_plan(Some(vec![0]));
-        let mut rels = HashMap::new();
+        let mut rels = RelationCache::default();
         assert_eq!(
             decode_plan_dml(PgOutputMessage::Relation(rel_msg(b'd', 25)), &mut rels, &plan)
                 .unwrap(),
@@ -420,7 +455,7 @@ mod tests {
     #[test]
     fn bag_table_update_and_schema_drift() {
         let bag_plan = sample_plan(None);
-        let mut rels = HashMap::new();
+        let mut rels = RelationCache::default();
 
         // Missing REPLICA IDENTITY FULL -> SchemaDrift.
         let drift = decode_plan_dml(
@@ -481,6 +516,50 @@ mod tests {
                     }
                 ),
             ])
+        );
+    }
+
+    #[test]
+    fn binds_by_name_across_shifted_oid_and_ignores_unrelated() {
+        let plan = sample_plan(Some(vec![0]));
+        let mut rels = RelationCache::default();
+        let mut shifted = rel_msg(b'd', 25);
+        shifted.rel_id = 77777;
+        let unrelated = RelationMsg {
+            rel_id: 88888,
+            namespace: "public".to_string(),
+            name: "other".to_string(),
+            replica_identity: b'd',
+            columns: vec![],
+        };
+        decode_plan_dml(PgOutputMessage::Relation(shifted), &mut rels, &plan).unwrap();
+        decode_plan_dml(PgOutputMessage::Relation(unrelated), &mut rels, &plan).unwrap();
+        assert!(!rels.is_tx_relevant(&[88888]));
+        assert!(rels.is_tx_relevant(&[77777]));
+        assert!(rels.is_tx_relevant(&[99999])); // unseen rel_id stays relevant
+        assert_eq!(
+            decode_plan_dml(
+                PgOutputMessage::Truncate {
+                    options: 0,
+                    rel_ids: vec![88888],
+                },
+                &mut rels,
+                &plan,
+            )
+            .unwrap(),
+            DecodedPlanDml::Ignore
+        );
+        assert_eq!(
+            decode_plan_dml(
+                PgOutputMessage::Truncate {
+                    options: 0,
+                    rel_ids: vec![77777],
+                },
+                &mut rels,
+                &plan,
+            )
+            .unwrap(),
+            DecodedPlanDml::NeedsResync
         );
     }
 }

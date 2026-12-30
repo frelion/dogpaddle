@@ -30,6 +30,7 @@ static GUC_MAX_DISK_MB: GucSetting<i32> = GucSetting::<i32>::new(1_024);
 static GUC_MIN_SPILL_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65_536);
 static GUC_CHECKPOINT_INTERVAL_TX: GucSetting<i32> = GucSetting::<i32>::new(2_000);
 static GUC_CHECKPOINT_INTERVAL_SEC: GucSetting<i32> = GucSetting::<i32>::new(30);
+static GUC_INTERNAL_APPLY: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 /// Register all DogPaddle GUCs and the static supervisor Background Worker during `_PG_init`.
 pub fn register_gucs_and_supervisor() {
@@ -108,6 +109,14 @@ pub fn register_gucs_and_supervisor() {
         0,
         86_400,
         GucContext::Sighup,
+        GucFlags::NO_SHOW_ALL,
+    );
+    GucRegistry::define_bool_guc(
+        c"dogpaddle.internal_apply",
+        c"Internal superuser-only guard allowing DogPaddle workers to write target tables.",
+        c"Must never be set by application sessions.",
+        &GUC_INTERNAL_APPLY,
+        GucContext::Suset,
         GucFlags::NO_SHOW_ALL,
     );
 

@@ -1,13 +1,12 @@
 //! Per-view journal polling, pgoutput decoding, streaming apply, and checkpoint rotation.
 
-use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::plan::SourceMutation;
 use crate::ports::{
     ComputeEngine, DeltaSink, JournalRead, JournalReader, ViewCatalog,
 };
-use crate::wire::{DecodedPlanDml, MappedSourceRelation, decode_pgoutput, decode_plan_dml};
+use crate::wire::{DecodedPlanDml, RelationCache, decode_pgoutput, decode_plan_dml};
 
 use super::super::{Lsn, LsnWatermark};
 use super::{MountedView, SessionConfig, SessionObserver, StepResult};
@@ -23,15 +22,14 @@ enum TxDecodeOutcome {
 
 fn decode_tx_payloads(
     payloads: &[Vec<u8>],
-    view_rel_ids: &HashSet<u32>,
-    relations: &mut HashMap<u32, MappedSourceRelation>,
+    relations: &mut RelationCache,
     plan: &crate::plan::LogicalPlan,
 ) -> Result<TxDecodeOutcome, String> {
     let mut muts = Vec::new();
     for raw in payloads {
         if matches!(raw.first(), Some(b'I' | b'U' | b'D')) && raw.len() >= 5 {
             let rel_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-            if !view_rel_ids.contains(&rel_id) {
+            if relations.is_ignored(rel_id) {
                 continue;
             }
         }
@@ -131,15 +129,10 @@ fn push_relevant_payloads<E: ComputeEngine, R: JournalReader>(
     rel_ids: &[u32],
     payloads: &[Vec<u8>],
 ) -> Result<PushOutcome, String> {
-    if !rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid)) {
+    if !mv.relations.is_tx_relevant(rel_ids) {
         return Ok(PushOutcome::Pushed(false));
     }
-    let muts = match decode_tx_payloads(
-        payloads,
-        &mv.view_rel_ids,
-        &mut mv.relations,
-        &mv.view.plan,
-    )? {
+    let muts = match decode_tx_payloads(payloads, &mut mv.relations, &mv.view.plan)? {
         TxDecodeOutcome::Mutations(ms) => ms,
         TxDecodeOutcome::NeedsResync => return Ok(PushOutcome::Stop(StepResult::NeedsResync)),
         TxDecodeOutcome::Invalidated(reason) => {
@@ -286,14 +279,9 @@ where
         if end <= mv.cursor_lsn {
             continue;
         }
-        let relevant = tx.rel_ids.iter().any(|rid| mv.view_rel_ids.contains(rid));
+        let relevant = mv.relations.is_tx_relevant(&tx.rel_ids);
         let tx_muts = if relevant {
-            match decode_tx_payloads(
-                &tx.payloads,
-                &mv.view_rel_ids,
-                &mut mv.relations,
-                &mv.view.plan,
-            )? {
+            match decode_tx_payloads(&tx.payloads, &mut mv.relations, &mv.view.plan)? {
                 TxDecodeOutcome::Mutations(ms) => ms,
                 TxDecodeOutcome::NeedsResync => return Ok(StepResult::NeedsResync),
                 TxDecodeOutcome::Invalidated(reason) => return Ok(StepResult::Invalidated(reason)),

@@ -36,7 +36,6 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
         sources: vec![
             SourceTableSpec {
                 source_id: 0,
-                relid: 1,
                 schema: "public".into(),
                 table: "customers".into(),
                 columns: vec![
@@ -48,7 +47,6 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
             },
             SourceTableSpec {
                 source_id: 1,
-                relid: 2,
                 schema: "public".into(),
                 table: "orders".into(),
                 columns: vec![
@@ -262,7 +260,6 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
         sources: vec![
             SourceTableSpec {
                 source_id: 0,
-                relid: 1,
                 schema: "public".into(),
                 table: "left_t".into(),
                 columns: vec![
@@ -273,7 +270,6 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
             },
             SourceTableSpec {
                 source_id: 1,
-                relid: 2,
                 schema: "public".into(),
                 table: "right_t".into(),
                 columns: vec![
@@ -418,7 +414,6 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
     let plan = LogicalPlan {
         sources: vec![SourceTableSpec {
             source_id: 0,
-            relid: 10,
             schema: "public".into(),
             table: "bag_t".into(),
             columns: vec![ColumnSpec { name: "v".into(), pg_type: PgType::Int4 }],
@@ -523,7 +518,6 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
 fn having_grouped_and_global_aggregates() {
     let source = SourceTableSpec {
         source_id: 0,
-        relid: 20,
         schema: "public".into(),
         table: "sales".into(),
         columns: vec![
@@ -649,7 +643,6 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
     let sources = vec![
         SourceTableSpec {
             source_id: 0,
-            relid: 1,
             schema: "public".into(),
             table: "l".into(),
             columns: vec![
@@ -660,7 +653,6 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
         },
         SourceTableSpec {
             source_id: 1,
-            relid: 2,
             schema: "public".into(),
             table: "r".into(),
             columns: vec![
@@ -742,7 +734,6 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     let num = |s: &str| Value::Numeric(PgNumeric::parse(s).unwrap());
     let src_spec = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>| SourceTableSpec {
         source_id,
-        relid: (source_id + 1) as u32,
         schema: "public".into(),
         table: table.into(),
         columns: cols
@@ -1006,7 +997,6 @@ fn filter_bool_aggs_and_topk_semantics() {
     let src = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>, pk: Option<Vec<usize>>| {
         SourceTableSpec {
             source_id,
-            relid: (source_id + 1) as u32,
             schema: "public".into(),
             table: table.into(),
             columns: cols
