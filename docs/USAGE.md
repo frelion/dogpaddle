@@ -1,6 +1,6 @@
 # DogPaddle 使用与运维手册（Human & AI Reference）
 
-> 本文档是 **DogPaddle `v0.1.1`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 本文档是 **DogPaddle `v0.1.2`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
 > 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
 > 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
 
@@ -30,20 +30,20 @@
 docker run -d --name dogpaddle \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ghcr.io/frelion/dogpaddle:v0.1.1
+  ghcr.io/frelion/dogpaddle:v0.1.2
 ```
 
 镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
 
 ### 方式 B：已有 PG 18 预编译包（Linux x86_64）
 
-从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.1) 下载 `dogpaddle-v0.1.1-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.2) 下载 `dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
 
 ```bash
-sha256sum -c dogpaddle-v0.1.1-pg18-linux-x86_64.tar.gz.sha256
-tar -xzf dogpaddle-v0.1.1-pg18-linux-x86_64.tar.gz
-sudo cp dogpaddle-v0.1.1-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
-sudo cp dogpaddle-v0.1.1-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+sha256sum -c dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.2-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.2-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
 ```
 
 修改 `postgresql.conf` 并**重启 PostgreSQL**：

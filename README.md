@@ -16,10 +16,10 @@
 
 ```bash
 # 方式 A：直接使用预构建 Docker 镜像（已预配 shared_preload_libraries 与 wal_level=logical）
-docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.1
+docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.2
 ```
 
-> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.1) 下载 `dogpaddle-v0.1.1-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
+> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.2) 下载 `dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
 
 ### 2. 启用并创建流式表
 
