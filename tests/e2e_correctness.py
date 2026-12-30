@@ -953,6 +953,128 @@ def test_phase_c_financial_sql_and_topk(c: PgCluster) -> None:
     print("  -> PASS (FILTER short-circuit, BOOL_OR/AND/EVERY, 7 scalar funcs, C text MIN/MAX, unique/bag Top-K)")
 
 
+def test_cascading_streaming_tables(c: PgCluster) -> None:
+    print("[Correctness] Testing Phase D multi-layer WAL-cascading DAG...")
+    c.sql(
+        """
+        CREATE TABLE public.dag_orders (
+            id BIGINT PRIMARY KEY,
+            region TEXT,
+            cat TEXT NOT NULL,
+            status TEXT NOT NULL,
+            amt NUMERIC(12, 2) NOT NULL
+        );
+        INSERT INTO public.dag_orders VALUES
+            (1, 'east', 'books', 'paid', 100.00),
+            (2, 'east', 'music', 'paid', 50.00),
+            (3, 'west', 'books', 'paid', 120.00),
+            (4, 'north', 'games', 'pending', 999.00),
+            (5, NULL, 'books', 'paid', 40.00);
+        """
+    )
+    v1_sql = "SELECT id, region, cat, amt FROM public.dag_orders WHERE status = 'paid'"
+    v2_reg_sql = "SELECT region, COUNT(*) AS cnt, SUM(amt) AS total FROM public.dag_v1_paid GROUP BY region"
+    v2_cat_sql = "SELECT cat, SUM(amt) AS total FROM public.dag_v1_paid GROUP BY cat"
+    v3_top_sql = "SELECT region, total FROM public.dag_v2_reg ORDER BY total DESC, region ASC NULLS LAST LIMIT 2"
+    v4_dia_sql = (
+        "SELECT o.id, o.region, r.total AS region_total "
+        "FROM public.dag_orders o "
+        "JOIN public.dag_v2_reg r ON o.region = r.region"
+    )
+    ref_v1 = "SELECT id, region, cat, amt FROM public.dag_orders WHERE status = 'paid'"
+    ref_v2_reg = f"SELECT region, COUNT(*) AS cnt, SUM(amt) AS total FROM ({ref_v1}) v1 GROUP BY region"
+    ref_v2_cat = f"SELECT cat, SUM(amt) AS total FROM ({ref_v1}) v1 GROUP BY cat"
+    ref_v3_top = f"SELECT region, total FROM ({ref_v2_reg}) v2 ORDER BY total DESC, region ASC NULLS LAST LIMIT 2"
+    ref_v4_dia = f"SELECT o.id, o.region, r.total AS region_total FROM public.dag_orders o JOIN ({ref_v2_reg}) r ON o.region = r.region"
+
+    c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v1_paid', $q${v1_sql}$q$)")
+    c.wait_active("dag_v1_paid")
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d"
+
+    c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v2_reg', $q${v2_reg_sql}$q$)")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v2_cat', $q${v2_cat_sql}$q$)")
+    c.wait_active("dag_v2_reg")
+    c.wait_active("dag_v2_cat")
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "f"
+
+    c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v3_top', $q${v3_top_sql}$q$)")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v4_dia', $q${v4_dia_sql}$q$)")
+    c.wait_active("dag_v3_top")
+    c.wait_active("dag_v4_dia")
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v3_top'::regclass") == "d"
+
+    def assert_all(label: str) -> None:
+        assert c.sql("SELECT dogpaddle.wait_for_sync('dag_v3_top', 15000)") in ("t", "true")
+        assert c.sql("SELECT dogpaddle.wait_for_sync('dag_v4_dia', 15000)") in ("t", "true")
+        assert c.sql("SELECT dogpaddle.wait_for_sync('dag_v2_cat', 15000)") in ("t", "true")
+        c.assert_equal("dag_v1_paid", ref_v1, f"{label}-v1")
+        c.assert_equal("dag_v2_reg", ref_v2_reg, f"{label}-v2-reg")
+        c.assert_equal("dag_v2_cat", ref_v2_cat, f"{label}-v2-cat")
+        c.assert_equal("dag_v3_top", ref_v3_top, f"{label}-v3-top")
+        c.assert_equal("dag_v4_dia", ref_v4_dia, f"{label}-v4-dia")
+
+    assert_all("dag-init")
+
+    c.sql(
+        """
+        BEGIN;
+        UPDATE public.dag_orders SET status = 'paid', amt = 200.00 WHERE id = 4;
+        UPDATE public.dag_orders SET region = 'west', amt = 80.50 WHERE id = 2;
+        INSERT INTO public.dag_orders VALUES (6, 'east', 'games', 'paid', 30.00);
+        DELETE FROM public.dag_orders WHERE id = 5;
+        COMMIT;
+        """
+    )
+    assert_all("dag-dml")
+
+    # Upstream refresh uses DELETE+INSERT (no TRUNCATE), so downstreams stay active.
+    assert c.sql("SELECT dogpaddle.refresh_streaming_table('dag_v1_paid')") == "t"
+    c.wait_active("dag_v1_paid")
+    assert_all("dag-after-refresh")
+    for name in ("dag_v2_reg", "dag_v2_cat", "dag_v3_top", "dag_v4_dia"):
+        resyncs = int(c.sql(f"SELECT resync_count FROM dogpaddle.views WHERE view_name = '{name}'"))
+        assert resyncs == 0, f"{name} should not resync on upstream refresh, got {resyncs}"
+
+    # Pausing upstream causes downstream wait_for_sync to fail fast.
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('dag_v1_paid')") == "t"
+    err_pause = c.sql("SELECT dogpaddle.wait_for_sync('dag_v3_top', 2000)", expect_error=True)
+    assert "dag_v1_paid" in err_pause and "paused" in err_pause, err_pause
+    assert c.sql("SELECT dogpaddle.resume_streaming_table('dag_v1_paid')") == "t"
+    c.wait_active("dag_v1_paid")
+    assert_all("dag-after-resume")
+
+    # DROP RESTRICT guard prevents dropping upstream while dependents remain.
+    err_drop = c.sql("SELECT dogpaddle.drop_streaming_table('dag_v1_paid')", expect_error=True)
+    assert "dag_v2_reg" in err_drop and "drop dependents first" in err_drop, err_drop
+
+    _drop_views(c, ["dag_v3_top", "dag_v4_dia", "dag_v2_cat", "dag_v2_reg"], "DAG leaves")
+    c.wait_until(
+        lambda: c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d",
+        timeout=10.0,
+        err_msg="expected dag_v1_paid relreplident reset to 'd' once dependents dropped",
+    )
+    _drop_views(c, ["dag_v1_paid"], "DAG root")
+    c.sql("DROP TABLE public.dag_orders;")
+
+    # DDL invalidation cascades transitively down the DAG.
+    c.sql("CREATE TABLE public.dag_ddl_src (id INT PRIMARY KEY, v INT NOT NULL);")
+    c.sql("SELECT dogpaddle.create_streaming_table('dag_ddl_v1', 'SELECT id, v FROM public.dag_ddl_src');")
+    c.wait_active("dag_ddl_v1")
+    c.sql("SELECT dogpaddle.create_streaming_table('dag_ddl_v2', 'SELECT id, v FROM public.dag_ddl_v1');")
+    c.wait_active("dag_ddl_v2")
+    c.sql("ALTER TABLE public.dag_ddl_src ALTER COLUMN v TYPE TEXT;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dag_ddl_v1'") == "invalid"
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dag_ddl_v2'") == "invalid"
+    err_inv = c.sql(
+        "SELECT dogpaddle.create_streaming_table('dag_ddl_v3', 'SELECT id, v FROM public.dag_ddl_v1')",
+        expect_error=True,
+    )
+    assert "invalid" in err_inv, err_inv
+    _drop_views(c, ["dag_ddl_v2", "dag_ddl_v1"], "DAG ddl cleanup")
+    c.sql("DROP TABLE public.dag_ddl_src;")
+    print("  -> PASS (3-layer chain, fan-out, diamond, refresh/pause/DROP guard, RI auto-toggle, DDL cascade)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -965,6 +1087,7 @@ def main() -> None:
         test_m4_1_sql_extensions(c)
         test_numeric_full_pg18_semantics(c)
         test_phase_c_financial_sql_and_topk(c)
+        test_cascading_streaming_tables(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

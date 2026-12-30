@@ -348,6 +348,9 @@ impl SupervisorCatalog for PgCatalogRepo {
                         DatumWithOid::from(view_id),
                     ],
                 )?;
+                if status == ViewStatus::Invalid {
+                    client.update("SELECT dogpaddle._cascade_invalid_dependents()", None, &[])?;
+                }
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())

@@ -11,6 +11,75 @@ use crate::kernel::spi_tx::run_bgw_tx_fallible;
 use super::repo::PgCatalogRepo;
 use crate::kernel::{quote_ident, quote_qualified};
 
+pub(super) fn ensure_streaming_sources_replica_identity_full(
+    client: &mut spi::SpiClient<'_>,
+    tables: &[(String, String)],
+) -> Result<(), spi::Error> {
+    for (schema, table) in tables {
+        let needs_full = client
+            .select(
+                "SELECT 1
+                 FROM dogpaddle.views v
+                 JOIN pg_catalog.pg_namespace n ON n.nspname = v.target_schema
+                 JOIN pg_catalog.pg_class c
+                   ON c.relnamespace = n.oid AND c.relname = v.target_table
+                 WHERE v.target_schema = $1
+                   AND v.target_table = $2
+                   AND c.relreplident <> 'f'",
+                Some(1),
+                &[
+                    DatumWithOid::from(schema.as_str()),
+                    DatumWithOid::from(table.as_str()),
+                ],
+            )?
+            .next()
+            .is_some();
+        if needs_full {
+            let sql = format!("ALTER TABLE {} REPLICA IDENTITY FULL", quote_qualified(schema, table));
+            client.update(&sql, None, &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn reset_unreferenced_streaming_replica_identity(
+    client: &mut spi::SpiClient<'_>,
+    dropped: Option<&[(String, String)]>,
+) -> Result<(), spi::Error> {
+    let rows = client.select(
+        "SELECT v.target_schema::text, v.target_table::text
+         FROM dogpaddle.views v
+         JOIN pg_catalog.pg_namespace n ON n.nspname = v.target_schema
+         JOIN pg_catalog.pg_class c
+           ON c.relnamespace = n.oid AND c.relname = v.target_table
+         WHERE c.relreplident = 'f'
+           AND NOT EXISTS (
+               SELECT 1
+               FROM dogpaddle.view_sources s
+               JOIN dogpaddle.views d ON d.view_id = s.view_id
+               WHERE s.source_schema = v.target_schema
+                 AND s.source_table = v.target_table
+                 AND d.status <> 'dropping'
+           )",
+        None,
+        &[],
+    )?;
+    let mut to_reset = Vec::new();
+    for row in rows {
+        let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) else {
+            continue;
+        };
+        if dropped.is_none_or(|list| list.iter().any(|(ds, dt)| ds == &s && dt == &t)) {
+            to_reset.push((s, t));
+        }
+    }
+    for (s, t) in to_reset {
+        let sql = format!("ALTER TABLE {} REPLICA IDENTITY DEFAULT", quote_qualified(&s, &t));
+        client.update(&sql, None, &[])?;
+    }
+    Ok(())
+}
+
 impl PublicationAdmin for PgCatalogRepo {
     fn ensure_shared_publication(
         &self,
@@ -32,6 +101,7 @@ impl PublicationAdmin for PgCatalogRepo {
             .map_err(|e| e.to_string())?;
 
             if !exists {
+                let desired_vec: Vec<(String, String)> = desired.iter().cloned().collect();
                 let sql = if desired.is_empty() {
                     format!("CREATE PUBLICATION {pub_q}")
                 } else {
@@ -42,6 +112,7 @@ impl PublicationAdmin for PgCatalogRepo {
                     format!("CREATE PUBLICATION {pub_q} FOR TABLE {}", list.join(", "))
                 };
                 return Spi::connect_mut(|client| {
+                    ensure_streaming_sources_replica_identity_full(client, &desired_vec)?;
                     client.update(&sql, None, &[])?;
                     Ok::<_, spi::Error>(())
                 })
@@ -66,12 +137,16 @@ impl PublicationAdmin for PgCatalogRepo {
             })
             .map_err(|e| e.to_string())?;
 
-            let to_add: Vec<String> = desired
-                .difference(&current)
+            let to_add_pairs: Vec<(String, String)> =
+                desired.difference(&current).cloned().collect();
+            let to_drop_pairs: Vec<(String, String)> =
+                current.difference(&desired).cloned().collect();
+            let to_add: Vec<String> = to_add_pairs
+                .iter()
                 .map(|(s, t)| quote_qualified(s, t))
                 .collect();
-            let to_drop: Vec<String> = current
-                .difference(&desired)
+            let to_drop: Vec<String> = to_drop_pairs
+                .iter()
                 .map(|(s, t)| quote_qualified(s, t))
                 .collect();
 
@@ -81,6 +156,7 @@ impl PublicationAdmin for PgCatalogRepo {
 
             Spi::connect_mut(|client| {
                 if !to_add.is_empty() {
+                    ensure_streaming_sources_replica_identity_full(client, &to_add_pairs)?;
                     let sql = format!("ALTER PUBLICATION {pub_q} ADD TABLE {}", to_add.join(", "));
                     client.update(&sql, None, &[])?;
                 }
@@ -90,6 +166,7 @@ impl PublicationAdmin for PgCatalogRepo {
                         to_drop.join(", ")
                     );
                     client.update(&sql, None, &[])?;
+                    reset_unreferenced_streaming_replica_identity(client, Some(&to_drop_pairs))?;
                 }
                 Ok::<_, spi::Error>(())
             })
@@ -102,6 +179,9 @@ impl PublicationAdmin for PgCatalogRepo {
         run_bgw_tx_fallible(|| {
             Spi::connect_mut(|client| {
                 client.update(&format!("DROP PUBLICATION IF EXISTS {pub_q}"), None, &[])?;
+                if super::repo::catalog_exists()? {
+                    reset_unreferenced_streaming_replica_identity(client, None)?;
+                }
                 Ok::<_, spi::Error>(())
             })
             .map_err(|e| e.to_string())

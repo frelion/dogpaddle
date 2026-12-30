@@ -1,13 +1,13 @@
 //! User-facing streaming table DDL operations and `wait_for_sync` barrier.
 
 use dogpaddle_core::ports::ViewStatus;
-use dogpaddle_core::protocol::Lsn;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use crate::frontend::compile_sql_to_plan;
 use crate::kernel::{quote_ident, quote_qualified};
 
+use super::publication::ensure_streaming_sources_replica_identity_full;
 use super::schema::{normalize_view_lookup, parse_qualified_name};
 
 /// Create a DBSP-backed streaming table from a supported SQL `SELECT` query.
@@ -47,7 +47,14 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
         format!("CREATE INDEX ON {target_q} ({first_col_q})")
     };
 
+    let source_pairs: Vec<(String, String)> = plan
+        .sources
+        .iter()
+        .map(|s| (s.schema.clone(), s.table.clone()))
+        .collect();
+
     let view_id: i64 = Spi::connect_mut(|client| {
+        ensure_streaming_sources_replica_identity_full(client, &source_pairs)?;
         client.update(&create_table_sql, None, &[])?;
         client.update(&create_idx_sql, None, &[])?;
         client.update(
@@ -119,6 +126,35 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
 
 pub fn request_drop_view(view_name_raw: &str) -> Result<bool, String> {
     let view_name = normalize_view_lookup(view_name_raw)?;
+    let dependents: Vec<String> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT c.view_name
+             FROM dogpaddle.views p
+             JOIN dogpaddle.view_sources s
+               ON s.source_schema = p.target_schema
+              AND s.source_table = p.target_table
+             JOIN dogpaddle.views c ON c.view_id = s.view_id
+             WHERE p.view_name = $1 AND c.status <> 'dropping'
+             ORDER BY c.view_name",
+            None,
+            &[DatumWithOid::from(view_name.as_str())],
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(name) = row.get::<String>(1)? {
+                out.push(name);
+            }
+        }
+        Ok::<_, spi::Error>(out)
+    })
+    .map_err(|e| format!("failed to check dependents for streaming table '{view_name}': {e}"))?;
+    if !dependents.is_empty() {
+        return Err(format!(
+            "cannot drop streaming table '{view_name}' because dependent streaming table(s) reference it: {} (drop dependents first)",
+            dependents.join(", ")
+        ));
+    }
+
     Spi::connect_mut(|client| {
         let rows = client.update(
             "UPDATE dogpaddle.views
@@ -223,132 +259,6 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
         Ok::<_, spi::Error>(!rows.is_empty())
     })
     .map_err(|e| format!("failed to resume streaming table '{view_name}': {e}"))
-}
-
-struct ViewSyncState {
-    status: String,
-    applied_lsn: Option<Lsn>,
-    last_error: Option<String>,
-}
-
-fn query_sync_state(view_name: &str) -> Result<Option<ViewSyncState>, String> {
-    let raw = crate::kernel::spi_tx::with_latest_snapshot(|| {
-        Spi::connect(|client| {
-            let mut rows = client.select(
-                "SELECT status, applied_lsn::text, last_error
-                 FROM dogpaddle.views
-                 WHERE view_name = $1",
-                Some(1),
-                &[DatumWithOid::from(view_name)],
-            )?;
-            let Some(row) = rows.next() else {
-                return Ok(None);
-            };
-            Ok::<_, spi::Error>(Some((
-                row.get::<String>(1)?.unwrap_or_default(),
-                row.get::<String>(2)?,
-                row.get::<String>(3)?,
-            )))
-        })
-    })
-    .map_err(|e| format!("failed to query status for streaming table '{view_name}': {e}"))?;
-
-    let Some((status, applied_str, last_error)) = raw else {
-        return Ok(None);
-    };
-    let applied_lsn = applied_str.as_deref().map(Lsn::parse).transpose()?;
-    Ok(Some(ViewSyncState {
-        status,
-        applied_lsn,
-        last_error,
-    }))
-}
-
-fn evaluate_sync_state(
-    view_name: &str,
-    state: Option<ViewSyncState>,
-    target_lsn: Lsn,
-) -> Result<bool, String> {
-    let Some(ViewSyncState {
-        status,
-        applied_lsn,
-        last_error,
-    }) = state
-    else {
-        return Err(format!("streaming table '{view_name}' not found"));
-    };
-    if matches!(
-        status.as_str(),
-        "error" | "invalid" | "dropping" | "paused"
-    ) {
-        let detail = last_error.unwrap_or_default();
-        if detail.is_empty() {
-            return Err(format!(
-                "streaming table '{view_name}' is in status '{status}'"
-            ));
-        }
-        return Err(format!(
-            "streaming table '{view_name}' is in status '{status}': {detail}"
-        ));
-    }
-    if status != "active" {
-        return Ok(false);
-    }
-    let Some(app) = applied_lsn else {
-        return Ok(false);
-    };
-    if app >= target_lsn {
-        return Ok(true);
-    }
-    // Acquire `safe_lsn` before `flushed_lsn` so a non-tx WAL tail past `target_lsn`
-    // is never mistaken for caught-up before the preceding journal batch is flushed.
-    let safe_lsn = Lsn(crate::kernel::shmem::decoder_safe_lsn());
-    let flushed_lsn = Lsn(crate::kernel::shmem::journal_flushed_lsn());
-    Ok(safe_lsn >= target_lsn && app >= flushed_lsn)
-}
-
-fn poll_sync_until(
-    view_name: &str,
-    target_lsn: Lsn,
-    deadline: std::time::Instant,
-) -> Result<bool, String> {
-    while std::time::Instant::now() < deadline {
-        pgrx::check_for_interrupts();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        if evaluate_sync_state(view_name, query_sync_state(view_name)?, target_lsn)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Block until `table_name` has applied all WAL committed at call time, or until `timeout_ms`.
-///
-/// Returns `Ok(true)` once caught up, `Ok(false)` on timeout, or `Err` if the view
-/// is missing or enters `error` / `invalid` / `dropping`.
-pub fn wait_for_sync_view(table_name_raw: &str, timeout_ms: i32) -> Result<bool, String> {
-    let view_name = normalize_view_lookup(table_name_raw)?;
-    let clamped_ms = timeout_ms.max(0) as u64;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(clamped_ms);
-
-    let target_str = Spi::get_one::<String>("SELECT pg_current_wal_lsn()::text")
-        .map_err(|e| format!("failed to read pg_current_wal_lsn(): {e}"))?
-        .ok_or_else(|| "pg_current_wal_lsn() returned NULL".to_string())?;
-    let target_lsn = Lsn::parse(&target_str)?;
-
-    if evaluate_sync_state(&view_name, query_sync_state(&view_name)?, target_lsn)? {
-        return Ok(true);
-    }
-    if clamped_ms == 0 {
-        return Ok(false);
-    }
-
-    // Emit a lightweight non-transactional wakeup nudge so walsender advances
-    // keepalive `wal_end >= target_lsn` even when only non-tx WAL records intervened.
-    Spi::run("SELECT pg_logical_emit_message(false, 'dogpaddle_barrier', '')")
-        .map_err(|e| format!("failed to emit sync wakeup message: {e}"))?;
-
-    poll_sync_until(&view_name, target_lsn, deadline)
 }
 
 fn is_single_source_compatible(

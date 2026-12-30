@@ -103,7 +103,7 @@ flowchart LR
 ```
 
 - **三层正交架构**：`crates/core`（零 PG/DBSP 纯内核）← `crates/engine`（DBSP 编译与隔离运行时）← `crates/pgext`（唯一依赖 `pgrx`/`libpq` 的 PG 18 适配层）。
-- **生产韧性**：无 OID 可移植目录（`pg_dump`/`pg_restore` 自动清旧 LSN 自愈）、`pause`/`resume`（含提交后唤醒与原子写回守卫）、共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换（`pg_basebackup` + `promote`）自愈、智能 DDL 熔断（增删未引用列不误伤，`RENAME`/`SET SCHEMA` 自动失效）、隐藏超级用户 `dogpaddle.internal_apply` 防越权、90%/120% RSS 自保与重同步指数退避。
+- **生产韧性**：**多层流表级联**（`Streaming Table -> Streaming Table`，链式/扇出/菱形 DAG，按需自动开启/回收 `REPLICA IDENTITY FULL`、多跳拓扑 `wait_for_sync`、`DROP` 防误删与 DDL 级联失效）、无 OID 可移植目录（`pg_dump`/`pg_restore` 自动清旧 LSN 自愈）、`pause`/`resume`（提交后唤醒与原子写回守卫）、共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换自愈、隐藏超级用户 `dogpaddle.internal_apply` 防越权、90%/120% RSS 自保与重同步指数退避。
 - **实测基准**（4 vCPU · PG 18.7 `--release`）：100 万行冷启动 `11.6–14.6s`，持续高压写入 `~38–39k rows/s`（`Decoder` 占 `1.7%` CPU）；单会话同步写 OLTP 基线（300× `INSERT/UPDATE/DELETE`）：裸 PG `321 TPS / p50 3.01ms` → 1 活跃 PK 视图 `200 TPS / p50 4.72ms (+1.71ms)` → 10 热点 PK 视图 `151 TPS / p50 6.55ms (+3.54ms)`。
 
 ---

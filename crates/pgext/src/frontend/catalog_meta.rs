@@ -12,6 +12,7 @@ pub(crate) struct RelationMeta {
     pub relpersistence: String,
     pub relreplident: String,
     pub pk_attnums: Vec<i16>,
+    pub streaming_view_status: Option<String>,
 }
 
 pub(super) fn pg_oid_to_type(oid: u32) -> Result<PgType, String> {
@@ -72,6 +73,33 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
     })
     .map_err(|e| format!("failed to inspect primary key of {schema}.{table}: {e}"))?;
 
+    let streaming_view_status: Option<String> = Spi::connect(|client| {
+        let has_catalog = client
+            .select(
+                "SELECT to_regclass('dogpaddle.views') IS NOT NULL",
+                Some(1),
+                &[],
+            )?
+            .next()
+            .and_then(|r| r.get::<bool>(1).ok().flatten())
+            .unwrap_or(false);
+        if !has_catalog {
+            return Ok(None);
+        }
+        let mut rows = client.select(
+            "SELECT status::text
+             FROM dogpaddle.views
+             WHERE target_schema = $1 AND target_table = $2",
+            Some(1),
+            &[
+                DatumWithOid::from(schema.as_str()),
+                DatumWithOid::from(table.as_str()),
+            ],
+        )?;
+        Ok::<_, spi::Error>(rows.next().and_then(|r| r.get::<String>(1).ok().flatten()))
+    })
+    .map_err(|e| format!("failed to inspect streaming table status of {schema}.{table}: {e}"))?;
+
     Ok(RelationMeta {
         schema,
         table,
@@ -79,6 +107,7 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
         relpersistence,
         relreplident,
         pk_attnums,
+        streaming_view_status,
     })
 }
 

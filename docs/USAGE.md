@@ -110,11 +110,11 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | 对象 | 签名 / 返回 | 说明 | 默认 `PUBLIC` 权限 |
 | --- | --- | --- | --- |
 | 函数 | `dogpaddle.create_streaming_table(table_name text, query_sql text) -> bigint` | 校验 SQL 并创建目标表、索引、防直写触发器与目录记录，返回 `view_id`；冷启动由后台异步执行 | 已回收（仅管理员/授权角色） |
-| 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**：阻塞直到应用完调用时刻已提交的 WAL。追平返回 `true`；超时返回 `false`；视图不存在或处于 `error`/`invalid`/`dropping`/`paused` **立即抛 `ERROR` 并附带 `last_error`** | 可执行（`SECURITY DEFINER`） |
+| 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**（支持多层流表 DAG 拓扑逐跳收敛）：阻塞直到目标及其全部上游流表应用完相关 WAL。追平返回 `true`；超时返回 `false`；目标或任意上游不存在/处于 `error`/`invalid`/`dropping`/`paused` **立即抛 `ERROR`** | 可执行（`SECURITY DEFINER`） |
 | 函数 | `dogpaddle.pause_streaming_table(table_name text) -> boolean` | 暂停增量维护（不删目标表、不钉住日志 GC）；局部暂停保留 Checkpoint，全部暂停则释放共享槽 | 已回收 |
 | 函数 | `dogpaddle.resume_streaming_table(table_name text) -> boolean` | 恢复已暂停视图：共享槽连续且日志未滚掉时热续传，否则自动触发一致快照冷启动重同步 | 已回收 |
-| 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步，同时**重置重同步退避计数**（用于从 `error` 恢复）；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
-| 函数 | `dogpaddle.drop_streaming_table(table_name text) -> boolean` | 异步删除流式表、目标表、状态目录、目录记录（若为最后一张视图则一并清理共享槽/Publication/日志） | 已回收 |
+| 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步（`DELETE + INSERT`，不连带触发下游重同步），同时**重置重同步退避计数**；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
+| 函数 | `dogpaddle.drop_streaming_table(table_name text) -> boolean` | 异步删除流式表、目标表、状态目录、目录记录（若被其他流表依赖则报错拦截；最后一张视图一并清理共享槽/Publication/日志） | 已回收 |
 | 函数 | `dogpaddle.status() -> setof record` | 返回 1 行 **17 列**全局健康、内存/磁盘预算与滞后快照 | 已回收 |
 | 视图 | `dogpaddle.view_status` | 返回每个流式表 **28 列**生命周期、进度、吞吐、延迟与血缘信息 | 可 `SELECT` |
 
@@ -296,3 +296,4 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
    - **RLS 提示**：后台 Worker 以数据库初始化超级用户（具备 `BYPASSRLS`）连接复制并写回目标表，若需行级隔离请在目标表上单独配置 RLS 或按库/schema 隔离，切勿依赖源表 RLS 限制流式表内容。
 6. **避免把 `dogpaddle.storage_dir` 与 `pg_wal` 放同一小盘**：DBSP 溢写、Checkpoint 和本地日志都会写该目录；若被系统或手动删掉 Checkpoint 目录，视图会自动冷启动自愈，但会产生全表扫描 I/O。
 7. **当前已知边界**：验证规模为百万行级底表与分钟级高压压测；千万行级冷启动耗时与数小时连续运行建议先在预发环境用真实业务数据量压测一次。
+8. **多层流表级联（`Streaming Table -> Streaming Table`）**：支持链式、扇出与菱形 DAG。被引用的上游流表会自动开启 `REPLICA IDENTITY FULL`（所有下游删光后自动恢复 `DEFAULT`），且 `drop_streaming_table` 会拦截仍被依赖的上游。层间通过 WAL 异步接力，写入途中的裸查（尤其是菱形查询）可能观察到数毫秒相位差；强一致读请调用 `dogpaddle.wait_for_sync('下游表')`（自动按拓扑序逐跳等待全部上游收敛）。

@@ -95,6 +95,41 @@ CREATE TRIGGER dogpaddle_sanitize_restore
 
 pgrx::extension_sql!(
     r#"
+CREATE OR REPLACE FUNCTION dogpaddle._cascade_invalid_dependents()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, dogpaddle
+AS $$
+BEGIN
+    WITH RECURSIVE broken(view_id, depth) AS (
+        SELECT view_id, 0
+        FROM dogpaddle.views
+        WHERE status = 'invalid'
+      UNION
+        SELECT c.view_id, b.depth + 1
+        FROM broken b
+        JOIN dogpaddle.views p ON p.view_id = b.view_id
+        JOIN dogpaddle.view_sources s
+          ON s.source_schema = p.target_schema
+         AND s.source_table = p.target_table
+        JOIN dogpaddle.views c ON c.view_id = s.view_id
+        WHERE c.status NOT IN ('dropping', 'invalid')
+          AND b.depth < 64
+    )
+    UPDATE dogpaddle.views v
+    SET status = 'invalid',
+        last_error = COALESCE(
+            v.last_error,
+            'upstream streaming table became invalid'
+        ),
+        updated_at = now()
+    FROM (SELECT DISTINCT view_id FROM broken) b
+    WHERE v.view_id = b.view_id
+      AND v.status NOT IN ('dropping', 'invalid');
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION dogpaddle._on_sql_drop()
 RETURNS event_trigger
 LANGUAGE plpgsql
@@ -127,6 +162,7 @@ BEGIN
               OR NOT dogpaddle._source_ddl_compatible(v.definition_json, obj.objid)
           );
     END LOOP;
+    PERFORM dogpaddle._cascade_invalid_dependents();
 END;
 $$;
 
@@ -176,6 +212,7 @@ BEGIN
           JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
           WHERE n.nspname = s.source_schema AND c.relname = s.source_table
       );
+    PERFORM dogpaddle._cascade_invalid_dependents();
 END;
 $$;
 
@@ -274,6 +311,7 @@ REVOKE EXECUTE ON FUNCTION
     dogpaddle._source_ddl_compatible(jsonb, oid),
     dogpaddle._on_sql_drop(),
     dogpaddle._on_ddl_command_end(),
+    dogpaddle._cascade_invalid_dependents(),
     dogpaddle._sanitize_restored_view()
 FROM PUBLIC;
 "#,

@@ -74,6 +74,15 @@ pub(super) fn validate_source_relation(meta: &RelationMeta) -> Result<(), String
             meta.schema, meta.table, meta.relpersistence
         ));
     }
+    if let Some(st) = &meta.streaming_view_status {
+        if matches!(st.as_str(), "dropping" | "invalid") {
+            return Err(format!(
+                "cannot create streaming table referencing {st} streaming table '{}.{}'",
+                meta.schema, meta.table
+            ));
+        }
+        return Ok(());
+    }
     if meta.pk_attnums.is_empty() && meta.relreplident != "f" {
         return Err(format!(
             "source table {}.{} has no PRIMARY KEY and does not have REPLICA IDENTITY FULL (current='{}'); add a PRIMARY KEY or run `ALTER TABLE {}.{} REPLICA IDENTITY FULL`",

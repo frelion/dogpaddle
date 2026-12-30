@@ -431,6 +431,8 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
 
     print("[9/9] Real pg_dump / psql restore into fresh cluster with shifted OIDs...")
     bag_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.bag_dump GROUP BY k"
+    bag_top_sql = "SELECT k, total FROM public.st_bag_dump ORDER BY total DESC, k ASC LIMIT 2"
+    bag_top_ref = f"SELECT k, total FROM ({bag_sql}) b ORDER BY total DESC, k ASC LIMIT 2"
     c.sql(
         "CREATE TABLE public.bag_dump (k TEXT, v INT);"
         "ALTER TABLE public.bag_dump REPLICA IDENTITY FULL;"
@@ -438,7 +440,10 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
     )
     c.sql(f"SELECT dogpaddle.create_streaming_table('st_bag_dump', $q${bag_sql}$q$)")
     c.wait_active("st_bag_dump")
-    c.catchup(["sales_summary", "cust_tier_cnt", "st_bag_dump"])
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_bag_top', $q${bag_top_sql}$q$)")
+    c.wait_active("st_bag_top")
+    assert c.sql("SELECT dogpaddle.wait_for_sync('st_bag_top', 15000)") in ("t", "true")
+    c.catchup(["sales_summary", "cust_tier_cnt"])
     assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
 
     tbls = ("public.customers", "public.orders", "public.bag_dump")
@@ -466,8 +471,8 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
             dst.wait_until(
                 lambda: int(dst.sql(
                     "SELECT count(*) FROM dogpaddle.views "
-                    "WHERE view_name IN ('sales_summary', 'st_bag_dump') AND status = 'active'"
-                )) == 2,
+                    "WHERE view_name IN ('sales_summary', 'st_bag_dump', 'st_bag_top') AND status = 'active'"
+                )) == 3,
                 timeout=30.0,
                 err_msg="restored active views did not auto-resync",
             )
@@ -479,9 +484,11 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
                 "INSERT INTO public.bag_dump VALUES ('z', 7), ('x', 3);"
                 "DELETE FROM public.bag_dump WHERE k = 'y' AND v = 5;"
             )
-            dst.catchup(["sales_summary", "st_bag_dump"])
+            dst.catchup("sales_summary")
+            assert dst.sql("SELECT dogpaddle.wait_for_sync('st_bag_top', 15000)") in ("t", "true")
             dst.assert_equal("sales_summary", SALES_SQL, "t9-restore-sales")
             dst.assert_equal("st_bag_dump", bag_sql, "t9-restore-bag")
+            dst.assert_equal("st_bag_top", bag_top_ref, "t9-restore-bag-top")
 
             assert dst.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
             dst.wait_active("cust_tier_cnt")
@@ -490,19 +497,22 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
 
             dst.sql("ALTER TABLE public.bag_dump ADD COLUMN extra INT;")
             assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_dump'") == "active"
+            assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_top'") == "active"
             dst.sql("ALTER TABLE public.bag_dump ALTER COLUMN v TYPE TEXT;")
             assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_dump'") == "invalid"
+            assert dst.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag_top'") == "invalid"
     finally:
-        c.sql("SELECT dogpaddle.drop_streaming_table('st_bag_dump');")
-        c.wait_until(
-            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'st_bag_dump'")) == 0,
-            err_msg="st_bag_dump drop timed out",
-        )
+        for vn in ("st_bag_top", "st_bag_dump"):
+            c.sql(f"SELECT dogpaddle.drop_streaming_table('{vn}');")
+            c.wait_until(
+                lambda n=vn: int(c.sql(f"SELECT count(*) FROM dogpaddle.views WHERE view_name = '{n}'")) == 0,
+                err_msg=f"{vn} drop timed out",
+            )
         c.sql("DROP TABLE IF EXISTS public.bag_dump;")
         assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
         c.wait_active("cust_tier_cnt")
         c.catchup(["sales_summary", "cust_tier_cnt"])
-    print("  -> PASS (shifted OIDs, active auto-resync, paused preserved, bag DML + DDL fuse)")
+    print("  -> PASS (shifted OIDs, 2-layer DAG auto-resync, paused preserved, bag DML + DDL cascade)")
 
 
 def main() -> None:
