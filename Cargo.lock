@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "dogpaddle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dogpaddle-core",
  "dogpaddle-engine",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "dogpaddle-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "feldera-size-of",
  "num-bigint",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "dogpaddle-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
