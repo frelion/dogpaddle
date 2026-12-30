@@ -363,12 +363,8 @@ impl SupervisorCatalog for PgCatalogRepo {
     }
 
     fn query_slot_lag_bytes(&self, slot_name: &str) -> Result<Option<i64>, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         const STALE_RESTART_BYTES: i64 = 16 * 1024 * 1024;
         const SNAP_COOLDOWN_SECS: u64 = 5;
-        static LAST_STANDBY_SNAP_SECS: AtomicU64 = AtomicU64::new(0);
 
         let pair = run_bgw_tx_fallible(|| {
             Spi::connect(|client| {
@@ -396,20 +392,7 @@ impl SupervisorCatalog for PgCatalogRepo {
             return Ok(None);
         };
         if restart_lag > STALE_RESTART_BYTES && flush_lag < restart_lag / 2 {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let prev = LAST_STANDBY_SNAP_SECS.load(Ordering::Relaxed);
-            if now.saturating_sub(prev) >= SNAP_COOLDOWN_SECS
-                && LAST_STANDBY_SNAP_SECS
-                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                && let Err(err) =
-                    run_bgw_tx_fallible(|| Spi::run("SELECT pg_log_standby_snapshot()").map_err(|e| e.to_string()))
-            {
-                pgrx::warning!("dogpaddle: pg_log_standby_snapshot() failed: {err}");
-            }
+            crate::kernel::spi_tx::maybe_log_standby_snapshot(SNAP_COOLDOWN_SECS);
         }
         Ok(Some(restart_lag))
     }

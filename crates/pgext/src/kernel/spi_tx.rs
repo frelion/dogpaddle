@@ -98,6 +98,34 @@ pub fn is_in_recovery() -> bool {
     unsafe { pg_sys::RecoveryInProgress() }
 }
 
+/// Emit `pg_log_standby_snapshot()` at most once per `cooldown_secs` so logical decoding
+/// (`CREATE_REPLICATION_SLOT` / stale `restart_lsn`) makes progress on idle databases.
+pub fn maybe_log_standby_snapshot(cooldown_secs: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static LAST_STANDBY_SNAP_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_STANDBY_SNAP_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < cooldown_secs {
+        return;
+    }
+    if LAST_STANDBY_SNAP_SECS
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if let Err(err) =
+        run_bgw_tx_fallible(|| Spi::run("SELECT pg_log_standby_snapshot()").map_err(|e| e.to_string()))
+    {
+        pgrx::warning!("dogpaddle: pg_log_standby_snapshot() failed: {err}");
+    }
+}
+
 pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
     let (wal_level, data_directory, port, sock_dirs, user) = run_bgw_tx_fallible(|| {
         let wal_level: String = Spi::get_one("SHOW wal_level")

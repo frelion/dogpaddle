@@ -23,7 +23,7 @@ use crate::kernel::config::{
 use crate::kernel::latch::{my_proc_pid, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
 use crate::kernel::shmem;
-use crate::kernel::spi_tx::{is_in_recovery, query_local_conninfos};
+use crate::kernel::spi_tx::{is_in_recovery, maybe_log_standby_snapshot, query_local_conninfos};
 
 use super::storage::FsStateStore;
 
@@ -283,6 +283,11 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 max_bootstrap_workers: configured_max_bootstrap_workers(),
             };
             reconcile_once(&mut deps, &mut backoff);
+            if host.running_bootstrap_count() > 0
+                || (host.is_decoder_running() && shmem::journal_flushed_lsn() == 0)
+            {
+                maybe_log_standby_snapshot(1);
+            }
         }
     }
 
