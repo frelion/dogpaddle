@@ -272,7 +272,7 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 
 1. **裸查结果表不报错**：视图进入 `error` 或 `invalid` 后，直接 `SELECT * FROM 目标表` 会读到**熔断前最后一次提交的旧快照**（保护读看板不 500）。强一致场景必须调用 `dogpaddle.wait_for_sync()` 或接 `error_views`/`invalid_views` 告警。
 2. **创建是异步的**：`create_streaming_table()` 返回 `view_id` 不代表数据已灌完，立即查可能是空的；请用 `wait_for_sync()` 或检查 `view_status.status = 'active'`。
-3. **`NUMERIC` 尾部零差异**：增量结果规范化存储（如 `120.5`），原生 SQL 可能显示 `120.50`；数值完全等价，`EXCEPT ALL` 为 0 差异。
+3. **`NUMERIC` 完整 PG 18 语义**：已保留 `dscale`、`select_div_scale`、`NUMERIC(p, s)` 标度转换（含负标度）与 `::INT2/4/8` 四舍五入（远离零）语义，并在 `GROUP BY`/`JOIN`/`DISTINCT`/比较中保持 `1.0 = 1.00` 等价性。
 4. **源表 `TRUNCATE` 会自动重同步**：无需手工介入，但会导致该视图短暂进入 `resyncing`。
 5. **非超级用户默认权限**：普通角色默认可查 `dogpaddle.view_status` 和调用 `dogpaddle.wait_for_sync()`；管理函数与 `dogpaddle.views` / `dogpaddle.view_sources` 已对 `PUBLIC` 回收。
 6. **避免把 `dogpaddle.storage_dir` 与 `pg_wal` 放同一小盘**：DBSP 溢写、Checkpoint 和本地日志都会写该目录；若被系统或手动删掉 Checkpoint 目录，视图会自动冷启动自愈，但会产生全表扫描 I/O。

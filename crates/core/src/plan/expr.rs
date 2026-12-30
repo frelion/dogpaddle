@@ -51,6 +51,12 @@ pub enum Expr {
     Coalesce(Vec<Expr>),
     /// Explicit/implicit lossless type cast between supported [`PgType`]s.
     Cast { expr: Box<Expr>, target: PgType },
+    /// PostgreSQL `NUMERIC(precision, scale)` typmod coercion (half-away-from-zero rounding + precision check).
+    NumericTypmod {
+        expr: Box<Expr>,
+        precision: i32,
+        scale: i32,
+    },
     /// Immutable scalar function call.
     Func { func: ScalarFunc, args: Vec<Expr> },
 }

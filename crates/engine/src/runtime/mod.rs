@@ -413,7 +413,7 @@ mod tests {
                 Value::Int64(2),
                 Value::Numeric(PgNumeric::parse("15.75").unwrap()),
                 Value::Numeric(PgNumeric::parse("5.25").unwrap()),
-                Value::Numeric(PgNumeric::parse("10.5").unwrap()),
+                Value::Numeric(PgNumeric::parse("10.50").unwrap()),
             ])]
         );
     }

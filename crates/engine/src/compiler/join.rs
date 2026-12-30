@@ -65,7 +65,7 @@ pub(super) fn build_join(
             if k.0.iter().any(Value::is_null) {
                 None
             } else {
-                Some((DbspRow(k), row.clone()))
+                Some((DbspRow(k.canonicalize_keys()), row.clone()))
             }
         });
 
@@ -77,7 +77,7 @@ pub(super) fn build_join(
             if k.0.iter().any(Value::is_null) {
                 None
             } else {
-                Some((DbspRow(k), row.clone()))
+                Some((DbspRow(k.canonicalize_keys()), row.clone()))
             }
         });
 

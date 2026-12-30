@@ -64,8 +64,15 @@ pub(super) fn build_bag_delete_sql(
             join_preds.push(format!("t.{ident} IS NULL"));
         } else {
             let alias = format!("r._dp_c{non_null_idx}");
-            join_preds.push(format!("t.{ident} = {alias}"));
-            part_cols.push(alias);
+            if c.pg_type == PgType::Numeric {
+                join_preds.push(format!(
+                    "t.{ident} = {alias} AND t.{ident}::text = {alias}::text"
+                ));
+                part_cols.push(format!("{alias}::text"));
+            } else {
+                join_preds.push(format!("t.{ident} = {alias}"));
+                part_cols.push(alias);
+            }
             non_null_idx += 1;
         }
     }
@@ -137,7 +144,7 @@ pub(super) fn build_keyed_upsert_sql(target_q: &str, cols: &[ColumnSpec], key_co
     let update_sets: Vec<String> = cols
         .iter()
         .enumerate()
-        .filter(|(i, _)| !key_set.contains(i))
+        .filter(|(i, c)| !key_set.contains(i) || c.pg_type == PgType::Numeric)
         .map(|(_, c)| {
             let ident = quote_ident(&c.name);
             format!("{ident} = EXCLUDED.{ident}")

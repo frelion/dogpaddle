@@ -1,6 +1,7 @@
 //! Dynamic [`LogicalPlan`] -> `dbsp::RootCircuit` compiler split orthogonally
 //! by operator family (`source`, `join`, `aggregate`, `setop`).
 
+mod agg_state;
 mod aggregate;
 mod join;
 mod setop;

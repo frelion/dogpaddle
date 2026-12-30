@@ -71,6 +71,21 @@ pub fn eval_expr(expr: &Expr, row: &Row) -> Result<Value, EvalError> {
             Ok(Value::Null)
         }
         Expr::Cast { expr, target } => eval_cast(eval_expr(expr, row)?, *target),
+        Expr::NumericTypmod {
+            expr,
+            precision,
+            scale,
+        } => match eval_expr(expr, row)? {
+            Value::Null => Ok(Value::Null),
+            Value::Numeric(n) => n
+                .apply_typmod(*precision, *scale)
+                .map(Value::Numeric)
+                .map_err(|e| EvalError::InvalidArgument(e.to_string())),
+            other => Err(EvalError::TypeMismatch {
+                op: "NUMERIC(p,s)",
+                detail: format!("expected numeric, got {other:?}"),
+            }),
+        },
         Expr::Func { func, args } => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -273,7 +288,7 @@ pub fn cmp_non_null(lv: &Value, rv: &Value) -> Result<Ordering, EvalError> {
         (Value::Int16(a), Value::Int16(b)) => Ok(a.cmp(b)),
         (Value::Int32(a), Value::Int32(b)) => Ok(a.cmp(b)),
         (Value::Int64(a), Value::Int64(b)) => Ok(a.cmp(b)),
-        (Value::Numeric(a), Value::Numeric(b)) => Ok(a.cmp(b)),
+        (Value::Numeric(a), Value::Numeric(b)) => Ok(a.cmp_value(b)),
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
         (Value::Bytea(a), Value::Bytea(b)) => Ok(a.cmp(b)),
         (Value::Date(a), Value::Date(b)) => Ok(a.cmp(b)),
@@ -287,8 +302,8 @@ pub fn cmp_non_null(lv: &Value, rv: &Value) -> Result<Ordering, EvalError> {
             Ok(t.cmp(&(i64::from(*d) * crate::types::datetime::US_PER_DAY)))
         }
         (a, b) if is_int(a) && is_int(b) => Ok(to_i64(a).cmp(&to_i64(b))),
-        (a, Value::Numeric(b)) if is_int(a) => Ok(PgNumeric::from_i64(to_i64(a)).cmp(b)),
-        (Value::Numeric(a), b) if is_int(b) => Ok(a.cmp(&PgNumeric::from_i64(to_i64(b)))),
+        (a, Value::Numeric(b)) if is_int(a) => Ok(PgNumeric::from_i64(to_i64(a)).cmp_value(b)),
+        (Value::Numeric(a), b) if is_int(b) => Ok(a.cmp_value(&PgNumeric::from_i64(to_i64(b)))),
         _ => Err(EvalError::TypeMismatch {
             op: "CMP",
             detail: format!("cannot compare {lv:?} and {rv:?}"),
@@ -374,7 +389,7 @@ mod tests {
                 .pg_div(&PgNumeric::from_i64(2), 0)
                 .unwrap()
                 .to_pg_string(),
-            "1.5"
+            "1.5000000000000000"
         );
         let huge = PgNumeric::parse("123456789012345678902381.123456").unwrap();
         assert_eq!(

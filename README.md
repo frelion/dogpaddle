@@ -72,7 +72,7 @@ SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删�
 
 真实的 PostgreSQL 18 + tmux 三分屏会话（约 36 秒）：左侧写入端做 `INSERT` / `UPDATE`（跨组迁移）/ `DELETE` 并演示 `ORDER BY` 被明确拒绝；右上为 DogPaddle 增量结果；右下为原生 SQL 全量重算对账。重新生成命令见 [`docs/demo/record_demo.py`](docs/demo/record_demo.py)。
 
-> 说明：`NUMERIC` 在增量结果中规范化显示为 `120.5`，原生 `SUM` 可能保留标度显示 `120.50`；数值完全相等（`EXCEPT ALL` 为 0 差异）。
+> 说明：`NUMERIC` 完整保留 PostgreSQL 18 的 `dscale`、`select_div_scale`、`NUMERIC(p, s)` 标度转换与 `::INT2/4/8` 四舍五入（远离零）语义，同时在 `GROUP BY`、`JOIN`、`DISTINCT` 与比较中遵循 `1.0 = 1.00` 的 SQL 数值等价性。
 
 ---
 

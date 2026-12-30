@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::Write;
+use std::hash::{Hash, Hasher};
 
 use rkyv::option::ArchivedOption;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -72,6 +73,30 @@ impl Value {
         match self {
             Value::Numeric(n) => Some(n),
             _ => None,
+        }
+    }
+
+    pub fn canonicalize_key(&self) -> Self {
+        match self {
+            Value::Numeric(n) => Value::Numeric(n.canonical_key()),
+            other => other.clone(),
+        }
+    }
+
+    pub fn eq_sql_key(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Numeric(a), Value::Numeric(b)) => a.cmp_value(b) == Ordering::Equal,
+            _ => self == other,
+        }
+    }
+
+    pub fn hash_sql_key<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Value::Numeric(n) => {
+                self.variant_rank().hash(state);
+                n.hash_value(state);
+            }
+            other => other.hash(state),
         }
     }
 
@@ -195,6 +220,40 @@ impl Row {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn canonicalize_keys(&self) -> Self {
+        Self(self.0.iter().map(Value::canonicalize_key).collect())
+    }
+
+    pub fn extract_numeric_dscales(&self) -> Vec<i32> {
+        let mut out = Vec::new();
+        for v in &self.0 {
+            if let Value::Numeric(n) = v {
+                out.push(n.dscale());
+            }
+        }
+        out
+    }
+
+    pub fn restore_numeric_dscales(&self, dscales: &[i32]) -> Self {
+        if dscales.is_empty() {
+            return self.clone();
+        }
+        let mut idx = 0usize;
+        let out = self
+            .0
+            .iter()
+            .map(|v| match v {
+                Value::Numeric(n) => {
+                    let d = dscales.get(idx).copied().unwrap_or_else(|| n.dscale());
+                    idx += 1;
+                    Value::Numeric(n.with_dscale(d))
+                }
+                other => other.clone(),
+            })
+            .collect();
+        Self(out)
     }
 }
 

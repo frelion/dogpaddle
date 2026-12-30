@@ -682,6 +682,141 @@ def test_m4_1_sql_extensions(c: PgCluster) -> None:
     print("  -> PASS (CTEs, FROM subquery, RIGHT/FULL JOIN, DISTINCT aggs, UNION, IN/BETWEEN/LIKE, scalar funcs)")
 
 
+def _verify_exact_text(
+    c: PgCluster,
+    view_name: str,
+    query_sql: str,
+    label: str,
+    skip_text_cols: set[str] | None = None,
+) -> None:
+    skip = skip_text_cols or set()
+    cols = [
+        line.strip()
+        for line in c.sql(
+            f"SELECT attname FROM pg_attribute "
+            f"WHERE attrelid = 'public.{view_name}'::regclass AND attnum > 0 AND NOT attisdropped "
+            f"ORDER BY attnum"
+        ).splitlines()
+        if line.strip()
+    ]
+    cast_expr = ", ".join(f'"{col}"' if col in skip else f'"{col}"::text' for col in cols)
+    diff = c.sql(
+        f"""
+        SELECT count(*) FROM (
+            (SELECT {cast_expr} FROM public.{view_name} EXCEPT ALL
+             SELECT {cast_expr} FROM ({query_sql}) _ref)
+            UNION ALL
+            (SELECT {cast_expr} FROM ({query_sql}) _ref EXCEPT ALL
+             SELECT {cast_expr} FROM public.{view_name})
+        ) d
+        """
+    )
+    if diff != "0":
+        got = c.sql(f"SELECT {cast_expr} FROM public.{view_name} ORDER BY 1, 2")
+        exp = c.sql(f"SELECT {cast_expr} FROM ({query_sql}) _ref ORDER BY 1, 2")
+        raise AssertionError(
+            f"[{label}] {view_name} exact ::text mismatch (diff={diff}):\nGOT:\n{got}\nEXP:\n{exp}"
+        )
+
+
+def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
+    print("[Correctness] Testing full PG 18 NUMERIC semantics (dscale, div, typmod, int cast, keys, bag delete)...")
+    c.sql(
+        """
+        CREATE TABLE public.t_num_fin (
+            id INT PRIMARY KEY,
+            grp NUMERIC,
+            amt NUMERIC(20, 6),
+            raw_num NUMERIC
+        );
+        CREATE TABLE public.t_num_dim (
+            k NUMERIC PRIMARY KEY,
+            label TEXT
+        );
+        INSERT INTO public.t_num_dim VALUES (1.0, 'one'), (2.00, 'two');
+        INSERT INTO public.t_num_fin VALUES
+            (1, 1.0,    4000000000000.000000, 1.0),
+            (2, 1.0000, 0.000000,             1.0000),
+            (3, 2.0,    -1.235000,            -1.235),
+            (4, 2.00,   0.500000,             -125),
+            (5, 3.0,    2.500000,             -0.5),
+            (6, 3.00,   0.000000,             2.5);
+        """
+    )
+    exact_views = {
+        "st_num_expr": (
+            "SELECT id, amt / 3 AS q_div, (amt + 0.00::numeric) * 1.00::numeric AS chain_mul, "
+            "(amt / 3)::numeric(20, 2) AS rounded, (amt / 3)::int8 AS rounded_i8, "
+            "raw_num::numeric(5, -1) AS neg_scale, raw_num::int4 AS ri4 "
+            "FROM public.t_num_fin"
+        ),
+        "st_num_grp_exact": (
+            "SELECT grp, SUM(amt) AS s_amt, AVG(amt) AS a_amt, COUNT(*) AS cnt "
+            "FROM public.t_num_fin GROUP BY grp"
+        ),
+        "st_num_join": (
+            "SELECT f.id, f.raw_num, d.k, d.label "
+            "FROM public.t_num_fin f JOIN public.t_num_dim d ON f.raw_num = d.k"
+        ),
+        "st_num_bag": (
+            "SELECT raw_num FROM public.t_num_fin"
+        ),
+    }
+    # PG GROUP BY chooses an arbitrary representative dscale for the key column; DogPaddle deterministically picks max(dscale).
+    skip_cols = {"st_num_grp_exact": {"grp"}}
+    flex_views = {
+        "st_num_grp_dist": (
+            "SELECT grp, grp / 3 AS grp_div, COUNT(*) AS cnt, COUNT(DISTINCT raw_num) AS cd, "
+            "SUM(DISTINCT raw_num) AS sd, AVG(DISTINCT raw_num) AS ad, "
+            "MIN(raw_num) AS mn, MAX(raw_num) AS mx "
+            "FROM public.t_num_fin GROUP BY grp"
+        ),
+        "st_num_distinct": "SELECT DISTINCT raw_num FROM public.t_num_fin",
+    }
+    all_views = {**exact_views, **flex_views}
+    names = _create_views(c, all_views)
+    _verify_views(c, all_views, "num-init")
+    for name, qsql in exact_views.items():
+        _verify_exact_text(c, name, qsql, "num-init-text", skip_cols.get(name))
+    assert c.sql("SELECT q_div::text FROM public.st_num_expr WHERE id = 1") == "1333333333333.333333"
+    assert c.sql("SELECT q_div::text FROM public.st_num_expr WHERE id = 2") == "0." + "0" * 20
+    assert c.sql("SELECT count(*)::text FROM public.st_num_distinct WHERE raw_num = 1") == "1"
+    assert c.sql("SELECT raw_num::text FROM public.st_num_distinct WHERE raw_num = 1") == "1.0000"
+    assert c.sql("SELECT grp::text FROM public.st_num_grp_exact WHERE grp = 1") == "1.0000"
+
+    # In-place dscale-only update 1.0 -> 1.00 on id=1, plus delete of high-scale row id=2.
+    c.sql(
+        """
+        BEGIN;
+        UPDATE public.t_num_fin SET raw_num = 1.00 WHERE id = 1;
+        DELETE FROM public.t_num_fin WHERE id = 2;
+        COMMIT;
+        """
+    )
+    _verify_views(c, all_views, "num-mut1")
+    for name, qsql in exact_views.items():
+        _verify_exact_text(c, name, qsql, "num-mut1-text", skip_cols.get(name))
+    assert c.sql("SELECT raw_num::text FROM public.st_num_distinct WHERE raw_num = 1") == "1.00"
+    assert c.sql("SELECT raw_num::text FROM public.st_num_join WHERE id = 1") == "1.00"
+    assert c.sql("SELECT k::text FROM public.st_num_join WHERE id = 1") == "1.0"
+    assert c.sql("SELECT grp::text FROM public.st_num_grp_exact WHERE grp = 1") == "1.0"
+
+    # Delete BOTH 1.0 and 1.00 in a single transaction to stress exact-scale bag DELETE & keyed UPSERT.
+    c.sql(
+        """
+        INSERT INTO public.t_num_fin VALUES (7, 1.0, 0.00, 1.0), (8, 1.00, 0.00, 1.00);
+        """
+    )
+    _verify_views(c, all_views, "num-mut2-ins")
+    c.sql("DELETE FROM public.t_num_fin WHERE id IN (7, 8);")
+    _verify_views(c, all_views, "num-mut2-del")
+    for name, qsql in exact_views.items():
+        _verify_exact_text(c, name, qsql, "num-mut2-del-text", skip_cols.get(name))
+
+    _drop_views(c, names, "NUMERIC")
+    print("  -> PASS (exact dscale, select_div_scale, numeric(p,s), ::int4/8, 1.0=1.00 keys, bag delete)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -692,6 +827,7 @@ def main() -> None:
         test_guards_ddl_fuse_refresh_and_observability(c)
         test_having_and_temporal_uuid(c)
         test_m4_1_sql_extensions(c)
+        test_numeric_full_pg18_semantics(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

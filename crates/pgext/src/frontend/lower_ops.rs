@@ -30,6 +30,36 @@ pub(super) fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Exp
             target,
         });
     }
+    if f.name == "numeric"
+        && f.result_type_oid == 1700
+        && f.arg_type_oids.as_slice() == [1700, 23]
+        && args.len() == 2
+    {
+        let typmod_expr = args.pop().unwrap();
+        let val_expr = args.pop().unwrap();
+        let typmod = match typmod_expr {
+            Expr::Literal(Value::Int32(tm)) => tm,
+            _ => return Err("dynamic NUMERIC typmod is not supported".to_string()),
+        };
+        if typmod == -1 {
+            return Ok(val_expr);
+        }
+        if typmod < 4 {
+            return Err(format!("invalid NUMERIC typmod {typmod}"));
+        }
+        let raw = typmod - 4;
+        let precision = (raw >> 16) & 0xFFFF;
+        // PG 18 stores scale as an 11-bit signed two's-complement integer (-1000..=1000).
+        let scale = ((raw & 0x7FF) ^ 0x400) - 0x400;
+        if precision < 1 {
+            return Err(format!("invalid NUMERIC precision {precision}"));
+        }
+        return Ok(Expr::NumericTypmod {
+            expr: Box::new(val_expr),
+            precision,
+            scale,
+        });
+    }
     let tys = &f.arg_type_oids;
     let func = match (f.name.as_str(), tys.as_slice()) {
         ("lower", &[t]) if is_text_oid(t) => {

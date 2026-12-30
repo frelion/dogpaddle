@@ -729,3 +729,261 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
     assert!(full_rows.contains(&Row::new(vec![Value::Int64(3), Value::Null, Value::Null, Value::Null])));
     assert!(full_rows.contains(&Row::new(vec![Value::Null, Value::Null, Value::Int64(100), Value::Int64(10)])));
 }
+
+#[test]
+fn numeric_dscale_update_join_group_distinct_semantics() {
+    let num = |s: &str| Value::Numeric(PgNumeric::parse(s).unwrap());
+    let src_spec = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>| SourceTableSpec {
+        source_id,
+        relid: (source_id + 1) as u32,
+        schema: "public".into(),
+        table: table.into(),
+        columns: cols
+            .into_iter()
+            .map(|(n, t)| ColumnSpec {
+                name: n.into(),
+                pg_type: t,
+            })
+            .collect(),
+        pk_col_indices: Some(vec![0]),
+    };
+
+    // 1. UPDATE 1.0 -> 1.00 must NOT cancel in OrdZSet; v / 3 updates with dscale.
+    let div_plan = LogicalPlan {
+        sources: vec![src_spec(
+            0,
+            "t_num",
+            vec![("id", PgType::Int8), ("v", PgType::Numeric)],
+        )],
+        output_columns: vec![
+            ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "v".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "q".into(), pg_type: PgType::Numeric },
+        ],
+        root: PlanNode::Project {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            exprs: vec![
+                Expr::Column(0),
+                Expr::Column(1),
+                Expr::Binary {
+                    op: BinaryOp::Div,
+                    left: Box::new(Expr::Column(1)),
+                    right: Box::new(Expr::Literal(num("3"))),
+                },
+            ],
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &div_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![(
+            0,
+            SourceMutation::MapInsert {
+                pk: Row::new(vec![Value::Int64(1)]),
+                row: Row::new(vec![Value::Int64(1), num("4000000000000")]),
+            },
+        )])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    let row0 = mv.keys().next().unwrap();
+    assert_eq!(row0.get(2).to_pg_text().as_deref(), Some("1333333333333.3333"));
+
+    handles
+        .push_mutations(vec![(
+            0,
+            SourceMutation::MapUpdate {
+                pk: Row::new(vec![Value::Int64(1)]),
+                patch: RowPatch::new(vec![None, Some(num("4000000000000.000000"))]),
+            },
+        )])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    let row1 = mv.keys().next().unwrap();
+    assert_eq!(row1.get(1).to_pg_text().as_deref(), Some("4000000000000.000000"));
+    assert_eq!(row1.get(2).to_pg_text().as_deref(), Some("1333333333333.333333"));
+    dbsp.kill().unwrap();
+
+    // 2. GROUP BY coalesces 1.0 & 1.00, keeps max_dscale, retracts dscale cleanly,
+    //    and deduplicates COUNT/SUM/AVG(DISTINCT).
+    let agg_plan = LogicalPlan {
+        sources: vec![src_spec(
+            0,
+            "t_grp",
+            vec![("id", PgType::Int8), ("g", PgType::Numeric)],
+        )],
+        output_columns: vec![
+            ColumnSpec { name: "g".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "cd".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "sd".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "ad".into(), pg_type: PgType::Numeric },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![Expr::Column(1)],
+            aggs: vec![
+                AggSpec {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    input_type: None,
+                    output_type: PgType::Int8,
+                    distinct: false,
+                },
+                AggSpec {
+                    func: AggFunc::Count,
+                    arg: Some(Expr::Column(1)),
+                    input_type: Some(PgType::Numeric),
+                    output_type: PgType::Int8,
+                    distinct: true,
+                },
+                AggSpec {
+                    func: AggFunc::Sum,
+                    arg: Some(Expr::Column(1)),
+                    input_type: Some(PgType::Numeric),
+                    output_type: PgType::Numeric,
+                    distinct: true,
+                },
+                AggSpec {
+                    func: AggFunc::Avg,
+                    arg: Some(Expr::Column(1)),
+                    input_type: Some(PgType::Numeric),
+                    output_type: PgType::Numeric,
+                    distinct: true,
+                },
+            ],
+            output_exprs: vec![
+                Expr::Column(0),
+                Expr::Column(1),
+                Expr::Column(2),
+                Expr::Column(3),
+                Expr::Column(4),
+            ],
+            having: None,
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &agg_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.0000")]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    let r = mv.keys().next().unwrap();
+    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0000"));
+    assert_eq!(r.get(1), &Value::Int64(2));
+    assert_eq!(r.get(2), &Value::Int64(1));
+    assert_eq!(r.get(3).to_pg_text().as_deref(), Some("1.0000"));
+    assert_eq!(r.get(4).to_pg_text().as_deref(), Some("1.00000000000000000000"));
+
+    handles
+        .push_mutations(vec![(
+            0,
+            SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) },
+        )])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    let r = mv.keys().next().unwrap();
+    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0"));
+    assert_eq!(r.get(1), &Value::Int64(1));
+    dbsp.kill().unwrap();
+
+    // 3. DISTINCT deduplicates 1.0 and 1.0000, shrinks back to 1.0 on delete.
+    let dist_plan = LogicalPlan {
+        sources: vec![src_spec(
+            0,
+            "t_dist",
+            vec![("id", PgType::Int8), ("v", PgType::Numeric)],
+        )],
+        output_columns: vec![ColumnSpec { name: "v".into(), pg_type: PgType::Numeric }],
+        root: PlanNode::Distinct {
+            input: Box::new(PlanNode::Project {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                exprs: vec![Expr::Column(1)],
+            }),
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &dist_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.0000")]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    assert_eq!(mv.keys().next().unwrap().get(0).to_pg_text().as_deref(), Some("1.0000"));
+    handles
+        .push_mutations(vec![(0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) })])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    assert_eq!(mv.keys().next().unwrap().get(0).to_pg_text().as_deref(), Some("1.0"));
+    dbsp.kill().unwrap();
+
+    // 4. JOIN matches 1.0 with 1.00 while preserving both payload dscales.
+    let join_plan = LogicalPlan {
+        sources: vec![
+            src_spec(0, "jl", vec![("id", PgType::Int8), ("k", PgType::Numeric)]),
+            src_spec(1, "jr", vec![("id", PgType::Int8), ("k", PgType::Numeric)]),
+        ],
+        output_columns: vec![
+            ColumnSpec { name: "lk".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "rk".into(), pg_type: PgType::Numeric },
+        ],
+        root: PlanNode::Project {
+            input: Box::new(PlanNode::Join {
+                kind: JoinKind::Inner,
+                left: Box::new(PlanNode::Scan { source_id: 0 }),
+                right: Box::new(PlanNode::Scan { source_id: 1 }),
+                left_keys: vec![Expr::Column(1)],
+                right_keys: vec![Expr::Column(1)],
+                left_arity: 2,
+                right_arity: 2,
+            }),
+            exprs: vec![Expr::Column(1), Expr::Column(3)],
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &join_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0")]) }),
+            (1, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.000")]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    let r = mv.keys().next().unwrap();
+    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0"));
+    assert_eq!(r.get(1).to_pg_text().as_deref(), Some("1.000"));
+    dbsp.kill().unwrap();
+}

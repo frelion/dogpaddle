@@ -1,11 +1,20 @@
-//! Arbitrary-precision canonical PostgreSQL `NUMERIC`.
+//! Arbitrary-precision PostgreSQL `NUMERIC` preserving display scale (`dscale`).
 //!
 //! Representation invariants:
-//! - Zero: `sign == 0`, `msb_exp == 0`, `digits.is_empty()`.
+//! - Zero: `sign == 0`, `msb_exp == 0`, `digits.is_empty()`, `dscale >= 0`.
 //! - Non-zero: `sign` is `-1` or `+1`; `digits` holds decimal digits `0..=9`
 //!   with `digits[0] != 0` and `*digits.last().unwrap() != 0`; `msb_exp` is
 //!   the power of 10 of `digits[0]`, so
-//!   `value = sign * int(digits) * 10^(msb_exp - (digits.len() - 1))`.
+//!   `value = sign * int(digits) * 10^(msb_exp - (digits.len() - 1))`;
+//!   `dscale >= canonical_scale() >= 0`.
+//!
+//! Storage identity (`Eq`/`Ord`/`Hash` and `ArchivedPgNumeric`) compares numeric
+//! value first (`sign`, `msb_exp`, `digits`) and `dscale` as a deterministic
+//! tie-breaker so DBSP `OrdZSet` distinguishes `1.0` from `1.00`.
+//! SQL value comparisons MUST use [`PgNumeric::cmp_value`].
+
+#[path = "numeric_ops.rs"]
+mod ops;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -30,9 +39,10 @@ use super::ValueError;
     serde::Deserialize,
 )]
 pub struct PgNumeric {
-    sign: i8,
-    msb_exp: i32,
-    digits: Vec<u8>,
+    pub(super) sign: i8,
+    pub(super) msb_exp: i32,
+    pub(super) dscale: i32,
+    pub(super) digits: Vec<u8>,
 }
 
 fn cmp_canonical(
@@ -66,12 +76,16 @@ impl ArchivedPgNumeric {
             other.msb_exp,
             &other.digits,
         )
+        .then_with(|| self.dscale.cmp(&other.dscale))
     }
 }
 
 impl PartialEq for PgNumeric {
     fn eq(&self, other: &Self) -> bool {
-        self.sign == other.sign && self.msb_exp == other.msb_exp && self.digits == other.digits
+        self.sign == other.sign
+            && self.msb_exp == other.msb_exp
+            && self.dscale == other.dscale
+            && self.digits == other.digits
     }
 }
 
@@ -85,22 +99,15 @@ impl PartialOrd for PgNumeric {
 
 impl Ord for PgNumeric {
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_canonical(
-            self.sign,
-            self.msb_exp,
-            &self.digits,
-            other.sign,
-            other.msb_exp,
-            &other.digits,
-        )
+        self.cmp_value(other)
+            .then_with(|| self.dscale.cmp(&other.dscale))
     }
 }
 
 impl Hash for PgNumeric {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.sign.hash(state);
-        self.msb_exp.hash(state);
-        self.digits.hash(state);
+        self.hash_value(state);
+        self.dscale.hash(state);
     }
 }
 
@@ -108,6 +115,7 @@ impl PartialEq for ArchivedPgNumeric {
     fn eq(&self, other: &Self) -> bool {
         self.sign == other.sign
             && self.msb_exp == other.msb_exp
+            && self.dscale == other.dscale
             && self.digits.as_slice() == other.digits.as_slice()
     }
 }
@@ -130,6 +138,7 @@ impl Ord for ArchivedPgNumeric {
             other.msb_exp,
             other.digits.as_slice(),
         )
+        .then_with(|| self.dscale.cmp(&other.dscale))
     }
 }
 
@@ -138,12 +147,62 @@ impl PgNumeric {
         Self::default()
     }
 
+    pub fn zero_with_dscale(dscale: i32) -> Self {
+        Self {
+            sign: 0,
+            msb_exp: 0,
+            dscale: dscale.max(0),
+            digits: Vec::new(),
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
         self.sign == 0
     }
 
+    pub fn dscale(&self) -> i32 {
+        self.dscale
+    }
+
+    pub fn with_dscale(&self, dscale: i32) -> Self {
+        Self {
+            sign: self.sign,
+            msb_exp: self.msb_exp,
+            dscale: dscale.max(self.canonical_scale()).max(0),
+            digits: self.digits.clone(),
+        }
+    }
+
+    pub fn canonical_key(&self) -> Self {
+        Self {
+            sign: self.sign,
+            msb_exp: self.msb_exp,
+            dscale: self.canonical_scale(),
+            digits: self.digits.clone(),
+        }
+    }
+
+    /// Compare SQL numeric value ignoring `dscale` (`1.0 == 1.00`, `0 == -0.00`).
+    pub fn cmp_value(&self, other: &Self) -> Ordering {
+        cmp_canonical(
+            self.sign,
+            self.msb_exp,
+            &self.digits,
+            other.sign,
+            other.msb_exp,
+            &other.digits,
+        )
+    }
+
+    /// Hash SQL numeric value ignoring `dscale` (consistent with [`PgNumeric::cmp_value`]).
+    pub fn hash_value<H: Hasher>(&self, state: &mut H) {
+        self.sign.hash(state);
+        self.msb_exp.hash(state);
+        self.digits.hash(state);
+    }
+
     /// Parse PostgreSQL text-format `NUMERIC` (e.g. `"0"`, `"-12.3400"`, `"1e-5"`).
-    /// Rejects `NaN`, `Infinity`, and `-Infinity` fail-closed.
+    /// Preserves `dscale` including trailing zeros and rejects `NaN`/`Infinity` fail-closed.
     pub fn parse(raw: &str) -> Result<Self, ValueError> {
         let s = raw.trim();
         if s.is_empty() {
@@ -201,9 +260,15 @@ impl PgNumeric {
             raw_digits.push(b - b'0');
         }
 
+        let dscale_i64 = (frac_part.len() as i64)
+            .checked_sub(explicit_exp)
+            .ok_or_else(|| ValueError::NumericExponentOverflow(raw.to_string()))?;
+        let dscale = i32::try_from(dscale_i64.max(0))
+            .map_err(|_| ValueError::NumericExponentOverflow(raw.to_string()))?;
+
         let first_nz = match raw_digits.iter().position(|&d| d != 0) {
             Some(pos) => pos,
-            None => return Ok(Self::zero()),
+            None => return Ok(Self::zero_with_dscale(dscale)),
         };
         let last_nz = raw_digits
             .iter()
@@ -214,19 +279,22 @@ impl PgNumeric {
         let msb_exp_i64 = (int_part.len() as i64) - 1 - (first_nz as i64) + explicit_exp;
         let msb_exp = i32::try_from(msb_exp_i64)
             .map_err(|_| ValueError::NumericExponentOverflow(raw.to_string()))?;
+        let lsb_exp = msb_exp - ((digits.len() as i32) - 1);
+        let canonical_scale = (-lsb_exp).max(0);
 
         Ok(Self {
             sign: if neg { -1 } else { 1 },
             msb_exp,
+            dscale: dscale.max(canonical_scale),
             digits,
         })
     }
 
     pub fn from_i64(v: i64) -> Self {
-        Self::from_bigint_and_lsb_exp(BigInt::from(v), 0)
+        Self::from_bigint_and_lsb_exp_with_dscale(BigInt::from(v), 0, 0)
     }
 
-    fn to_bigint_and_lsb_exp(&self) -> (BigInt, i32) {
+    pub(super) fn to_bigint_and_lsb_exp(&self) -> (BigInt, i32) {
         if self.sign == 0 {
             return (BigInt::zero(), 0);
         }
@@ -240,9 +308,13 @@ impl PgNumeric {
         (val, lsb_exp)
     }
 
-    fn from_bigint_and_lsb_exp(val: BigInt, lsb_exp: i32) -> Self {
+    pub(super) fn from_bigint_and_lsb_exp_with_dscale(
+        val: BigInt,
+        lsb_exp: i32,
+        dscale: i32,
+    ) -> Self {
         if val.is_zero() {
-            return Self::zero();
+            return Self::zero_with_dscale(dscale);
         }
         let sign = if val.sign() == Sign::Minus { -1 } else { 1 };
         let s = val.abs().to_string();
@@ -254,94 +326,13 @@ impl PgNumeric {
         }
         let new_lsb = lsb_exp + trailing_zeros;
         let msb_exp = new_lsb + (digits.len() as i32) - 1;
+        let canonical_scale = (-new_lsb).max(0);
         Self {
             sign,
             msb_exp,
+            dscale: dscale.max(canonical_scale).max(0),
             digits,
         }
-    }
-
-    pub fn checked_add(&self, other: &Self) -> Self {
-        if self.is_zero() {
-            return other.clone();
-        }
-        if other.is_zero() {
-            return self.clone();
-        }
-        let (a_int, a_exp) = self.to_bigint_and_lsb_exp();
-        let (b_int, b_exp) = other.to_bigint_and_lsb_exp();
-        let common_exp = a_exp.min(b_exp);
-        let a_scaled = if a_exp > common_exp {
-            a_int * BigInt::from(10u8).pow((a_exp - common_exp) as u32)
-        } else {
-            a_int
-        };
-        let b_scaled = if b_exp > common_exp {
-            b_int * BigInt::from(10u8).pow((b_exp - common_exp) as u32)
-        } else {
-            b_int
-        };
-        Self::from_bigint_and_lsb_exp(a_scaled + b_scaled, common_exp)
-    }
-
-    pub fn checked_sub(&self, other: &Self) -> Self {
-        self.checked_add(&other.negate())
-    }
-
-    pub fn checked_mul(&self, other: &Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self::zero();
-        }
-        let (a_int, a_exp) = self.to_bigint_and_lsb_exp();
-        let (b_int, b_exp) = other.to_bigint_and_lsb_exp();
-        Self::from_bigint_and_lsb_exp(a_int * b_int, a_exp + b_exp)
-    }
-
-    pub fn negate(&self) -> Self {
-        if self.is_zero() {
-            Self::zero()
-        } else {
-            Self {
-                sign: -self.sign,
-                msb_exp: self.msb_exp,
-                digits: self.digits.clone(),
-            }
-        }
-    }
-
-    pub fn mul_i64(&self, weight: i64) -> Self {
-        if self.is_zero() || weight == 0 {
-            return Self::zero();
-        }
-        if weight == 1 {
-            return self.clone();
-        }
-        if weight == -1 {
-            return self.negate();
-        }
-        let (val, lsb_exp) = self.to_bigint_and_lsb_exp();
-        Self::from_bigint_and_lsb_exp(val * BigInt::from(weight), lsb_exp)
-    }
-
-    /// Base-10000 `(weight, first_digit)` matching PostgreSQL `numeric.c::NumericVar`.
-    fn pg_base10000_head(&self) -> (i32, i32) {
-        if self.sign == 0 {
-            return (0, 0);
-        }
-        let weight = self.msb_exp.div_euclid(4);
-        let mut first_digit = 0i32;
-        let group_start_exp = weight * 4 + 3;
-        for offset in 0..4i32 {
-            let exp = group_start_exp - offset;
-            let d = if exp > self.msb_exp {
-                0
-            } else {
-                let idx = (self.msb_exp - exp) as usize;
-                self.digits.get(idx).copied().unwrap_or(0) as i32
-            };
-            first_digit = first_digit * 10 + d;
-        }
-        (weight, first_digit)
     }
 
     /// Canonical display scale (`max(0, -lsb_exp)`).
@@ -353,56 +344,17 @@ impl PgNumeric {
         (-lsb_exp).max(0)
     }
 
-    /// PostgreSQL 18 `numeric_div` (`select_div_scale` + half-away-from-zero rounding).
-    pub fn pg_div(&self, other: &Self, min_dscale: i32) -> Result<Self, ValueError> {
-        if other.is_zero() {
-            return Err(ValueError::InvalidNumeric("division by zero".to_string()));
-        }
-        if self.is_zero() {
-            return Ok(Self::zero());
-        }
-
-        // Match PG 18 `src/include/utils/numeric.h` & `numeric.c::select_div_scale`.
-        const NUMERIC_MIN_SIG_DIGITS: i32 = 16;
-        const NUMERIC_MIN_DISPLAY_SCALE: i32 = 0;
-        const DEC_DIGITS: i32 = 4;
-
-        let (weight1, first1) = self.pg_base10000_head();
-        let (weight2, first2) = other.pg_base10000_head();
-        let mut qweight = weight1 - weight2;
-        if first1 <= first2 {
-            qweight -= 1;
-        }
-        let rscale = (NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS)
-            .max(self.canonical_scale())
-            .max(other.canonical_scale())
-            .max(min_dscale)
-            .max(NUMERIC_MIN_DISPLAY_SCALE);
-
-        let (a_int, a_exp) = self.to_bigint_and_lsb_exp();
-        let (b_int, b_exp) = other.to_bigint_and_lsb_exp();
-        let res_neg = (self.sign < 0) ^ (other.sign < 0);
-        let mut num = a_int.abs();
-        let mut den = b_int.abs();
-        let shift = (a_exp - b_exp) + rscale;
-        if shift >= 0 {
-            num *= BigInt::from(10u8).pow(shift as u32);
-        } else {
-            den *= BigInt::from(10u8).pow((-shift) as u32);
-        }
-
-        let mut quot = &num / &den;
-        let rem = &num % &den;
-        if (&rem << 1) >= den {
-            quot += 1u8;
-        }
-        let signed_quot = if res_neg { -quot } else { quot };
-        Ok(Self::from_bigint_and_lsb_exp(signed_quot, -rscale))
-    }
-
     pub fn to_pg_string(&self) -> String {
         if self.sign == 0 {
-            return "0".to_string();
+            if self.dscale == 0 {
+                return "0".to_string();
+            }
+            let mut out = String::with_capacity(2 + self.dscale as usize);
+            out.push_str("0.");
+            for _ in 0..self.dscale {
+                out.push('0');
+            }
+            return out;
         }
         let mut out = String::new();
         if self.sign < 0 {
@@ -410,13 +362,14 @@ impl PgNumeric {
         }
         let len = self.digits.len() as i32;
         let lsb_exp = self.msb_exp - (len - 1);
-        if lsb_exp >= 0 {
+        let frac_emitted = if lsb_exp >= 0 {
             for &d in &self.digits {
                 out.push((b'0' + d) as char);
             }
             for _ in 0..lsb_exp {
                 out.push('0');
             }
+            0
         } else if self.msb_exp >= 0 {
             let int_len = (self.msb_exp + 1) as usize;
             for &d in &self.digits[..int_len] {
@@ -426,13 +379,24 @@ impl PgNumeric {
             for &d in &self.digits[int_len..] {
                 out.push((b'0' + d) as char);
             }
+            (self.digits.len() - int_len) as i32
         } else {
             out.push_str("0.");
-            for _ in 0..(-self.msb_exp - 1) {
+            let leading_zeros = -self.msb_exp - 1;
+            for _ in 0..leading_zeros {
                 out.push('0');
             }
             for &d in &self.digits {
                 out.push((b'0' + d) as char);
+            }
+            leading_zeros + len
+        };
+        if self.dscale > frac_emitted {
+            if frac_emitted == 0 {
+                out.push('.');
+            }
+            for _ in 0..(self.dscale - frac_emitted) {
+                out.push('0');
             }
         }
         out
@@ -446,78 +410,5 @@ impl fmt::Display for PgNumeric {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numeric_canonical_equality_and_archived_ordering() {
-        assert_eq!(
-            PgNumeric::parse("0").unwrap(),
-            PgNumeric::parse("-0.000").unwrap()
-        );
-        assert_eq!(
-            PgNumeric::parse("1.0").unwrap(),
-            PgNumeric::parse("1.0000").unwrap()
-        );
-        assert_eq!(
-            PgNumeric::parse("0012.3400").unwrap(),
-            PgNumeric::parse("12.34").unwrap()
-        );
-        assert_eq!(
-            PgNumeric::parse("1.23e2").unwrap(),
-            PgNumeric::parse("123").unwrap()
-        );
-
-        let mut vals: Vec<PgNumeric> = [
-            "100",
-            "-100",
-            "-10.5",
-            "-10.05",
-            "-0.001",
-            "0",
-            "0.001",
-            "0.01",
-            "1.2",
-            "1.23",
-            "9.99",
-            "10",
-            "9999999999999999999999999999999999999999.1234567890123456789",
-        ]
-        .into_iter()
-        .map(|s| PgNumeric::parse(s).unwrap())
-        .collect();
-
-        vals.sort();
-        let archived_bytes: Vec<_> = vals
-            .iter()
-            .map(|v| rkyv::to_bytes::<_, 256>(v).unwrap())
-            .collect();
-        for i in 0..vals.len() {
-            for j in 0..vals.len() {
-                // SAFETY: bytes were just produced by `rkyv::to_bytes::<_, 256>` on `PgNumeric`.
-                let ai = unsafe { rkyv::archived_root::<PgNumeric>(&archived_bytes[i]) };
-                let aj = unsafe { rkyv::archived_root::<PgNumeric>(&archived_bytes[j]) };
-                assert_eq!(vals[i].cmp(&vals[j]), ai.cmp(aj));
-                assert_eq!(vals[i].cmp(&vals[j]), ai.cmp_unarchived(&vals[j]));
-            }
-        }
-    }
-
-    #[test]
-    fn numeric_exact_arithmetic_and_non_finite_rejected() {
-        let a = PgNumeric::parse("123456789012345678901234567890.000123456789").unwrap();
-        let b = PgNumeric::parse("-123456789012345678901234567890.000123456788").unwrap();
-        assert_eq!(a.checked_add(&b).to_pg_string(), "0.000000000001");
-
-        let c = PgNumeric::parse("19.95").unwrap();
-        assert_eq!(c.mul_i64(3).to_pg_string(), "59.85");
-        assert_eq!(c.mul_i64(-3).checked_add(&c.mul_i64(3)), PgNumeric::zero());
-
-        for bad in ["NaN", "nan", "Infinity", "-Infinity", "inf", "-inf"] {
-            assert!(matches!(
-                PgNumeric::parse(bad),
-                Err(ValueError::NonFiniteNumeric(_))
-            ));
-        }
-    }
-}
+#[path = "numeric_tests.rs"]
+mod tests;

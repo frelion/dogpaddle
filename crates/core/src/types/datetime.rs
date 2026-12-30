@@ -346,6 +346,9 @@ fn extract_from_parts(field: &str, days: i32, day_us: i64) -> Result<crate::type
 }
 
 pub(crate) fn extract_date(field: &str, days: i32) -> Result<crate::types::PgNumeric, String> {
+    if field.eq_ignore_ascii_case("epoch") {
+        return Ok(crate::types::PgNumeric::from_i64(i64::from(days) * 86_400));
+    }
     extract_from_parts(field, days, 0)
 }
 
@@ -416,15 +419,16 @@ mod tests {
         assert_eq!(extract_timestamp("quarter", ts).unwrap().to_pg_string(), "2");
         assert_eq!(extract_timestamp("dow", ts).unwrap().to_pg_string(), "0");
         assert_eq!(extract_timestamp("isodow", ts).unwrap().to_pg_string(), "7");
-        assert_eq!(extract_timestamp("second", ts).unwrap().to_pg_string(), "42.125");
-        assert_eq!(extract_timestamp("milliseconds", ts).unwrap().to_pg_string(), "42125");
+        assert_eq!(extract_timestamp("second", ts).unwrap().to_pg_string(), "42.125000");
+        assert_eq!(extract_timestamp("milliseconds", ts).unwrap().to_pg_string(), "42125.000");
         assert_eq!(extract_timestamp("microseconds", ts).unwrap().to_pg_string(), "42125000");
 
         let leap = parse_pg_date("2024-12-31").unwrap();
         assert_eq!(extract_date("doy", leap).unwrap().to_pg_string(), "366");
         assert_eq!(extract_date("hour", leap).unwrap().to_pg_string(), "0");
+        assert_eq!(extract_date("epoch", leap).unwrap().to_pg_string(), "1735603200");
         let pre = parse_pg_timestamp("1969-12-31 23:59:59.5").unwrap();
-        assert_eq!(extract_timestamp("epoch", pre).unwrap().to_pg_string(), "-0.5");
+        assert_eq!(extract_timestamp("epoch", pre).unwrap().to_pg_string(), "-0.500000");
         assert_eq!(format_pg_timestamp(date_trunc_timestamp("day", pre).unwrap()), "1969-12-31 00:00:00");
     }
 }

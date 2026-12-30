@@ -1,5 +1,7 @@
 //! Native PostgreSQL array datum binding and zero-allocation key references.
 
+use std::hash::{Hash, Hasher};
+
 use dogpaddle_core::plan::ColumnSpec;
 use dogpaddle_core::types::{PgType, Row, Value};
 use pgrx::datum::DatumWithOid;
@@ -99,10 +101,41 @@ pub(super) fn build_row_args<'a>(
     Ok(args)
 }
 
-#[derive(Hash, PartialEq, Eq)]
 pub(super) enum KeyRef<'a> {
     One(&'a Value),
     Many(Vec<&'a Value>),
+}
+
+impl PartialEq for KeyRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::One(a), Self::One(b)) => a.eq_sql_key(b),
+            (Self::Many(a), Self::Many(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_sql_key(y))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KeyRef<'_> {}
+
+impl Hash for KeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::One(v) => {
+                0u8.hash(state);
+                v.hash_sql_key(state);
+            }
+            Self::Many(vs) => {
+                1u8.hash(state);
+                vs.len().hash(state);
+                for v in vs {
+                    v.hash_sql_key(state);
+                }
+            }
+        }
+    }
 }
 
 impl<'a> KeyRef<'a> {

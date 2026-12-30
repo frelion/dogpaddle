@@ -129,6 +129,18 @@ pub fn eval_cast(v: Value, target: PgType) -> Result<Value, EvalError> {
             .map_err(|_| EvalError::IntOverflow("int8::int4")),
         (Value::Int64(x), PgType::Int8) => Ok(Value::Int64(x)),
         (Value::Int64(x), PgType::Numeric) => Ok(Value::Numeric(PgNumeric::from_i64(x))),
+        (Value::Numeric(n), PgType::Int2) => n
+            .to_i16()
+            .map(Value::Int16)
+            .map_err(|_| EvalError::IntOverflow("numeric::int2")),
+        (Value::Numeric(n), PgType::Int4) => n
+            .to_i32()
+            .map(Value::Int32)
+            .map_err(|_| EvalError::IntOverflow("numeric::int4")),
+        (Value::Numeric(n), PgType::Int8) => n
+            .to_i64()
+            .map(Value::Int64)
+            .map_err(|_| EvalError::IntOverflow("numeric::int8")),
         (Value::Numeric(n), PgType::Numeric) => Ok(Value::Numeric(n)),
         (Value::Text(s), PgType::Text) => Ok(Value::Text(s)),
         (Value::Bytea(b), PgType::Bytea) => Ok(Value::Bytea(b)),
