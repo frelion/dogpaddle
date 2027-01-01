@@ -1,13 +1,16 @@
 //! Thin PostgreSQL shared-memory and BGW latch adapter around [`dogpaddle_core::journal`].
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dogpaddle_core::journal::{
     SegmentedJournalAdmin, SegmentedJournalReader, SegmentedJournalWriter,
 };
 use dogpaddle_core::ports::{
-    JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalReaderFactory, JournalWriter,
+    DurableFs, JournalAdmin, JournalGcReport, JournalRead, JournalReader, JournalReaderFactory,
+    JournalWriter, OpenMode,
 };
 use dogpaddle_core::types::Lsn;
 use dogpaddle_core::wire::{JournalTxChunk, JournalTxRecord};
@@ -15,16 +18,106 @@ use pgrx::bgworkers::BackgroundWorker;
 
 use crate::kernel::shmem;
 
-pub use dogpaddle_core::journal::journal_dir_bytes;
+/// OS filesystem adapter implementing the journal's [`DurableFs`] port.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsFs;
+
+impl DurableFs for OsFs {
+    type File = File;
+    type Lock = File;
+
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
+    fn lock_exclusive(&self, path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        match mode {
+            OpenMode::Read => {}
+            OpenMode::ReadWrite => {
+                opts.write(true);
+            }
+            OpenMode::CreateTruncate => {
+                opts.write(true).create(true).truncate(true);
+            }
+        }
+        opts.open(path)
+    }
+
+    fn file_len(&self, file: &mut File) -> io::Result<u64> {
+        Ok(file.metadata()?.len())
+    }
+
+    fn set_len(&self, file: &mut File, len: u64) -> io::Result<()> {
+        file.set_len(len)
+    }
+
+    fn sync_file(&self, file: &mut File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_dir_all(&self, dir: &Path) -> io::Result<()> {
+        fs::remove_dir_all(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
+
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                out.push((entry.file_name().to_string_lossy().into_owned(), meta.len()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+/// Total on-disk bytes of the journal segments and manifest under `dir`.
+pub fn journal_dir_bytes(dir: &Path) -> u64 {
+    dogpaddle_core::journal::journal_dir_bytes(&OsFs, dir)
+}
 
 /// PG-aware journal writer publishing durable `flushed_lsn` updates into shared memory.
 pub struct FsJournalWriter {
-    inner: SegmentedJournalWriter,
+    inner: SegmentedJournalWriter<OsFs>,
 }
 
 impl FsJournalWriter {
     pub fn open(dir: PathBuf, segment_bytes: u64) -> Result<Self, String> {
-        let (inner, report) = SegmentedJournalWriter::open(dir, segment_bytes)?;
+        let (inner, report) = SegmentedJournalWriter::open(OsFs, dir, segment_bytes)?;
         if let Some((path, old_len, new_len)) = report.truncated_tail {
             pgrx::log!(
                 "dogpaddle[journal]: truncating uncommitted/torn tail of '{}' from {old_len} to {new_len} bytes",
@@ -92,13 +185,13 @@ impl JournalWriter for FsJournalWriter {
 
 /// PG-aware journal reader delegating reads to [`SegmentedJournalReader`] and sleeps to BGW latches.
 pub struct FsJournalReader {
-    inner: SegmentedJournalReader,
+    inner: SegmentedJournalReader<OsFs>,
 }
 
 impl FsJournalReader {
     pub fn new(dir: PathBuf) -> Self {
         Self {
-            inner: SegmentedJournalReader::new(dir),
+            inner: SegmentedJournalReader::new(OsFs, dir),
         }
     }
 }
@@ -148,13 +241,13 @@ impl JournalReaderFactory for FsJournalReaderFactory {
 /// PG-aware journal GC adapter resetting shared-memory watermark when all segments are removed.
 #[derive(Debug, Clone)]
 pub struct FsJournalAdmin {
-    inner: SegmentedJournalAdmin,
+    inner: SegmentedJournalAdmin<OsFs>,
 }
 
 impl FsJournalAdmin {
     pub fn new(dir: PathBuf) -> Self {
         Self {
-            inner: SegmentedJournalAdmin::new(dir),
+            inner: SegmentedJournalAdmin::new(OsFs, dir),
         }
     }
 }

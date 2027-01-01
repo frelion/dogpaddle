@@ -9,7 +9,7 @@
   "propagation_cost_pct": 25.76,
   "rust_clone_pct": 9.87,
   "py_clone_pct": 1.45,
-  "pub_trait_count": 19,
+  "pub_trait_count": 20,
   "public_guc_count": 6,
   "max_nesting_depth": 5,
   "unexplained_swallow": 22

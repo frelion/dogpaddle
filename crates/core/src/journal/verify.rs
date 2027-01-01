@@ -1,23 +1,24 @@
 //! On-disk segment header and bounded committed-frame verification during journal recovery.
 
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::ports::{DurableFs, OpenMode};
 use crate::types::Lsn;
 use crate::wire::{JournalFrame, SegmentMeta};
 
 use super::{
-    BoundedFrameRead, VerifiedHeader, read_next_frame_bounded, read_verified_header, segment_path,
+    BoundedFrameRead, VerifiedHeader, io_err, read_next_frame_bounded, read_verified_header,
+    segment_path,
 };
 
-pub(super) enum VerifiedTail {
-    Clean(Option<(File, u64)>, Option<(PathBuf, u64, u64)>),
+pub(super) enum VerifiedTail<H> {
+    Clean(Option<(H, u64)>, Option<(PathBuf, u64, u64)>),
     Corrupt(String),
 }
 
 fn verify_committed_frames(
-    file: &mut File,
+    file: &mut impl Read,
     hdr_end: u64,
     meta: &SegmentMeta,
     prev_lsn: &mut Lsn,
@@ -69,16 +70,18 @@ fn verify_committed_frames(
     Ok(None)
 }
 
-pub(super) fn verify_one_segment(
+pub(super) fn verify_one_segment<F: DurableFs>(
+    fs: &F,
     dir: &Path,
     epoch: u64,
     meta: &SegmentMeta,
     is_tail: bool,
     prev_lsn: &mut Lsn,
     scratch: &mut Vec<u8>,
-) -> Result<VerifiedTail, String> {
+) -> Result<VerifiedTail<F::File>, String> {
     let path = segment_path(dir, meta.seq);
-    let mut file = match OpenOptions::new().read(true).write(!meta.sealed && is_tail).open(&path) {
+    let mode = if !meta.sealed && is_tail { OpenMode::ReadWrite } else { OpenMode::Read };
+    let mut file = match fs.open(&path, mode) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Ok(VerifiedTail::Corrupt(format!(
@@ -87,12 +90,9 @@ pub(super) fn verify_one_segment(
                 path.display()
             )));
         }
-        Err(e) => return Err(format!("failed to open '{}': {e}", path.display())),
+        Err(e) => return Err(io_err("open", &path, &e)),
     };
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
+    let file_len = fs.file_len(&mut file).map_err(|e| io_err("stat", &path, &e))?;
     if file_len < meta.committed_bytes {
         return Ok(VerifiedTail::Corrupt(format!(
             "segment seq={} truncated ({file_len} < {})",
@@ -118,10 +118,10 @@ pub(super) fn verify_one_segment(
 
     let mut trunc = None;
     if file_len > meta.committed_bytes {
-        file.set_len(meta.committed_bytes)
-            .map_err(|e| format!("failed to truncate tail segment: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("failed to fsync truncated tail segment: {e}"))?;
+        fs.set_len(&mut file, meta.committed_bytes)
+            .map_err(|e| io_err("truncate tail segment", &path, &e))?;
+        fs.sync_file(&mut file)
+            .map_err(|e| io_err("fsync truncated tail segment", &path, &e))?;
         trunc = Some((path, file_len, meta.committed_bytes));
     }
     file.seek(SeekFrom::Start(meta.committed_bytes))

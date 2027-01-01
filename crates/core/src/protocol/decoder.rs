@@ -45,9 +45,9 @@ pub trait DecoderObserver {
 
 /// Chunking thresholds for streaming large in-flight transactions.
 #[derive(Debug, Clone, Copy)]
-struct ChunkLimits {
-    max_bytes: usize,
-    max_msgs: usize,
+pub(crate) struct ChunkLimits {
+    pub(crate) max_bytes: usize,
+    pub(crate) max_msgs: usize,
 }
 
 /// Explicit per-transaction accumulator inside the Decoder.
@@ -414,7 +414,7 @@ where
     }
 }
 
-fn run_decoder_session_with_limits<W, J, O>(
+pub(crate) fn run_decoder_session_with_limits<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
     observer: &O,
@@ -710,12 +710,9 @@ mod tests {
         use crate::journal::{SegmentedJournalReader, SegmentedJournalWriter};
         use crate::ports::{JournalRead, JournalReader};
 
-        let dir = std::env::temp_dir().join(format!(
-            "dogpaddle-decoder-midtx-err-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (mut journal, _) = SegmentedJournalWriter::open(dir.clone(), 4096).unwrap();
+        let fs = crate::dst::SimFs::new(7);
+        let dir = std::path::PathBuf::from("/decoder-midtx-err");
+        let (mut journal, _) = SegmentedJournalWriter::open(fs.clone(), dir.clone(), 4096).unwrap();
 
         // Session 1: commits LSN 100, then flushes 1 chunk of tx 200 before hitting a transport error!
         let wal1 = FakeWal::from_results(vec![
@@ -767,7 +764,7 @@ mod tests {
         assert_eq!(journal.flushed_lsn(), Lsn(200));
 
         // Verify reader observes tx 100 (1 payload) and tx 200 (exactly 3 payloads, zero duplicate chunk!).
-        let mut reader = SegmentedJournalReader::new(dir.clone());
+        let mut reader = SegmentedJournalReader::new(fs, dir);
         match reader.read_after(Lsn::ZERO, 16).unwrap() {
             JournalRead::Batch { txs, .. } => {
                 assert_eq!(txs.len(), 1);
@@ -799,7 +796,6 @@ mod tests {
             vec![insert_bytes(20), insert_bytes(21), insert_bytes(22)],
             "mid-tx transport error reconnect must not duplicate uncommitted chunks"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

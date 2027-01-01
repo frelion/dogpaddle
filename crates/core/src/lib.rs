@@ -4,6 +4,8 @@
 //! expression evaluator, `pgoutput` protocol decoder/mapper, dependency-inversion
 //! ports, and Sans-I/O synchronization/supervision state machines.
 
+#[cfg(test)]
+mod dst;
 pub mod eval;
 pub mod journal;
 pub mod plan;

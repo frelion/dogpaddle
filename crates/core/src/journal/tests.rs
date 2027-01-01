@@ -1,36 +1,59 @@
-use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::ports::{JournalAdmin, JournalRead, JournalReader, JournalWriter};
+use crate::dst::SimFs;
+use crate::ports::{DurableFs, JournalAdmin, JournalRead, JournalReader, JournalWriter};
 use crate::types::Lsn;
 use crate::wire::{JournalTxChunk, JournalTxRecord, SegmentHeader};
 
 use super::*;
 
-struct TempDir(PathBuf);
+/// One simulated disk holding a journal directory.
+struct TempDir {
+    fs: SimFs,
+    dir: PathBuf,
+}
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "dogpaddle-core-journal-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
+        let fs = SimFs::new(tag.len() as u64);
+        let dir = PathBuf::from(format!("/journal-{tag}"));
+        fs.create_dir_all(&dir).unwrap();
+        Self { fs, dir }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.dir
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn writer(&self, segment_bytes: u64) -> (SegmentedJournalWriter<SimFs>, JournalOpenReport) {
+        SegmentedJournalWriter::open(self.fs.clone(), self.dir.clone(), segment_bytes).unwrap()
+    }
+
+    fn reader(&self) -> SegmentedJournalReader<SimFs> {
+        SegmentedJournalReader::new(self.fs.clone(), self.dir.clone())
+    }
+
+    fn reader_budget(&self, bytes: usize) -> SegmentedJournalReader<SimFs> {
+        SegmentedJournalReader::with_byte_budget(self.fs.clone(), self.dir.clone(), bytes)
+    }
+
+    fn admin(&self) -> SegmentedJournalAdmin<SimFs> {
+        SegmentedJournalAdmin::new(self.fs.clone(), self.dir.clone())
+    }
+
+    fn retained(&self) -> Option<Lsn> {
+        read_retained_after_lsn(&self.fs, &self.dir)
+    }
+
+    fn dpj_files(&self) -> Vec<PathBuf> {
+        let mut names: Vec<String> = self
+            .fs
+            .file_names(&self.dir)
+            .into_iter()
+            .filter(|n| n.ends_with(".dpj"))
+            .collect();
+        names.sort();
+        names.into_iter().map(|n| self.dir.join(n)).collect()
     }
 }
 
@@ -45,7 +68,7 @@ fn tx_rec(lsn: u64, tag: &str) -> JournalTxRecord {
 type CommittedTxLog = Vec<(Lsn, Vec<Vec<u8>>)>;
 
 fn drain_all_committed(
-    reader: &mut SegmentedJournalReader,
+    reader: &mut SegmentedJournalReader<SimFs>,
     cursor: &mut Lsn,
     max_txs: usize,
 ) -> Result<CommittedTxLog, JournalRead> {
@@ -95,7 +118,7 @@ fn drain_all_committed(
 #[test]
 fn byte_budget_mid_segment_never_skips_across_segments() {
     let tmp = TempDir::new("budget-continuity");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+    let (mut writer, _) = tmp.writer(64);
 
     writer
         .append_batch(&[], &[tx_rec(100, "a"), tx_rec(110, "b"), tx_rec(120, "c")])
@@ -104,9 +127,9 @@ fn byte_budget_mid_segment_never_skips_across_segments() {
         .append_batch(&[], &[tx_rec(200, "d"), tx_rec(210, "e")])
         .unwrap();
     writer.append_batch(&[], &[tx_rec(300, "f")]).unwrap();
-    assert!(list_dpj_files(tmp.path()).unwrap().len() >= 3);
+    assert!(tmp.dpj_files().len() >= 3);
 
-    let mut reader = SegmentedJournalReader::with_byte_budget(tmp.path().to_path_buf(), 1);
+    let mut reader = tmp.reader_budget(1);
     let mut cursor = Lsn::ZERO;
     let mut got_lsns = Vec::new();
     while let JournalRead::Batch { txs, .. } = reader.read_after(cursor, 64).unwrap() {
@@ -117,7 +140,7 @@ fn byte_budget_mid_segment_never_skips_across_segments() {
     assert_eq!(got_lsns, vec![100, 110, 120, 200, 210, 300]);
 
     let tmp2 = TempDir::new("chunk-boundary-across-segs");
-    let (mut w2, _) = SegmentedJournalWriter::open(tmp2.path().to_path_buf(), 4096).unwrap();
+    let (mut w2, _) = tmp2.writer(4096);
     w2.append_batch(&[], &[tx_rec(10, "pre")]).unwrap();
     w2.append_tx_chunk(
         Lsn(15),
@@ -131,9 +154,9 @@ fn byte_budget_mid_segment_never_skips_across_segments() {
     w2.append_batch(&[], &[tx_rec(20, "c2")]).unwrap();
     w2.set_segment_bytes(64);
     w2.append_batch(&[], &[tx_rec(30, "post")]).unwrap();
-    assert_eq!(list_dpj_files(tmp2.path()).unwrap().len(), 2);
+    assert_eq!(tmp2.dpj_files().len(), 2);
 
-    let mut r2 = SegmentedJournalReader::new(tmp2.path().to_path_buf());
+    let mut r2 = tmp2.reader();
     let mut c2 = Lsn::ZERO;
     let got2 = drain_all_committed(&mut r2, &mut c2, 64).unwrap();
     assert_eq!(
@@ -146,8 +169,8 @@ fn byte_budget_mid_segment_never_skips_across_segments() {
 #[test]
 fn concurrent_staging_rotation_and_gc_never_promotes_uncommitted_lsn() {
     let tmp = TempDir::new("staging-gc-isolation");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
-    let admin = SegmentedJournalAdmin::new(tmp.path().to_path_buf());
+    let (mut writer, _) = tmp.writer(64);
+    let admin = tmp.admin();
 
     // Seg 1: 100..=120 (will become sealed when Seg 2 commits).
     writer
@@ -170,48 +193,47 @@ fn concurrent_staging_rotation_and_gc_never_promotes_uncommitted_lsn() {
         )
         .unwrap();
     let staging_seg3 = segment_path(tmp.path(), 3);
-    assert!(staging_seg3.exists(), "staging seg_3 should exist on disk");
+    assert!(tmp.fs.exists(&staging_seg3), "staging seg_3 should exist on disk");
 
     // Concurrent GC with aggressive min_retained_lsn=999 & max_bytes=1:
     // MUST trim sealed Seg 1 (setting retained_after_lsn = 120), MUST keep active Seg 2,
     // and MUST NOT see or promote uncommitted Seg 3 (begin_lsn = 900)!
     let gc_rep = admin.gc_segments(Some(Lsn(999)), 1).unwrap();
     assert_eq!(gc_rep.removed_segments, 1);
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn(120)));
+    assert_eq!(tmp.retained(), Some(Lsn(120)));
 
     // Simulate hard crash before tx 900 commits (plus orphan staging header seg_4).
     drop(writer);
     let orphan_seg4 = segment_path(tmp.path(), 4);
-    fs::write(
+    tmp.fs.tamper_create(
         &orphan_seg4,
-        SegmentHeader {
+        &SegmentHeader {
             epoch: 1,
             seq: 4,
             prev_seq: 3,
             relations: Vec::new(),
         }
         .encode(),
-    )
-    .unwrap();
+    );
 
     // Restart after clean GC + crashed uncommitted staging segment:
     // Zero false corruption, durable flushed_lsn remains 220 (never 900!), and staging files are swept!
     let (mut recovered, rep) =
-        SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+        tmp.writer(64);
     assert_eq!(rep.corrupt_reason, None);
     assert_eq!(rep.flushed_lsn, Lsn(220));
     assert_eq!(recovered.flushed_lsn(), Lsn(220));
-    assert!(!staging_seg3.exists());
-    assert!(!orphan_seg4.exists());
+    assert!(!tmp.fs.exists(&staging_seg3));
+    assert!(!tmp.fs.exists(&orphan_seg4));
     assert!(!recovered.reconcile_acked_lsn(Lsn(220)).unwrap());
 
     // Re-streamed tx at LSN 300 (< 900!) commits cleanly on top of GC'd manifest.
     recovered
         .append_batch(&[], &[tx_rec(300, "replayed")])
         .unwrap();
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn(120)));
+    assert_eq!(tmp.retained(), Some(Lsn(120)));
 
-    let mut reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut reader = tmp.reader();
     assert_eq!(
         reader.read_after(Lsn(100), 16).unwrap(),
         JournalRead::Trimmed {
@@ -229,17 +251,17 @@ fn concurrent_staging_rotation_and_gc_never_promotes_uncommitted_lsn() {
 #[test]
 fn missing_intermediate_segment_detected_by_reader_and_ack_reconciliation() {
     let tmp = TempDir::new("missing-mid-seg");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+    let (mut writer, _) = tmp.writer(64);
     writer.append_batch(&[], &[tx_rec(100, "s1")]).unwrap();
     writer.append_batch(&[], &[tx_rec(200, "s2")]).unwrap();
     writer.append_batch(&[], &[tx_rec(300, "s3")]).unwrap();
     drop(writer);
 
     // Delete intermediate segment seq=2 on disk while seg_1 and seg_3 remain.
-    fs::remove_file(segment_path(tmp.path(), 2)).unwrap();
+    tmp.fs.tamper_remove(&segment_path(tmp.path(), 2));
 
     // 1. Reader at LSN 100 MUST detect missing seq=2 as Corrupt (never skip to 300!).
-    let mut reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut reader = tmp.reader();
     assert!(matches!(
         reader.read_after(Lsn(100), 16).unwrap(),
         JournalRead::Corrupt { .. }
@@ -247,13 +269,13 @@ fn missing_intermediate_segment_detected_by_reader_and_ack_reconciliation() {
 
     // 2. Writer open + reconcile_acked_lsn(300) MUST fail continuity proof and reset epoch to 300.
     let (mut reopened, rep) =
-        SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+        tmp.writer(64);
     assert!(rep.corrupt_reason.is_some());
     assert_eq!(reopened.proven_safe_lsn(), Lsn::ZERO);
     assert!(reopened.reconcile_acked_lsn(Lsn(300)).unwrap());
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn(300)));
+    assert_eq!(tmp.retained(), Some(Lsn(300)));
 
-    let mut lag_reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut lag_reader = tmp.reader();
     assert_eq!(
         lag_reader.read_after(Lsn(100), 16).unwrap(),
         JournalRead::Trimmed {
@@ -265,21 +287,20 @@ fn missing_intermediate_segment_detected_by_reader_and_ack_reconciliation() {
 #[test]
 fn missing_or_truncated_manifest_never_bypasses_cold_resync() {
     let tmp = TempDir::new("manifest-tamper");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+    let (mut writer, _) = tmp.writer(64);
     writer.append_batch(&[], &[tx_rec(100, "s1")]).unwrap();
     writer.append_batch(&[], &[tx_rec(200, "s2")]).unwrap();
     drop(writer);
 
-    let admin = SegmentedJournalAdmin::new(tmp.path().to_path_buf());
+    let admin = tmp.admin();
     admin.gc_segments(Some(Lsn(150)), u64::MAX).unwrap();
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn(100)));
+    assert_eq!(tmp.retained(), Some(Lsn(100)));
 
     let manifest_path = tmp.path().join("journal_manifest");
 
     // 1. Truncate journal_manifest to 5 bytes -> Reader returns Corrupt, GC refuses with Err.
-    let saved = fs::read(&manifest_path).unwrap();
-    fs::write(&manifest_path, &saved[..5]).unwrap();
-    let mut r_trunc = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    tmp.fs.tamper_truncate(&manifest_path, 5);
+    let mut r_trunc = tmp.reader();
     assert!(matches!(
         r_trunc.read_after(Lsn(50), 16).unwrap(),
         JournalRead::Corrupt { .. }
@@ -287,8 +308,8 @@ fn missing_or_truncated_manifest_never_bypasses_cold_resync() {
     assert!(admin.gc_segments(Some(Lsn(150)), u64::MAX).is_err());
 
     // 2. Delete journal_manifest completely -> Reader STILL returns Corrupt (never defaults to LSN 0!).
-    fs::remove_file(&manifest_path).unwrap();
-    let mut r_missing = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    tmp.fs.tamper_remove(&manifest_path);
+    let mut r_missing = tmp.reader();
     assert!(matches!(
         r_missing.read_after(Lsn(50), 16).unwrap(),
         JournalRead::Corrupt { .. }
@@ -296,7 +317,7 @@ fn missing_or_truncated_manifest_never_bypasses_cold_resync() {
     assert!(admin.gc_segments(Some(Lsn(150)), u64::MAX).is_err());
 
     // 3. Reopening writer detects missing manifest in non-empty dir and forces resync to slot ACK.
-    let (mut w_rec, rep) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 64).unwrap();
+    let (mut w_rec, rep) = tmp.writer(64);
     assert!(rep.corrupt_reason.is_some());
     assert!(w_rec.reconcile_acked_lsn(Lsn(200)).unwrap());
     assert_eq!(
@@ -310,7 +331,7 @@ fn missing_or_truncated_manifest_never_bypasses_cold_resync() {
 #[test]
 fn corrupt_acked_frame_forces_trim_resync_while_idle_ack_and_unacked_tail_preserve_warm_resume() {
     let tmp = TempDir::new("ack-fence");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 4096).unwrap();
+    let (mut writer, _) = tmp.writer(4096);
     writer
         .append_batch(
             &[],
@@ -322,51 +343,40 @@ fn corrupt_acked_frame_forces_trim_resync_while_idle_ack_and_unacked_tail_preser
 
     // 1. Append un-ACKed torn garbage past committed_bytes; slot confirmed_flush_lsn is 450.
     let seg_path = segment_path(tmp.path(), 1);
-    let clean_len = fs::metadata(&seg_path).unwrap().len();
-    {
-        let mut f = OpenOptions::new().append(true).open(&seg_path).unwrap();
-        f.write_all(b"BAD!TORN_UNACKED_TAIL").unwrap();
-    }
-    let (mut w_ok, rep_ok) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 4096).unwrap();
+    let clean_len = tmp.fs.raw_read(&seg_path).len();
+    tmp.fs.tamper_write(&seg_path, None, b"BAD!TORN_UNACKED_TAIL");
+    let (mut w_ok, rep_ok) = tmp.writer(4096);
     assert!(rep_ok.truncated_tail.is_some());
     assert_eq!(w_ok.flushed_lsn(), Lsn(300));
     assert_eq!(w_ok.proven_safe_lsn(), Lsn(450));
     assert!(!w_ok.reconcile_acked_lsn(Lsn(450)).unwrap());
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn::ZERO));
-    assert_eq!(fs::metadata(&seg_path).unwrap().len(), clean_len);
+    assert_eq!(tmp.retained(), Some(Lsn::ZERO));
+    assert_eq!(tmp.fs.raw_read(&seg_path).len(), clean_len);
     drop(w_ok);
 
     // 2. Corrupt a byte inside the ALREADY-ACKed frame at LSN 300.
-    {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&seg_path)
-            .unwrap();
-        f.seek(SeekFrom::End(-4)).unwrap();
-        f.write_all(b"XXXX").unwrap();
-    }
+    tmp.fs.tamper_write(&seg_path, Some(-4), b"XXXX");
 
-    let mut live_reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut live_reader = tmp.reader();
     assert!(matches!(
         live_reader.read_after(Lsn(200), 10).unwrap(),
         JournalRead::Corrupt { .. }
     ));
 
     let (mut w_bad, rep_bad) =
-        SegmentedJournalWriter::open(tmp.path().to_path_buf(), 4096).unwrap();
+        tmp.writer(4096);
     assert!(rep_bad.corrupt_reason.is_some());
     assert!(w_bad.reconcile_acked_lsn(Lsn(450)).unwrap());
-    assert_eq!(read_retained_after_lsn(tmp.path()), Some(Lsn(450)));
+    assert_eq!(tmp.retained(), Some(Lsn(450)));
 
-    let mut lag_reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut lag_reader = tmp.reader();
     assert_eq!(
         lag_reader.read_after(Lsn(200), 10).unwrap(),
         JournalRead::Trimmed {
             earliest_lsn: Lsn(450)
         }
     );
-    let mut warm_reader = SegmentedJournalReader::new(tmp.path().to_path_buf());
+    let mut warm_reader = tmp.reader();
     assert_eq!(
         warm_reader.read_after(Lsn(450), 10).unwrap(),
         JournalRead::Empty
@@ -384,10 +394,10 @@ fn randomized_segmented_journal_state_machine_invariants() {
     };
 
     let tmp = TempDir::new("model-check");
-    let (mut writer, _) = SegmentedJournalWriter::open(tmp.path().to_path_buf(), 180).unwrap();
-    let admin = SegmentedJournalAdmin::new(tmp.path().to_path_buf());
-    let mut fast_reader = SegmentedJournalReader::with_byte_budget(tmp.path().to_path_buf(), 90);
-    let mut slow_reader = SegmentedJournalReader::with_byte_budget(tmp.path().to_path_buf(), 260);
+    let (mut writer, _) = tmp.writer(180);
+    let admin = tmp.admin();
+    let mut fast_reader = tmp.reader_budget(90);
+    let mut slow_reader = tmp.reader_budget(260);
 
     let mut oracle: Vec<(Lsn, Vec<Vec<u8>>)> = Vec::new();
     let mut fast_idx = 0usize;
@@ -485,15 +495,13 @@ fn randomized_segmented_journal_state_machine_invariants() {
                         .unwrap();
                 }
                 drop(writer);
-                if let Ok(mut segs) = list_dpj_files(tmp.path())
-                    && let Some((_, last_path, _)) = segs.pop()
+                if let Some(last_path) = tmp.dpj_files().pop()
                     && next_u64() % 2 == 0
                 {
-                    let mut f = OpenOptions::new().append(true).open(&last_path).unwrap();
-                    f.write_all(b"DPJF\x99").unwrap();
+                    tmp.fs.tamper_write(&last_path, None, b"DPJF\x99");
                 }
                 let (mut reopened, rep) =
-                    SegmentedJournalWriter::open(tmp.path().to_path_buf(), 180).unwrap();
+                    tmp.writer(180);
                 assert_eq!(rep.corrupt_reason, None);
                 assert!(!reopened.reconcile_acked_lsn(slot_acked).unwrap());
                 writer = reopened;

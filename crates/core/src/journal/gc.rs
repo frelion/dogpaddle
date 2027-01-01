@@ -1,28 +1,28 @@
 //! Pure-Rust manifest-driven rolling FIFO garbage collector for local Change Journal segments.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use crate::ports::{JournalAdmin, JournalGcReport};
+use crate::ports::{DurableFs, JournalAdmin, JournalGcReport};
 use crate::types::Lsn;
 use crate::wire::{JournalManifest, SegmentMeta};
 
 use super::{
-    ManifestRead, acquire_journal_lock, has_non_lock_files, read_manifest, remove_file_if_exists,
-    segment_path, write_manifest_locked,
+    ManifestRead, acquire_journal_lock, has_non_lock_files, io_err, read_manifest,
+    remove_file_if_exists, segment_path, write_manifest_locked,
 };
 
 /// Filesystem GC adapter for the segmented Change Journal.
 #[derive(Debug, Clone)]
-pub struct SegmentedJournalAdmin {
+pub struct SegmentedJournalAdmin<F> {
+    fs: F,
     dir: PathBuf,
 }
 
-impl SegmentedJournalAdmin {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+impl<F: DurableFs> SegmentedJournalAdmin<F> {
+    pub fn new(fs: F, dir: PathBuf) -> Self {
+        Self { fs, dir }
     }
 }
 
@@ -77,20 +77,20 @@ pub fn plan_gc(
     }
 }
 
-impl JournalAdmin for SegmentedJournalAdmin {
+impl<F: DurableFs> JournalAdmin for SegmentedJournalAdmin<F> {
     fn gc_segments(
         &self,
         min_retained_lsn: Option<Lsn>,
         max_journal_bytes: u64,
     ) -> Result<JournalGcReport, String> {
-        if !self.dir.exists() {
+        if !self.fs.exists(&self.dir) {
             return Ok(JournalGcReport::default());
         }
-        let lock = acquire_journal_lock(&self.dir)?;
-        let mut manifest = match read_manifest(&self.dir)? {
+        let lock = acquire_journal_lock(&self.fs, &self.dir)?;
+        let mut manifest = match read_manifest(&self.fs, &self.dir)? {
             ManifestRead::Loaded(m) => m,
             ManifestRead::Missing => {
-                if !has_non_lock_files(&self.dir)? {
+                if !has_non_lock_files(&self.fs, &self.dir)? {
                     return Ok(JournalGcReport::default());
                 }
                 return Err("cannot GC journal: journal_manifest missing while files exist".to_string());
@@ -106,9 +106,9 @@ impl JournalAdmin for SegmentedJournalAdmin {
             manifest.segments = plan.remaining;
             // Persist updated `journal_manifest` BEFORE unlinking trimmed segments so
             // readers never observe a missing segment before `retained_after_lsn` advances.
-            write_manifest_locked(&self.dir, &lock, &manifest)?;
+            write_manifest_locked(&self.fs, &self.dir, &lock, &manifest)?;
             for seg in &plan.doomed {
-                remove_file_if_exists(&segment_path(&self.dir, seg.seq))?;
+                remove_file_if_exists(&self.fs, &segment_path(&self.dir, seg.seq))?;
             }
         }
 
@@ -120,13 +120,10 @@ impl JournalAdmin for SegmentedJournalAdmin {
     }
 
     fn remove_all(&self) -> Result<(), String> {
-        match fs::remove_dir_all(&self.dir) {
+        match self.fs.remove_dir_all(&self.dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!(
-                "failed to remove journal dir '{}': {e}",
-                self.dir.display()
-            )),
+            Err(e) => Err(io_err("remove journal dir", &self.dir, &e)),
         }
     }
 }
