@@ -68,14 +68,14 @@ flowchart TB
 3. **事务内严禁同步建复制槽**：在带 XID 的 SQL 事务内执行 `CREATE_REPLICATION_SLOT` 会触发 PG SnapBuild 自死锁；建视图 SQL 函数只写目录表并提交，建槽与导出快照只能由无活动事务的 BGW 执行。
 4. **原子提交与三段解耦位点不变量**：
    - 目标表增量写回与更新 `dogpaddle.views.applied_lsn` 必须在**同一个 PG 事务**内提交；
-   - 共享解码与视图消费通过本地分段变更日志（Change Journal）解耦，维持三段不变量：
-     - **PG ↔ 本地日志**：`slot.confirmed_flush_lsn <= journal.proven_safe_lsn`（Decoder 仅在提交帧或空闲安全水位带 CRC32 落盘 `fsync` 后推进 PG 槽位；重启与 `confirmed_flush_lsn` 对账，若已确认帧损毁则强制推进 `trimmed_lsn` 触发落后视图冷启动自愈）；
-     - **本地日志滚动保留**：`journal` 正常按 `min(active/paused 视图 checkpoint_lsn)` 清理旧段，超 `dogpaddle.max_disk_mb` 按 FIFO 滚动淘汰（零中心化驱逐），落后视图读到 `Trimmed`/`Corrupt` 后自动冷启动自愈；
+   - 共享解码与视图消费通过基于单一权威清单 `journal_manifest`（`DPJM` + CRC32 + `journal.lock` 原子重命名）的本地分段变更日志（`seg_<seq:016x>.dpj`）解耦，维持三段不变量：
+     - **PG ↔ 本地日志**：`slot.confirmed_flush_lsn <= manifest.acked_safe_lsn`（Decoder 仅在提交帧并原子更新 `journal_manifest` 的 `durable_commit_lsn`/`acked_safe_lsn` 落盘 `fsync` 后才推进 PG 槽位；重启与 `confirmed_flush_lsn` 对账，若清单缺失/损坏、段序号链断裂或已确认帧损毁则递增 `epoch` 并推进 `retained_after_lsn` 强制落后视图冷启动自愈）；
+     - **本地日志滚动保留**：`journal` 仅在持锁下按 `min(active/paused 视图 checkpoint_lsn)` 或 `dogpaddle.max_disk_mb` 裁剪已封口（`sealed`）前缀段，将 `retained_after_lsn` 推进为被删尾段的 `last_commit_lsn`，落后视图读到 `Trimmed`/`Corrupt` 后自动冷启动自愈；
      - **单视图内部**：`view.checkpoint_lsn <= view.applied_lsn`，Checkpoint 走两阶段轮换（**写新 CP 到盘 → PG 提交新 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP**）；
    - 崩溃热恢复时，`(checkpoint_lsn, applied_lsn]` 区间直接从本地日志喂给 DBSP 恢复状态（**静默重放**），绝不重复写入 PG 目标表，也无需回溯 PG WAL。
 5. **Fail-Closed 白名单原则**：
-   - 不支持的 SQL 语法、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、`CHAR(n)`/`BPCHAR`、非确定性 Collation、非 `C`/`POSIX` Collation 的文本排序/最值、非普通表（分区/传统继承父表/外部/UNLOGGED/TEMP/视图）、无主键且未开 `REPLICA IDENTITY FULL` 的源表，一律在创建时明确报错拒绝；
-   - 源表发生破坏性 `ALTER`/`DROP`、主键删除/变更、表重写（`ON table_rewrite`）或新增继承子表时，通过 Event Trigger 自动将关联视图置为 `invalid` 并级联停止其 Worker。
+   - 不支持的 SQL 语法、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、`CHAR(n)`/`BPCHAR`、非确定性 Collation、非 `C`/`POSIX` Collation 的文本排序/最值、非普通表（分区/传统继承父表/外部/UNLOGGED/TEMP/视图）、无主键且未开 `REPLICA IDENTITY FULL` 的源表、以及带 `DEFERRABLE` 主键但未开 `REPLICA IDENTITY FULL` 的源表，一律在创建时明确报错拒绝；
+   - 源表发生破坏性 `ALTER`/`DROP`、主键删除/变更/改为 `DEFERRABLE`、表重写（`ON table_rewrite`）或新增继承子表时，通过 Event Trigger 自动将关联视图置为 `invalid` 并级联停止其 Worker。
 6. **防 OOM 与防撑爆磁盘**：
    - 所有视图 DBSP 实例必须启用磁盘溢写并受 Pool Worker 进程级 `dogpaddle.max_memory_mb` 软上限均摊约束；
    - 本地变更日志滚动上限与共享 PG 槽兜底熔断统一受 `dogpaddle.max_disk_mb` 保护。

@@ -1546,6 +1546,74 @@ def test_self_join_jsonb_btree_and_ddl_fuses(c: PgCluster) -> None:
     print("  -> PASS (BPCHAR/ICU/inheritance fail-closed, self-join, NULLIF join, PG18 JSONB B-tree, 4 DDL fuses)")
 
 
+def test_deferrable_primary_key_contracts(c: PgCluster) -> None:
+    print("[16/17] DEFERRABLE primary key fail-closed guard, RI FULL multi-row PK swaps, and DDL fuse...")
+    c.sql(
+        """
+        CREATE TABLE public.def_pk_src (
+            id INT,
+            val TEXT NOT NULL,
+            amt INT NOT NULL,
+            CONSTRAINT def_pk_src_pkey PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED
+        );
+        INSERT INTO public.def_pk_src VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+        """
+    )
+    err = c.sql(
+        "SELECT dogpaddle.create_streaming_table('st_def_bad', 'SELECT id, val, amt FROM public.def_pk_src');",
+        expect_error=True,
+    )
+    assert "DEFERRABLE PRIMARY KEY" in err and "REPLICA IDENTITY FULL" in err, err
+
+    c.sql("ALTER TABLE public.def_pk_src REPLICA IDENTITY FULL;")
+    def_queries = {
+        "st_def_rows": "SELECT id, val, amt FROM public.def_pk_src",
+        "st_def_agg": "SELECT COUNT(*) AS cnt, COALESCE(SUM(id), 0) AS sid, COALESCE(SUM(amt), 0) AS samt FROM public.def_pk_src",
+    }
+    for vn, q in def_queries.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{vn}', $q${q}$q$);")
+        c.wait_active(vn)
+    c.catchup(list(def_queries))
+
+    def verify_def(tag: str) -> None:
+        c.catchup(list(def_queries))
+        for vn, q in def_queries.items():
+            c.assert_equal(vn, q, f"def-{tag}-{vn}")
+
+    # 1. Single-statement 2-row PK swap (1 <-> 2).
+    c.sql("UPDATE public.def_pk_src SET id = 3 - id WHERE id IN (1, 2);")
+    verify_def("swap2")
+
+    # 2. Single-statement 3-way cyclic PK permutation (1 -> 2 -> 3 -> 1).
+    c.sql("UPDATE public.def_pk_src SET id = CASE id WHEN 1 THEN 2 WHEN 2 THEN 3 WHEN 3 THEN 1 ELSE id END;")
+    verify_def("cycle3")
+
+    # 3. Intra-tx temporary duplicate PK INSERT + selective DELETE before COMMIT.
+    c.sql(
+        """
+        BEGIN;
+        INSERT INTO public.def_pk_src VALUES (1, 'replaced', 99);
+        DELETE FROM public.def_pk_src WHERE id = 1 AND val <> 'replaced';
+        COMMIT;
+        """
+    )
+    verify_def("dup-del")
+
+    # 4. Compound PK replacement to DEFERRABLE and RI FULL downgrade both trip DDL invalidation fuses.
+    c.sql("CREATE TABLE public.nondef_pk (id INT PRIMARY KEY, v INT NOT NULL); INSERT INTO public.nondef_pk VALUES (1, 5);")
+    c.sql("SELECT dogpaddle.create_streaming_table('st_nondef_fuse', 'SELECT id, v FROM public.nondef_pk');")
+    c.wait_active("st_nondef_fuse")
+    c.sql("ALTER TABLE public.nondef_pk DROP CONSTRAINT nondef_pk_pkey, ADD CONSTRAINT nondef_pk_pkey PRIMARY KEY (id) DEFERRABLE;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_nondef_fuse'") == "invalid"
+    c.sql("ALTER TABLE public.def_pk_src REPLICA IDENTITY DEFAULT;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_def_rows'") == "invalid"
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_def_agg'") == "invalid"
+
+    _drop_views(c, ["st_def_rows", "st_def_agg", "st_nondef_fuse"], "deferrable pk cleanup")
+    c.sql("DROP TABLE public.def_pk_src, public.nondef_pk;")
+    print("  -> PASS (DEFERRABLE PK fail-closed without RI FULL, 2-way/3-way PK swaps + dup-insert lossless with RI FULL, PK/RI DDL fuses)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -1564,6 +1632,7 @@ def main() -> None:
         test_window_lag_lead_and_running(c)
         test_mixed_small_and_chunked_large_tx(c)
         test_self_join_jsonb_btree_and_ddl_fuses(c)
+        test_deferrable_primary_key_contracts(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

@@ -1,6 +1,6 @@
 # DogPaddle 使用与运维手册（Human & AI Reference）
 
-> 本文档是 **DogPaddle `v0.1.5`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 本文档是 **DogPaddle `v0.1.6`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
 > 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
 > 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
 
@@ -11,12 +11,12 @@
 ```text
 你正在使用 PostgreSQL 18 的 DogPaddle 增量物化视图扩展（schema: dogpaddle）。
 规则：
-1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有 PRIMARY KEY 或 REPLICA IDENTITY FULL。
+1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有非 DEFERRABLE 的 PRIMARY KEY 或开启了 REPLICA IDENTITY FULL。
 2. 用 SELECT dogpaddle.create_streaming_table('schema.name', $$SELECT ...$$); 创建流式表；它是异步冷启动的。
 3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR，非 pg_read_all_stats 的 session_user 自动脱敏 last_error）。
 4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）、分组 Top-K 快速路径（子查询/CTE 内 ROW_NUMBER() OVER (...) + 外层 WHERE 常量上界 <=/</=/BETWEEN，O(K) 状态）以及通用窗口函数（LAG/LEAD、FIRST_VALUE/LAST_VALUE、ROW_NUMBER/RANK/DENSE_RANK、全分区/累计/常量滑动聚合 COUNT/SUM/AVG/MIN/MAX/BOOL_OR/BOOL_AND/EVERY + FILTER，支持 ROWS 常量偏移与 RANGE UNBOUNDED/CURRENT ROW、多 OVER 叠加、GROUP BY + 窗口；建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、GROUPS 帧、RANGE 偏移帧、EXCLUDE、NTILE/NTH_VALUE/PERCENT_RANK/CUME_DIST、无 ORDER BY 的 ROW_NUMBER/LAG/LEAD/FIRST_VALUE/LAST_VALUE/非全分区 ROWS、浮点 SUM/AVG（含窗口聚合）、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
 5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
-6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）、dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）和 dogpaddle.cluster_slots（跨库孤儿槽滞留排查，可调用 dogpaddle.drop_orphan_slots() 清理）。
+6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）、dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）和 dogpaddle.cluster_slots（跨库孤儿槽滞留排查，在 dogpaddle.database 内调用 dogpaddle.drop_orphan_slots() 清理）。
 7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
 ```
 
@@ -30,20 +30,20 @@
 docker run -d --name dogpaddle \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ghcr.io/frelion/dogpaddle:v0.1.5
+  ghcr.io/frelion/dogpaddle:v0.1.6
 ```
 
 镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
 
 ### 方式 B：已有 PG 18 预编译包（Linux x86_64）
 
-从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.5) 下载 `dogpaddle-v0.1.5-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.6) 下载 `dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
 
 ```bash
-sha256sum -c dogpaddle-v0.1.5-pg18-linux-x86_64.tar.gz.sha256
-tar -xzf dogpaddle-v0.1.5-pg18-linux-x86_64.tar.gz
-sudo cp dogpaddle-v0.1.5-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
-sudo cp dogpaddle-v0.1.5-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+sha256sum -c dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.6-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.6-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
 ```
 
 修改 `postgresql.conf` 并**重启 PostgreSQL**：
@@ -164,7 +164,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | --- | --- | --- |
 | 表类型 | 必须是无传统继承子表的普通表（`relkind = 'r'` 且无 `INHERITS` 子表）；拒绝分区表、继承父表、外部表、视图 | 改为引用独立物理普通表 |
 | 持久化 | 必须是永久 WAL 表（`relpersistence = 'p'`）；拒绝 `UNLOGGED`/`TEMP` | `ALTER TABLE t SET LOGGED;` |
-| 复制标识 | 有 `PRIMARY KEY` 时须为 `REPLICA IDENTITY DEFAULT` 或 `FULL`；无主键时须开启 `REPLICA IDENTITY FULL` | 加主键或 `ALTER TABLE t REPLICA IDENTITY FULL;` |
+| 复制标识 | 有非 `DEFERRABLE` 的 `PRIMARY KEY` 时须为 `REPLICA IDENTITY DEFAULT` 或 `FULL`；无主键或主键为 `DEFERRABLE` 时须开启 `REPLICA IDENTITY FULL` | 加非延迟主键或 `ALTER TABLE t REPLICA IDENTITY FULL;` |
 
 ### 3.2 支持的数据类型
 
@@ -342,7 +342,7 @@ SELECT * FROM dogpaddle.drop_orphan_slots();
 
 ### 5.4 扩展升级、维护模式、主备切换与备份恢复
 
-- **平滑升级**：安装新版 `.so`、`.control` 及 `dogpaddle--*--*.sql` 后，重启 PG（如需加载新 `.so`），在目标库执行 `ALTER EXTENSION dogpaddle UPDATE;` 即可原地升级。`dogpaddle--0.1.4--0.1.5.sql`（及 `load_view_record` 恢复兜底）会自动从 `query_sql` 重编译缺少原始 `dscale` 的 `v0.1.1` `NUMERIC` 字面量计划并重置重同步（重编译失败则 fail-closed 置 `error`）；旧 Checkpoint 目录缺失或不匹配 `dogpaddle_cp_format` 格式章时自动冷启动自愈并写入新格式章。
+- **平滑升级**：安装新版 `.so`、`.control` 及 `dogpaddle--*--*.sql` 后，重启 PG（如需加载新 `.so`），在目标库执行 `ALTER EXTENSION dogpaddle UPDATE;` 即可原地升级。升级脚本（及 `load_view_record` 恢复兜底）会自动从 `query_sql` 重编译缺少原始 `dscale` 的 `v0.1.1` `NUMERIC` 字面量计划并重置重同步（重编译失败则 fail-closed 置 `error`），同时将不兼容的旧版无 `REPLICA IDENTITY FULL` `DEFERRABLE` 主键视图置 `invalid`；旧 Checkpoint 目录或旧日志格式会自动自愈重建 `journal_manifest` 与 `dogpaddle_cp_format` 格式章。
 - **库级维护模式（排空后台连接）**：需要 `DROP DATABASE` / `ALTER DATABASE ... RENAME` / `CREATE DATABASE ... TEMPLATE` 时，执行：
   ```sql
   ALTER SYSTEM SET dogpaddle.enabled = off;
@@ -351,8 +351,8 @@ SELECT * FROM dogpaddle.drop_orphan_slots();
   ALTER SYSTEM SET dogpaddle.enabled = on;
   SELECT pg_reload_conf();
   ```
-- **逻辑备份与恢复（`pg_dump` / `pg_restore`）**：目录与计划完全去 OID 化（按 `(schema, table)` 持久化），并通过 `pg_extension_config_dump` 导出 `dogpaddle.views`、`views_view_id_seq`、`view_sources`。在新实例或同集群恢复换库时（共享槽 `dogpaddle_slot_<db_oid>` 与状态目录 `db_<db_oid>` 按库 OID 隔离，不与保留的老库撞槽），`BEFORE INSERT` 触发器会自动清空旧 LSN/CP：`active` 视图自动冷启动自愈，`paused` 视图保持暂停态；旧库遗留的失活孤儿槽可通过 `dogpaddle.cluster_slots` 观测并用 `dogpaddle.drop_orphan_slots()` 安全回收。
-- **主备切换**：备库在恢复期间不启动任何 `dogpaddle` 后台进程；`pg_ctl promote` 升主后，Supervisor 自动重建共享槽、安全重置本地日志（先写 `trimmed_lsn` 再清旧段），并自动冷启动自愈视图。
+- **逻辑备份与恢复（`pg_dump` / `pg_restore`）**：目录与计划完全去 OID 化（按 `(schema, table)` 持久化），并通过 `pg_extension_config_dump` 导出 `dogpaddle.views`、`views_view_id_seq`、`view_sources`。在新实例或同集群恢复换库时（共享槽 `dogpaddle_slot_<db_oid>` 与状态目录 `db_<db_oid>` 按库 OID 隔离，不与保留的老库撞槽），`BEFORE INSERT` 触发器会自动清空旧 LSN/CP：`active` 视图自动冷启动自愈，`paused` 视图保持暂停态；旧库遗留的失活孤儿槽可通过 `dogpaddle.cluster_slots`（`is_orphan` / `lifecycle_state`）观测，并在 `dogpaddle.database` 内调用 `dogpaddle.drop_orphan_slots()` 安全回收。
+- **主备切换**：备库在恢复期间不启动任何 `dogpaddle` 后台进程；`pg_ctl promote` 升主后，Supervisor 自动重建共享槽、递增 `epoch` 并原子重置 `journal_manifest` 后清理旧段，自动冷启动自愈视图。
 - **紧急回滚 / 彻底卸载**：从 `postgresql.conf` 的 `shared_preload_libraries` 移除 `dogpaddle` 并重启 PostgreSQL；如需清理残留复制槽：
   ```sql
   SELECT pg_drop_replication_slot(slot_name)
