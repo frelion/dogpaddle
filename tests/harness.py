@@ -29,6 +29,7 @@ def psql(
     *,
     expect_error: bool = False,
     dbname: str = DBNAME,
+    user: str | None = None,
 ) -> str:
     cmd = [
         str(PG_BIN / "psql"),
@@ -38,6 +39,7 @@ def psql(
         str(port),
         "-d",
         dbname,
+        *(["-U", user] if user else []),
         "-X",
         "-v",
         "ON_ERROR_STOP=1",

@@ -560,8 +560,12 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
         _check_ns("invalid", label="post-alter-type")
         full_err = c.sql("SELECT last_error FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")
         assert full_err and "dp_ns_src" in full_err, full_err
-        err_wfs_ns = c.sql("SET ROLE dp_app_user; SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", expect_error=True)
+        err_wfs_ns = c.sql("SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", user="dp_app_user", expect_error=True)
         assert "invalid" in err_wfs_ns and full_err not in err_wfs_ns and "dp_ns_src" not in err_wfs_ns, err_wfs_ns
+        c.sql("GRANT pg_read_all_stats TO dp_app_user;")
+        err_wfs_mon = c.sql("SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", user="dp_app_user", expect_error=True)
+        assert "invalid" in err_wfs_mon and "dp_ns_src" in err_wfs_mon, err_wfs_mon
+        c.sql("REVOKE pg_read_all_stats FROM dp_app_user;")
         err_wfs_su = c.sql("SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", expect_error=True)
         assert "invalid" in err_wfs_su and "dp_ns_src" in err_wfs_su, err_wfs_su
         c.sql("SELECT dogpaddle.drop_streaming_table('dp_ns_mv');")
@@ -1152,7 +1156,7 @@ def test_partitioned_topk(c: PgCluster) -> None:
         wrap("SUM(score) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)"),
         wrap("SUM(score) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)"),
         wrap("NTILE(4) OVER (ORDER BY id)"),
-        wrap("FIRST_VALUE(score) OVER (ORDER BY id)"),
+        wrap("FIRST_VALUE(score) OVER (PARTITION BY grp)"),
         wrap("SUM(score::float8) OVER (ORDER BY id)"),
     ]
     rn_q = lambda outer, inner, cond, src="public.ptopk_events", tail="": (

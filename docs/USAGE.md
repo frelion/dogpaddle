@@ -1,6 +1,6 @@
 # DogPaddle 使用与运维手册（Human & AI Reference）
 
-> 本文档是 **DogPaddle `v0.1.3`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 本文档是 **DogPaddle `v0.1.4`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
 > 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
 > 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
 
@@ -13,8 +13,8 @@
 规则：
 1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有 PRIMARY KEY 或 REPLICA IDENTITY FULL。
 2. 用 SELECT dogpaddle.create_streaming_table('schema.name', $$SELECT ...$$); 创建流式表；它是异步冷启动的。
-3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR）。
-4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）、分组 Top-K 快速路径（子查询/CTE 内 ROW_NUMBER() OVER (...) + 外层 WHERE 常量上界 <=/</=/BETWEEN，O(K) 状态）以及通用窗口函数（LAG/LEAD、ROW_NUMBER/RANK/DENSE_RANK、全分区/累计/常量滑动聚合 COUNT/SUM/AVG/MIN/MAX/BOOL_OR/BOOL_AND/EVERY + FILTER，支持 ROWS 常量偏移与 RANGE UNBOUNDED/CURRENT ROW、多 OVER 叠加、GROUP BY + 窗口；建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、GROUPS 帧、RANGE 偏移帧、EXCLUDE、NTILE/FIRST_VALUE/LAST_VALUE/NTH_VALUE/PERCENT_RANK/CUME_DIST、无 ORDER BY 的 ROW_NUMBER/LAG/LEAD/非全分区 ROWS、浮点 SUM/AVG（含窗口聚合）、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
+3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR，非 pg_read_all_stats 的 session_user 自动脱敏 last_error）。
+4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）、分组 Top-K 快速路径（子查询/CTE 内 ROW_NUMBER() OVER (...) + 外层 WHERE 常量上界 <=/</=/BETWEEN，O(K) 状态）以及通用窗口函数（LAG/LEAD、FIRST_VALUE/LAST_VALUE、ROW_NUMBER/RANK/DENSE_RANK、全分区/累计/常量滑动聚合 COUNT/SUM/AVG/MIN/MAX/BOOL_OR/BOOL_AND/EVERY + FILTER，支持 ROWS 常量偏移与 RANGE UNBOUNDED/CURRENT ROW、多 OVER 叠加、GROUP BY + 窗口；建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、GROUPS 帧、RANGE 偏移帧、EXCLUDE、NTILE/NTH_VALUE/PERCENT_RANK/CUME_DIST、无 ORDER BY 的 ROW_NUMBER/LAG/LEAD/FIRST_VALUE/LAST_VALUE/非全分区 ROWS、浮点 SUM/AVG（含窗口聚合）、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
 5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
 6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）和 dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）。
 7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
@@ -30,20 +30,20 @@
 docker run -d --name dogpaddle \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ghcr.io/frelion/dogpaddle:v0.1.3
+  ghcr.io/frelion/dogpaddle:v0.1.4
 ```
 
 镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
 
 ### 方式 B：已有 PG 18 预编译包（Linux x86_64）
 
-从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.3) 下载 `dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.4) 下载 `dogpaddle-v0.1.4-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
 
 ```bash
-sha256sum -c dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz.sha256
-tar -xzf dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz
-sudo cp dogpaddle-v0.1.3-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
-sudo cp dogpaddle-v0.1.3-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+sha256sum -c dogpaddle-v0.1.4-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.1.4-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.4-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.4-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
 ```
 
 修改 `postgresql.conf` 并**重启 PostgreSQL**：
@@ -110,7 +110,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | 对象 | 签名 / 返回 | 说明 | 默认 `PUBLIC` 权限 |
 | --- | --- | --- | --- |
 | 函数 | `dogpaddle.create_streaming_table(table_name text, query_sql text) -> bigint` | 校验 SQL 并创建目标表、索引、防直写触发器与目录记录，返回 `view_id`；冷启动由后台异步执行 | 已回收（仅管理员/授权角色） |
-| 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**（支持多层流表 DAG 拓扑逐跳收敛）：阻塞直到目标及其全部上游流表应用完相关 WAL。追平返回 `true`；超时返回 `false`；目标或任意上游不存在/处于 `error`/`invalid`/`dropping`/`paused` **立即抛 `ERROR`** | 可执行（`SECURITY DEFINER`） |
+| 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**（支持多层流表 DAG 拓扑逐跳收敛）：阻塞直到目标及其全部上游流表应用完相关 WAL。追平返回 `true`；超时返回 `false`；目标或任意上游不存在/处于 `error`/`invalid`/`dropping`/`paused` **立即抛 `ERROR`**（非 `pg_read_all_stats` 的 `session_user` 自动脱敏 `last_error`） | 可执行（`SECURITY DEFINER`） |
 | 函数 | `dogpaddle.pause_streaming_table(table_name text) -> boolean` | 暂停计算与写回（不删目标表、不摘除监听、不碰源表锁）；立刻释放内存状态，日志按 `max_disk_mb` 滚动保留 | 已回收 |
 | 函数 | `dogpaddle.resume_streaming_table(table_name text) -> boolean` | 恢复已暂停视图：日志未滚掉时秒级热续传，若被 FIFO 滚掉或共享槽熔断则自动冷启动重同步 | 已回收 |
 | 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步（`DELETE + INSERT`，不连带触发下游重同步），同时**重置重同步退避计数**；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
@@ -139,7 +139,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | `paused_views` | `int8` | `status = 'paused'` 视图数 |
 | `error_views` | `int8` | `status = 'error'` 视图数（**告警指标**） |
 | `invalid_views` | `int8` | `status = 'invalid'` 视图数（**告警指标**） |
-| `slot_lag_bytes` | `int8` | 共享复制槽 `dogpaddle_slot_shared` 滞后字节数（无槽时为 `NULL`） |
+| `slot_lag_bytes` | `int8` | 共享复制槽 `dogpaddle_slot_<db_oid>`（老库升级兼容 `dogpaddle_slot_shared`）滞后字节数（无槽时为 `NULL`） |
 | `current_wal_lsn` | `text` | 当前 PG WAL LSN |
 
 ### `dogpaddle.view_status`（28 列）
@@ -197,7 +197,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 - **通用增量窗口函数（`PlanNode::Window`）**：
   - 支持函数：
     - 排名：`ROW_NUMBER()`、`RANK()`、`DENSE_RANK()`（无需外层上界）
-    - 偏移：`LAG(expr[, offset[, default]])`、`LEAD(expr[, offset[, default]])`（支持自定义/负/`NULL` 偏移与默认值）
+    - 偏移与首尾值：`LAG(expr[, offset[, default]])`、`LEAD(expr[, offset[, default]])`（支持自定义/负/`NULL` 偏移与默认值）、`FIRST_VALUE(expr)`、`LAST_VALUE(expr)`（需非空 `ORDER BY`）
     - 窗口聚合：`COUNT(*)`、`COUNT(x)`、`SUM(x)`、`AVG(x)`、`MIN(x)`、`MAX(x)`、`BOOL_OR(x)`、`BOOL_AND(x)`、`EVERY(x)`（支持 `FILTER (WHERE ...)`）
   - 支持帧语义：`ROWS` 支持 `UNBOUNDED PRECEDING`、`N PRECEDING`、`CURRENT ROW`、`M FOLLOWING`、`UNBOUNDED FOLLOWING`（含常量滑动窗与空帧）；`RANGE` 支持 `UNBOUNDED PRECEDING`、`CURRENT ROW`、`UNBOUNDED FOLLOWING`（默认 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 精确按并列 peer 组计算）。支持同一 `SELECT` 内多个不同 `OVER (...)` 叠加，以及 `GROUP BY` + 窗口（如 `SUM(SUM(val)) OVER (...)`）。
   - 示例（累计与滑动窗口）：
@@ -211,7 +211,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
            RANK()            OVER (PARTITION BY acct_id ORDER BY amount DESC) AS amt_rank
     FROM public.ledger;
     ```
-  - **Tie-breaker 与性能提示**：`ROW_NUMBER()`/`LAG()`/`LEAD()` 及非全分区 `ROWS` 帧必须带 `ORDER BY`，且**强烈建议在 `ORDER BY` 末尾追加唯一键（如主键 `id ASC`）**确保与原生全量重算 100% 逐行一致。通用 `PlanNode::Window` 在每次变更时会重算受影响的分区；分区基数高、单分区行数少时开销极小，但**单一大分区（如无 `PARTITION BY` 的大表累计窗）或高并发更新超大分区**应谨慎使用，能用分组 Top-K（`WHERE rn <= K`）请优先走 `TopK` 快速路径。
+  - **Tie-breaker 与性能提示**：`ROW_NUMBER()`/`LAG()`/`LEAD()`/`FIRST_VALUE()`/`LAST_VALUE()` 及非全分区 `ROWS` 帧必须带 `ORDER BY`，且**强烈建议在 `ORDER BY` 末尾追加唯一键（如主键 `id ASC`）**确保与原生全量重算 100% 逐行一致。通用 `PlanNode::Window` 在每次变更时会重算受影响的分区；分区基数高、单分区行数少时开销极小，但**单一大分区（如无 `PARTITION BY` 的大表累计窗）或高并发更新超大分区**应谨慎使用，能用分组 Top-K（`WHERE rn <= K`）请优先走 `TopK` 快速路径。
 - **连接**：多表 `INNER JOIN`、`LEFT OUTER JOIN`、`RIGHT OUTER JOIN`、`FULL OUTER JOIN`。
 - **聚合函数**（支持 `DISTINCT` 参数与 `FILTER (WHERE ...)` 短路过滤）：
   - `COUNT(*)`、`COUNT(x)`
@@ -231,7 +231,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | --- | --- |
 | 无 `LIMIT` 的 `ORDER BY` / 无 `ORDER BY` 的 `LIMIT` / `FETCH ... WITH TIES` | Top-K 请同时写 `ORDER BY ... LIMIT K [OFFSET M]`；纯排序请在查询结果表时再加 `ORDER BY` |
 | `SELECT DISTINCT ON (...)` | 改用分组 Top-K（`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) ... WHERE rn = 1`）或 `GROUP BY` |
-| `GROUPS` 帧、`RANGE` 偏移帧、`EXCLUDE`、`NTILE`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`PERCENT_RANK`/`CUME_DIST`、无 `ORDER BY` 的 `ROW_NUMBER`/`LAG`/`LEAD`/非全分区 `ROWS`、浮点窗口聚合 | 改用 `ROWS` 常量偏移帧或 `RANGE` `UNBOUNDED`/`CURRENT ROW`；补齐 `ORDER BY`；金额用 `NUMERIC`；其余函数在查询端计算 |
+| `GROUPS` 帧、`RANGE` 偏移帧、`EXCLUDE`、`NTILE`/`NTH_VALUE`/`PERCENT_RANK`/`CUME_DIST`、无 `ORDER BY` 的 `ROW_NUMBER`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/非全分区 `ROWS`、浮点窗口聚合 | 改用 `ROWS` 常量偏移帧或 `RANGE` `UNBOUNDED`/`CURRENT ROW`；补齐 `ORDER BY`；金额用 `NUMERIC`；其余函数在查询端计算 |
 | 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询） | 改写为 `JOIN` 或非递归 `WITH` CTE / `FROM` 派生子查询 |
 | `WITH RECURSIVE`、数据修改 CTE | 拆到普通表或业务逻辑中 |
 | `GROUPING SETS` / `ROLLUP` / `CUBE` | 拆成多条 `GROUP BY` 用 `UNION ALL` 合并 |
@@ -249,7 +249,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | --- | --- | --- | --- |
 | `dogpaddle.enabled` | `on` | `SIGHUP` | 总开关；设为 `off` 并 `pg_reload_conf()` 立刻排空全部数据库连接（用于 `DROP/RENAME/TEMPLATE` 维护） |
 | `dogpaddle.database` | `'postgres'` | `SIGHUP` | 挂载的目标数据库名（支持免重启热切换） |
-| `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录（**生产务必指到独立持久盘**） |
+| `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录（按 `db_<db_oid>` 隔离，老库原地兼容原目录；**生产务必指到独立持久盘**） |
 | `dogpaddle.worker_pool_size` | `4` | 重启 | 常驻 Pool Worker 数（`1..64`），视图按 `view_id % K` 分配；冷启动并发自动推导为 `clamp(K/2, 1, 4)` |
 | `dogpaddle.max_memory_mb` | `512` | `SIGHUP` | **单个** Pool Worker 内存预算（MiB，`0` 不限）。总预算 = `worker_pool_size × max_memory_mb` |
 | `dogpaddle.max_disk_mb` | `1024` | `SIGHUP` | 磁盘预算（MiB）：本地日志 FIFO 滚动上限、分段目标（`clamp(M/16, 1, 64)` MiB）与共享槽滞后熔断阈值 |
@@ -264,21 +264,29 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 | 场景 | TPS | P50 | P95 | P99 | 相对裸 PG P50 增量 |
 | --- | --- | --- | --- | --- | --- |
-| 0 视图（裸 PG `wal_level=logical`） | `321` | `3.008 ms` | `4.085 ms` | `5.006 ms` | — |
-| 1 活跃视图（PK 表） | `200` | `4.719 ms` | `7.454 ms` | `8.944 ms` | `+1.711 ms (+56.9%)` |
-| 10 活跃视图（同热点 PK 表） | `151` | `6.550 ms` | `8.391 ms` | `9.588 ms` | `+3.542 ms (+117.8%)` |
-| 1 活跃视图（非 PK `REPLICA IDENTITY FULL`, 2KB） | `204` | `4.505 ms` | `7.731 ms` | `10.684 ms` | `+1.497 ms (+49.8%)` |
+| 0 视图（裸 PG `wal_level=logical`） | `366` | `2.651 ms` | `3.559 ms` | `4.285 ms` | — |
+| 1 活跃视图（PK 表） | `223` | `4.169 ms` | `6.841 ms` | `8.301 ms` | `+1.518 ms (+57.3%)` |
+| 10 活跃视图（同热点 PK 表） | `143` | `6.783 ms` | `9.753 ms` | `12.544 ms` | `+4.132 ms (+155.9%)` |
+| 1 活跃视图（非 PK `REPLICA IDENTITY FULL`, 2KB） | `210` | `4.392 ms` | `7.424 ms` | `9.478 ms` | `+1.742 ms (+65.7%)` |
 
 **多层流表 DAG WAL 放大与 OLTP 隔离实测**（`[bench 0b]` · PG 18.7 `--release` · 200 笔 `INSERT` + 200 笔 `UPDATE` + 200 笔 `DELETE` = 600 笔同步提交事务，`worker_pool_size=2`）：
 
 | 拓扑 | TPS | P50 | P95 | P99 | 相对裸 PG P50 增量 | WAL（B/tx） | WAL 放大倍数 | 追平耗时（catchup） |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 视图（裸 PG `wal_level=logical`） | `279` | `3.517 ms` | `4.480 ms` | `5.283 ms` | — | `175 B/tx` | `1.00x` | — |
-| 1 层流表（`src -> L1`） | `167` | `5.523 ms` | `8.993 ms` | `10.516 ms` | `+2.006 ms (+57.0%)` | `801 B/tx` | `4.59x` | `80.5 ms` |
-| 3 层链式（`L1 -> L2 -> L3`） | `132` | `7.443 ms` | `9.731 ms` | `11.261 ms` | `+3.925 ms (+111.6%)` | `2671 B/tx` | `15.29x` | `112.2 ms` |
-| 菱形 DAG（`src -> A, B -> C`） | `137` | `7.054 ms` | `9.297 ms` | `15.726 ms` | `+3.537 ms (+100.6%)` | `2672 B/tx` | `15.29x` | `112.3 ms` |
+| 0 视图（裸 PG `wal_level=logical`） | `314` | `2.996 ms` | `4.107 ms` | `8.271 ms` | — | `175 B/tx` | `1.00x` | — |
+| 1 层流表（`src -> L1`） | `199` | `4.592 ms` | `7.760 ms` | `12.807 ms` | `+1.597 ms (+53.3%)` | `770 B/tx` | `4.41x` | `74.8 ms` |
+| 3 层链式（`L1 -> L2 -> L3`） | `170` | `5.921 ms` | `7.909 ms` | `9.086 ms` | `+2.925 ms (+97.7%)` | `2352 B/tx` | `13.47x` | `34.7 ms` |
+| 菱形 DAG（`src -> A, B -> C`） | `164` | `6.095 ms` | `8.181 ms` | `11.486 ms` | `+3.099 ms (+103.5%)` | `2352 B/tx` | `13.47x` | `126.3 ms` |
 
-> 说明：多层 DAG 通过 WAL 异步接力，每一级目标表写回与 `applied_lsn` 更新都会产生额外 WAL（含被依赖上游开启的 `REPLICA IDENTITY FULL`），规划多层级联时应按上述放大系数为 `pg_wal` 与 `dogpaddle.max_disk_mb` 预留足够 IOPS 与磁盘空间。
+**大分区窗口同步延迟实测**（`[bench 5]` · PG 18.7 `--release` · 2 分区 × `part_size` 行，`wait_for_sync` 耗时，0 diffs）：
+
+| 单分区行数 | 尾追 `running SUM+LAG` | 尾追滑动窗（含 `FIRST/LAST_VALUE`） | 尾追 `TopK (rn<=5)` | 历史 `ts=1` 更新 `running` | 历史 `ts=1` 更新滑动窗 | 历史 `ts=1` 更新 `TopK` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `100` | `56.9 ms` | `10.2 ms` | `19.3 ms` | `39.4 ms` | `9.0 ms` | `8.9 ms` |
+| `1000` | `140.0 ms` | `14.0 ms` | `15.2 ms` | `76.3 ms` | `12.7 ms` | `10.8 ms` |
+| `5000` | `167.9 ms` | `12.4 ms` | `12.0 ms` | `173.2 ms` | `51.4 ms` | `11.8 ms` |
+
+> 说明：可证非空键的上游流表自动建 `PRIMARY KEY` 并保持 `REPLICA IDENTITY DEFAULT`，配合 `fillfactor = 70`（`dogpaddle.views`）/ `75`（目标表）、原地 keyed `UPDATE ... FROM unnest(...)`（启用 HOT 更新）与 8ms 突发微批合并，相比 `v0.1.3` 多层链与菱形 DAG WAL 放大下降约 `12%`、TPS 提升 `20%–29%`；高基数/大分区请优先使用 `TopK` 快速路径。
 
 ---
 
@@ -325,7 +333,7 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 
 ### 5.4 扩展升级、维护模式、主备切换与备份恢复
 
-- **平滑升级**：安装新版 `.so`、`.control` 及 `dogpaddle--*--*.sql` 后，重启 PG（如需加载新 `.so`），在目标库执行 `ALTER EXTENSION dogpaddle UPDATE;` 即可原地升级（无需删除已有流表）。
+- **平滑升级**：安装新版 `.so`、`.control` 及 `dogpaddle--*--*.sql` 后，重启 PG（如需加载新 `.so`），在目标库执行 `ALTER EXTENSION dogpaddle UPDATE;` 即可原地升级（兼容 `v0.1.1` 无 `dscale` 的历史 `NUMERIC` JSON 字面量；若旧 Checkpoint 目录缺失或不匹配 `dogpaddle_cp_format` 格式章，会自动触发冷启动自愈并写入新格式章）。
 - **库级维护模式（排空后台连接）**：需要 `DROP DATABASE` / `ALTER DATABASE ... RENAME` / `CREATE DATABASE ... TEMPLATE` 时，执行：
   ```sql
   ALTER SYSTEM SET dogpaddle.enabled = off;
@@ -334,12 +342,16 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
   ALTER SYSTEM SET dogpaddle.enabled = on;
   SELECT pg_reload_conf();
   ```
-- **逻辑备份与恢复（`pg_dump` / `pg_restore`）**：目录与计划完全去 OID 化（按 `(schema, table)` 持久化），并通过 `pg_extension_config_dump` 导出 `dogpaddle.views`、`views_view_id_seq`、`view_sources`。在新实例（即使 OID 全部偏移）恢复时，`BEFORE INSERT` 触发器会自动清空旧集群的 `applied_lsn`/`checkpoint_lsn`/`checkpoint_uuid`：`active` 视图自动冷启动自愈，`paused` 视图保持暂停态（恢复时冷启动追平）。
+- **逻辑备份与恢复（`pg_dump` / `pg_restore`）**：目录与计划完全去 OID 化（按 `(schema, table)` 持久化），并通过 `pg_extension_config_dump` 导出 `dogpaddle.views`、`views_view_id_seq`、`view_sources`。在新实例或同集群恢复换库时（共享槽 `dogpaddle_slot_<db_oid>` 与状态目录 `db_<db_oid>` 按库 OID 隔离，不与保留的老库撞槽），`BEFORE INSERT` 触发器会自动清空旧 LSN/CP：`active` 视图自动冷启动自愈，`paused` 视图保持暂停态。
 - **主备切换**：备库在恢复期间不启动任何 `dogpaddle` 后台进程；`pg_ctl promote` 升主后，Supervisor 自动重建共享槽、安全重置本地日志（先写 `trimmed_lsn` 再清旧段），并自动冷启动自愈视图。
 - **紧急回滚 / 彻底卸载**：从 `postgresql.conf` 的 `shared_preload_libraries` 移除 `dogpaddle` 并重启 PostgreSQL；如需清理残留复制槽：
   ```sql
-  SELECT pg_drop_replication_slot('dogpaddle_slot_shared')
-  WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared');
+  SELECT pg_drop_replication_slot(slot_name)
+  FROM pg_replication_slots
+  WHERE slot_name IN (
+      'dogpaddle_slot_shared',
+      'dogpaddle_slot_' || (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+  );
   ```
 
 ---
@@ -351,10 +363,10 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 3. **`NUMERIC` 完整 PG 18 语义**：已保留 `dscale`、`select_div_scale`、`NUMERIC(p, s)` 标度转换（含负标度）与 `::INT2/4/8` 四舍五入（远离零）语义，并在 `GROUP BY`/`JOIN`/`DISTINCT`/比较中保持 `1.0 = 1.00` 等价性。
 4. **源表 `TRUNCATE` 会自动重同步**：无需手工介入，但会导致该视图短暂进入 `resyncing`。
 5. **最小权限与 RLS 边界**：
-   - `PUBLIC` 仅可查询 `dogpaddle.view_status` 与调用 `dogpaddle.wait_for_sync()`（目标表按普通表单独 `GRANT SELECT`）；其中 `dogpaddle.view_status` 的 `query_sql`、`source_tables`、`last_error` 三列对非 `pg_read_all_stats` 角色自动脱敏为 `NULL`；
+   - `PUBLIC` 仅可查询 `dogpaddle.view_status` 与调用 `dogpaddle.wait_for_sync()`（目标表按普通表单独 `GRANT SELECT`）；`dogpaddle.view_status` 的 `query_sql`/`source_tables`/`last_error` 与 `dogpaddle.wait_for_sync()` 报错中的 `last_error` 均对非 `pg_read_all_stats` 角色自动脱敏（`wait_for_sync` 基于 `session_user` 判断）；
    - `create`/`drop`/`refresh`/`pause`/`resume`/`status()`、`dogpaddle.views`/`view_sources`/`views_view_id_seq` 及内部触发器函数均已对 `PUBLIC` 回收；
    - `dogpaddle.internal_apply` 为隐藏超级用户 GUC（`GucContext::Suset`），即使普通角色被误授目标表写权限也无法绕过防直写/防 `TRUNCATE` 触发器；
    - **RLS 提示**：后台 Worker 以数据库初始化超级用户（具备 `BYPASSRLS`）连接复制并写回目标表，若需行级隔离请在目标表上单独配置 RLS 或按库/schema 隔离，切勿依赖源表 RLS 限制流式表内容。
 6. **避免把 `dogpaddle.storage_dir` 与 `pg_wal` 放同一小盘**：DBSP 溢写、Checkpoint 和本地日志都会写该目录；若被系统或手动删掉 Checkpoint 目录，视图会自动冷启动自愈，但会产生全表扫描 I/O。
-7. **当前已知边界**：验证规模为百万行级底表与分钟级高压压测；千万行级冷启动耗时与数小时连续运行建议先在预发环境用真实业务数据量压测一次。
-8. **多层流表级联（`Streaming Table -> Streaming Table`）**：支持链式、扇出与菱形 DAG。被引用的上游流表会自动开启 `REPLICA IDENTITY FULL`（所有下游删光后自动恢复 `DEFAULT`），且 `drop_streaming_table` 会拦截仍被依赖的上游。层间通过 WAL 异步接力，写入途中的裸查（尤其是菱形查询）可能观察到数毫秒相位差；强一致读请调用 `dogpaddle.wait_for_sync('下游表')`（自动按拓扑序逐跳等待全部上游收敛）。
+7. **长稳浸泡压测（72h）**：上线前可使用 `python3 -u tests/e2e_soak.py --hours 72 --jsonl-out /tmp/dp_soak.jsonl` 在预发环境运行 5 并发流表 + 混合 OLTP + `VACUUM` + 轮转故障注入长稳验证。
+8. **多层流表级联（`Streaming Table -> Streaming Table`）**：支持链式、扇出与菱形 DAG。可证非空键的上游流表会自动建 `PRIMARY KEY` 并保持 `REPLICA IDENTITY DEFAULT`；仅无 PK 的上游在被引用时自动开启 `REPLICA IDENTITY FULL`（所有下游删光后自动恢复 `DEFAULT`）。`drop_streaming_table` 会拦截仍被依赖的上游。层间通过 WAL 异步接力，强一致读请调用 `dogpaddle.wait_for_sync('下游表')`（自动按拓扑序逐跳等待全部上游收敛）。

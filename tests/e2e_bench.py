@@ -16,6 +16,9 @@ from harness import DBNAME, PG_BIN, PgCluster
 PORT = int(os.environ.get("DOGPADDLE_TEST_PORT", "55435"))
 BIG_TX_ROWS = int(os.environ.get("DOGPADDLE_BIG_TX_ROWS", "50000"))
 HOT_VIEWS = int(os.environ.get("DOGPADDLE_HOT_VIEWS", "20"))
+WIN_PART_SIZES = [
+    int(x) for x in os.environ.get("DOGPADDLE_WIN_PART_SIZES", "100,1000,5000").split(",") if x.strip()
+]
 
 
 class _PsqlSession:
@@ -424,6 +427,69 @@ def bench_hot_table_many_views(c: PgCluster) -> None:
     print(f"  -> PASS ({HOT_VIEWS} views, 0 diffs)")
 
 
+def bench_large_partition_windows(c: PgCluster) -> None:
+    print(f"[bench 5] Large-partition window sync latency (part sizes={WIN_PART_SIZES})")
+    for part_size in WIN_PART_SIZES:
+        c.sql(
+            f"CREATE TABLE public.win_bench_src "
+            f"(id BIGINT PRIMARY KEY, grp INT NOT NULL, ts INT NOT NULL, val NUMERIC(12,2) NOT NULL);"
+            f"INSERT INTO public.win_bench_src "
+            f"SELECT g, ((g - 1) % 2) + 1, ((g - 1) / 2) + 1, ((g % 100) + 1)::numeric(12,2) "
+            f"FROM generate_series(1, {part_size * 2}) g;"
+        )
+        slide_f = "OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING)"
+        views = {
+            "wb_running": (
+                "SELECT id, grp, ts, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_sum, "
+                "LAG(val, 1, 0::numeric) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC) AS prev_v "
+                "FROM public.win_bench_src"
+            ),
+            "wb_sliding": (
+                f"SELECT id, grp, ts, "
+                f"SUM(val) {slide_f} AS s_sum, AVG(val) {slide_f} AS s_avg, "
+                f"FIRST_VALUE(val) {slide_f} AS s_fv, LAST_VALUE(val) {slide_f} AS s_lv "
+                f"FROM public.win_bench_src"
+            ),
+            "wb_topk": (
+                "WITH r AS (SELECT id, grp, ts, val, "
+                "ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC, id ASC) AS rn "
+                "FROM public.win_bench_src) "
+                "SELECT id, grp, ts, val, rn FROM r WHERE rn <= 5"
+            ),
+        }
+        for name, q in views.items():
+            c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$);")
+        for name in views:
+            c.wait_active(name, timeout=120.0)
+
+        def sync_ms(dml: str) -> dict[str, float]:
+            c.sql(dml)
+            out: dict[str, float] = {}
+            for name in views:
+                t0 = time.monotonic()
+                assert c.sql(f"SELECT dogpaddle.wait_for_sync('{name}', 60000)") in ("t", "true")
+                out[name] = (time.monotonic() - t0) * 1000.0
+            return out
+
+        tail_ms = sync_ms(f"INSERT INTO public.win_bench_src VALUES (999999, 1, {part_size + 1}, 123.45);")
+        hist_ms = sync_ms("UPDATE public.win_bench_src SET val = val + 1.00 WHERE id = 1;")
+        for name, q in views.items():
+            c.assert_equal(f"public.{name}", q, f"wb-{part_size}-{name}")
+        print(
+            f"  -> part={part_size:5d} | tail(ms): run={tail_ms['wb_running']:.1f} sld={tail_ms['wb_sliding']:.1f} topk={tail_ms['wb_topk']:.1f} "
+            f"| hist_ts1(ms): run={hist_ms['wb_running']:.1f} sld={hist_ms['wb_sliding']:.1f} topk={hist_ms['wb_topk']:.1f} (0 diffs)"
+        )
+        for name in views:
+            c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}');")
+        c.wait_until(
+            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name IN ('wb_running','wb_sliding','wb_topk')")) == 0,
+            timeout=30.0,
+            err_msg="wb_* views did not drop",
+        )
+        c.sql("DROP TABLE public.win_bench_src;")
+
+
 def main() -> None:
     conf = (
         "dogpaddle.worker_pool_size = 2\n"
@@ -437,6 +503,7 @@ def main() -> None:
         bench_upsert_coalescing(c)
         bench_huge_single_tx(c)
         bench_hot_table_many_views(c)
+        bench_large_partition_windows(c)
     print("\nALL E2E BENCHMARK & BOUNDARY TESTS PASSED!")
 
 

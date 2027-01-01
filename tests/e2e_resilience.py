@@ -340,7 +340,7 @@ def test_primary_standby_ha_failover(c: PgCluster, sales_id: int) -> None:
 
         stby.wait_until(
             lambda: int(stby.sql("SELECT count(*) FROM dogpaddle.views WHERE status = 'active'")) == 2
-            and stby.slot_count(c.slot_name) == 1,
+            and stby.slot_count(stby.slot_name) == 1,
             timeout=30.0,
             err_msg="promoted standby did not recreate shared slot and restore active views",
         )
@@ -622,7 +622,7 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
 
 
 def test_maintenance_mode_drain_and_db_ops() -> None:
-    from harness import psql
+    from harness import PG_BIN, psql, run
 
     print("[11/11] Maintenance mode drain + same-cluster restore & name swap (per-DB slot isolation)...")
     m_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.m_src GROUP BY k"
