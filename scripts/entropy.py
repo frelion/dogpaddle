@@ -34,7 +34,8 @@ KNOWN_NON_GUC = {
     "views", "views_view_id_seq", "view_sources", "view_status", "status", "internal_apply",
     "create_streaming_table", "drop_streaming_table", "refresh_streaming_table",
     "pause_streaming_table", "resume_streaming_table",
-    "wait_for_sync", "_bootstrap_progress", "_source_ddl_compatible",
+    "wait_for_sync", "drop_orphan_slots", "cluster_slots",
+    "_bootstrap_progress", "_source_ddl_compatible",
     "version", "_block_direct_dml", "_block_direct_truncate", "_on_ddl_command_end",
     "_on_sql_drop",
 }

@@ -548,7 +548,7 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
     from pathlib import Path
     from harness import PG_BIN, run
 
-    print("[10/11] Extension upgrade (0.1.1 -> 0.1.3) + LogicalPlan plan_version fail-closed...")
+    print("[10/11] Extension upgrade (0.1.1 -> 0.1.5) + legacy NUMERIC recompile + plan_version fail-closed...")
     sharedir = Path(run([str(PG_BIN / "pg_config"), "--sharedir"]).stdout.strip()) / "extension"
     ext_root = c.tmp / "upgrade_ext"
     ext_dir = ext_root / "extension"
@@ -557,23 +557,23 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         shutil.copy2(src, ext_dir / src.name)
     shutil.copy2(Path(__file__).resolve().parent / "fixtures" / "dogpaddle--0.1.1.sql", ext_dir / "dogpaddle--0.1.1.sql")
 
-    # Hold supervisor stopped while installing 0.1.1 schema and migrating to 0.1.4.
+    # Hold supervisor stopped while installing 0.1.1 schema and migrating to 0.1.5.
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\nextension_control_path = '{ext_root}:$system'\n"
     with PgCluster("dogpaddle-upg-", PORT + 30, conf, init_overrides=BASE_OVERRIDES) as upg:
         upg.sql("DROP EXTENSION IF EXISTS dogpaddle; CREATE EXTENSION dogpaddle VERSION '0.1.1';")
         assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.1"
-        src_sql = "SELECT id, amt FROM public.upg_src WHERE amt > 10.5"
+        src_sql = "SELECT id, amt + 1.00 AS bumped FROM public.upg_src WHERE amt > 10.50"
         upg.sql(
             "CREATE TABLE public.upg_src (id INT PRIMARY KEY, grp TEXT NOT NULL, amt NUMERIC(10, 2) NOT NULL);"
             "INSERT INTO public.upg_src VALUES (1, 'a', 10.00), (2, 'b', 20.50);"
-            "CREATE TABLE public.st_upg (id INT NOT NULL, amt NUMERIC);"
+            "CREATE TABLE public.st_upg (id INT NOT NULL, bumped NUMERIC);"
             "CREATE UNIQUE INDEX ON public.st_upg (id);"
         )
         legacy_plan = {
             "sources": [{"source_id": 0, "relid": 12345, "schema": "public", "table": "upg_src",
                 "columns": [{"name": "id", "pg_type": "Int4"}, {"name": "amt", "pg_type": "Numeric"}],
                 "pk_col_indices": [0]}],
-            "output_columns": [{"name": "id", "pg_type": "Int4"}, {"name": "amt", "pg_type": "Numeric"}],
+            "output_columns": [{"name": "id", "pg_type": "Int4"}, {"name": "bumped", "pg_type": "Numeric"}],
             "root": {"Filter": {
                 "input": {"Scan": {"source_id": 0}},
                 "predicate": {"Binary": {
@@ -591,17 +591,20 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         upg.sql("INSERT INTO dogpaddle.view_sources (view_id, source_relid) SELECT view_id, 'public.upg_src'::regclass::oid FROM dogpaddle.views;")
         # Plant an unstamped legacy checkpoint directory to prove upgrade self-heals cleanly.
         (upg.db_storage / "view_1").mkdir(parents=True, exist_ok=True)
-        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.4';")
-        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.4"
+        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.5';")
+        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.5"
         assert "pg_read_all_stats" in upg.sql("SELECT pg_get_viewdef('dogpaddle.view_status'::regclass)")
         assert upg.sql("SELECT source_schema || '.' || source_table FROM dogpaddle.view_sources") == "public.upg_src"
+        new_def = upg.sql("SELECT definition_json::text FROM dogpaddle.views WHERE view_name = 'st_upg'")
+        assert '"dscale": 2' in new_def or '"dscale":2' in new_def, f"expected recompiled dscale=2: {new_def}"
         upg.sql("ALTER SYSTEM SET dogpaddle.enabled = on;")
         upg.sql("SELECT pg_reload_conf();")
         upg.wait_active("st_upg")
         upg.sql("INSERT INTO public.upg_src VALUES (3, 'a', 15.25), (4, 'a', 10.50);")
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-sync")
-        assert (upg.db_storage / "view_1" / "dogpaddle_cp_format").read_text().strip() == "2"
+        assert upg.sql("SELECT bumped::text FROM public.st_upg WHERE id = 2") == "21.50"
+        assert (upg.db_storage / "view_1" / "dogpaddle_cp_format").read_text().strip() == "3"
         assert upg.sql("SELECT dogpaddle.pause_streaming_table('st_upg')") == "t"
         assert upg.sql("SELECT dogpaddle.resume_streaming_table('st_upg')") == "t"
         upg.catchup("st_upg")
@@ -618,17 +621,17 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         upg.sql("INSERT INTO public.upg_src VALUES (5, 'c', 22.00);")
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-isolated")
-    print("  -> PASS (0.1.1->0.1.4 upgrade, legacy NUMERIC JSON + unstamped CP self-heal, plan_version=99 fail-closed)")
+    print("  -> PASS (0.1.1->0.1.5 upgrade, legacy NUMERIC recompiled with dscale=2 + exact 21.50, plan_version=99 fail-closed)")
 
 
 def test_maintenance_mode_drain_and_db_ops() -> None:
     from harness import PG_BIN, psql, run
 
-    print("[11/11] Maintenance mode drain + same-cluster restore & name swap (per-DB slot isolation)...")
+    print("[11/12] Maintenance mode drain + DB swap + cluster_slots & drop_orphan_slots...")
     m_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.m_src GROUP BY k"
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\n"
     with PgCluster("dogpaddle-maint-", PORT + 40, conf, init_overrides=BASE_OVERRIDES) as m:
-        dbq = lambda db, sql: psql(m.sock, m.port, sql, dbname=db)
+        dbq = lambda db, sql, **kw: psql(m.sock, m.port, sql, dbname=db, **kw)
         db_oid = lambda db: int(dbq(db, "SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()"))
         reload_sys = lambda **kw: ([m.sql(f"ALTER SYSTEM SET {k} = {v};") for k, v in kw.items()], m.sql("SELECT pg_reload_conf();"))
         m.sql("CREATE DATABASE dp_maint;")
@@ -667,6 +670,21 @@ def test_maintenance_mode_drain_and_db_ops() -> None:
         m.wait_until(lambda: dbq("dp_maint", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
         assert m.slot_count(f"dogpaddle_slot_{orig_oid}") == 1
         assert m.slot_count(f"dogpaddle_slot_{new_oid}") == 1
+
+        # Verify cluster_slots visibility, privilege denial, and drop_orphan_slots safety.
+        slots_out = dbq("dp_maint", "SELECT slot_name, database, is_current_database, active FROM dogpaddle.cluster_slots ORDER BY slot_name")
+        assert f"dogpaddle_slot_{orig_oid}|dp_maint_bak|f|f" in slots_out, slots_out
+        assert f"dogpaddle_slot_{new_oid}|dp_maint|t|t" in slots_out, slots_out
+        dbq("dp_maint", "CREATE ROLE dp_no_priv NOSUPERUSER LOGIN;")
+        err_cs = dbq("dp_maint", "SELECT * FROM dogpaddle.cluster_slots;", user="dp_no_priv", expect_error=True)
+        err_do = dbq("dp_maint", "SELECT * FROM dogpaddle.drop_orphan_slots();", user="dp_no_priv", expect_error=True)
+        assert "permission denied" in err_cs and "permission denied" in err_do, (err_cs, err_do)
+        dbq("dp_maint", "DROP ROLE dp_no_priv;")
+        dropped = dbq("dp_maint", "SELECT * FROM dogpaddle.drop_orphan_slots();")
+        assert dropped == f"dogpaddle_slot_{orig_oid}", f"unexpected dropped slots: {dropped}"
+        assert m.slot_count(f"dogpaddle_slot_{orig_oid}") == 0
+        assert m.slot_count(f"dogpaddle_slot_{new_oid}") == 1
+
         dbq("dp_maint", "INSERT INTO public.m_src VALUES (2, 'b', 5);")
         assert dbq("dp_maint", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
         assert int(dbq("dp_maint", "SELECT total FROM public.st_m WHERE k = 'b'")) == 5
@@ -678,10 +696,87 @@ def test_maintenance_mode_drain_and_db_ops() -> None:
             lambda: int(m.sql("SELECT count(*) FROM pg_stat_activity WHERE datname IN ('dp_maint', 'dp_maint_bak') AND backend_type LIKE 'dogpaddle%'")) == 0,
             timeout=15.0,
         )
-        m.sql(f"SELECT pg_drop_replication_slot('dogpaddle_slot_{orig_oid}');")
         m.sql("DROP DATABASE dp_maint;")
         m.sql("DROP DATABASE dp_maint_bak;")
-    print("  -> PASS (enabled=off drained, TEMPLATE/RENAME/DROP, same-cluster restore & name swap with distinct slots)")
+    print("  -> PASS (enabled=off drained, DB swap isolation, cluster_slots & drop_orphan_slots + RBAC)")
+
+
+def test_acked_journal_corruption_and_pub_fence(c: PgCluster) -> None:
+    import os
+    import signal
+    import time
+
+    print("[12/12] ACKed journal CRC corruption resync fence + Publication sync fence...")
+    c.sql("CREATE TABLE public.crc_src (id INT PRIMARY KEY, k TEXT NOT NULL, v INT NOT NULL);")
+    c.sql("INSERT INTO public.crc_src VALUES (1, 'a', 10), (2, 'b', 20);")
+    q_lag = "SELECT k, SUM(v) AS total FROM public.crc_src GROUP BY k"
+    q_hot = "SELECT COUNT(*) AS cnt, COALESCE(SUM(v), 0) AS total FROM public.crc_src"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_crc_lag', $q${q_lag}$q$);")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_crc_hot', $q${q_hot}$q$);")
+    c.wait_active("st_crc_lag")
+    c.wait_active("st_crc_hot")
+    c.catchup(["st_crc_lag", "st_crc_hot"])
+
+    # Pause st_crc_lag so its checkpoint stays before the next ACKed journal transactions.
+    assert c.sql("SELECT dogpaddle.pause_streaming_table('st_crc_lag')") == "t"
+    c.sql("INSERT INTO public.crc_src VALUES (3, 'a', 30), (4, 'c', 40);")
+    c.catchup("st_crc_hot")
+    dec_pid = c.backend_pid("dogpaddle decoder")
+    segs = sorted(c.journal_dir.glob("*.dpj"))
+    assert segs, "expected journal segments before corruption"
+    raw = bytearray(segs[-1].read_bytes())
+    raw[-3] ^= 0xFF
+    segs[-1].write_bytes(bytes(raw))
+    os.kill(dec_pid, signal.SIGKILL)
+    c.wait_ready()
+    c.wait_until(
+        lambda: int(c.sql("SELECT COALESCE((SELECT pid FROM pg_stat_activity WHERE backend_type = 'dogpaddle decoder'), 0)")) not in (0, dec_pid),
+        timeout=15.0,
+        err_msg="decoder did not respawn after SIGKILL",
+    )
+    assert c.sql("SELECT dogpaddle.resume_streaming_table('st_crc_lag')") == "t"
+    c.wait_active("st_crc_lag")
+    c.sql("INSERT INTO public.crc_src VALUES (5, 'b', 50);")
+    c.catchup(["st_crc_lag", "st_crc_hot"])
+    c.assert_equal("st_crc_lag", q_lag, "t12-crc-lag")
+    c.assert_equal("st_crc_hot", q_hot, "t12-crc-hot")
+    assert int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'st_crc_lag'")) >= 1
+
+    # Publication fence: block ALTER PUBLICATION and verify new view never activates prematurely.
+    c.sql(
+        """
+        CREATE TABLE public.pub_fence_src (id INT PRIMARY KEY, v INT NOT NULL);
+        INSERT INTO public.pub_fence_src VALUES (1, 100);
+        CREATE OR REPLACE FUNCTION public._test_block_pub() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'simulated publication DDL lock/error';
+        END;
+        $$;
+        CREATE EVENT TRIGGER test_block_pub_trig ON ddl_command_start
+            WHEN TAG IN ('ALTER PUBLICATION', 'CREATE PUBLICATION')
+            EXECUTE FUNCTION public._test_block_pub();
+        """
+    )
+    q_pub = "SELECT id, v FROM public.pub_fence_src"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_pub_fenced', $q${q_pub}$q$);")
+    time.sleep(2.5)
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_pub_fenced'") == "initializing"
+    # Existing published views remain active and continue processing DML uninterrupted.
+    c.sql("INSERT INTO public.crc_src VALUES (6, 'a', 60);")
+    c.catchup("st_crc_hot")
+    c.assert_equal("st_crc_hot", q_hot, "t12-hot-while-pub-blocked")
+
+    c.sql("DROP EVENT TRIGGER test_block_pub_trig; DROP FUNCTION public._test_block_pub();")
+    c.wait_active("st_pub_fenced")
+    c.sql("INSERT INTO public.pub_fence_src VALUES (2, 200);")
+    c.catchup("st_pub_fenced")
+    c.assert_equal("st_pub_fenced", q_pub, "t12-pub-unblocked")
+
+    for vn in ("st_crc_lag", "st_crc_hot", "st_pub_fenced"):
+        assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{vn}')") == "t"
+    c.wait_until(lambda: c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name LIKE 'st_crc_%' OR view_name = 'st_pub_fenced'") == "0", timeout=15.0)
+    c.sql("DROP TABLE public.crc_src, public.pub_fence_src;")
+    print("  -> PASS (ACKed journal CRC loss forced cold-start resync + 0 diffs; Publication fence held & recovered)")
 
 
 def main() -> None:
@@ -695,6 +790,7 @@ def main() -> None:
         test_wal_slot_lag_circuit_breaker(c)
         test_pause_resume_lifecycle(c)
         test_pg_dump_restore_new_oids(c)
+        test_acked_journal_corruption_and_pub_fence(c)
         test_extension_upgrade_and_plan_version(c)
         test_maintenance_mode_drain_and_db_ops()
         test_primary_standby_ha_failover(c, sales_id)

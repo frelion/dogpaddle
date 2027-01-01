@@ -16,10 +16,10 @@
 
 ```bash
 # 方式 A：直接使用预构建 Docker 镜像（已预配 shared_preload_libraries 与 wal_level=logical）
-docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.4
+docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.5
 ```
 
-> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.4) 下载 `dogpaddle-v0.1.4-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
+> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.5) 下载 `dogpaddle-v0.1.5-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
 
 ### 2. 启用并创建流式表
 
@@ -61,8 +61,8 @@ SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删�
 ## SQL 速查（AI 必读）
 
 - **支持**：`INNER/LEFT/RIGHT/FULL OUTER JOIN`、非递归 `WITH` CTE、`FROM` 子查询、`WHERE`（`IN`/`BETWEEN`/`LIKE`）、`GROUP BY`/`HAVING`/全局聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_OR`/`BOOL_AND`/`EVERY`、`DISTINCT` 聚合与 `FILTER (WHERE ...)`）、`DISTINCT`、`UNION`/`UNION ALL`、全局 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`）、**分组 Top-K 快速路径**（子查询/CTE 内 `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` + 外层 `WHERE` 常量上界 `<=`/`<`/`=`/`BETWEEN`）、**通用窗口函数**（`LAG`/`LEAD` 含自定义/负/`NULL` 偏移与默认值、`FIRST_VALUE`/`LAST_VALUE`（需非空 `ORDER BY`）、`ROW_NUMBER`/`RANK`/`DENSE_RANK`、全分区/累计/常量滑动窗口聚合 `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_OR`/`BOOL_AND`/`EVERY` 及 `FILTER`，支持 `ROWS` 与 `RANGE` 的 `UNBOUNDED`/`CURRENT ROW`、多 `OVER (...)` 叠加及 `GROUP BY` + 窗口）、不可变标量函数（`LOWER`/`UPPER`/文本 `MIN`/`MAX`/`GREATEST`/`LEAST` 限 `C` Collation、`LENGTH`/`CHAR_LENGTH`、`SUBSTR`/`SUBSTRING`、`BTRIM`/`LTRIM`/`RTRIM`/`TRIM`、`ROUND`/`ABS`/`NULLIF`/`CONCAT_WS`、`DATE_TRUNC`/`EXTRACT`）及 **`JSONB` 运算符与函数**（`->`/`->>`/`#>`/`#>>`/`jsonb_extract_path[_text]`/`@>`/`<@`/`?`/`?|`/`?&`/`||`/`-`/`#-`/`jsonb_typeof`/`jsonb_array_length`/`jsonb_strip_nulls`/标量 `to_jsonb` 及 `text::jsonb`/`jsonb::*` 强转）。
-- **类型**：`BOOL`/`INT2`/`INT4`/`INT8`/`NUMERIC`/`TEXT`/`BYTEA`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`/`JSONB`（内嵌数字保留 `PgNumeric` 精确精度与 `dscale`）。
-- **明确拒绝（Fail-Closed）**：无 `LIMIT` 的 `ORDER BY`、无 `ORDER BY` 的 `LIMIT`、`FETCH ... WITH TIES`、`DISTINCT ON`、`GROUPS` 窗口帧、`RANGE` 偏移帧、窗口 `EXCLUDE`、`NTILE`/`NTH_VALUE`/`PERCENT_RANK`/`CUME_DIST`、无 `ORDER BY` 的 `ROW_NUMBER`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/非全分区 `ROWS` 帧、浮点窗口聚合、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、浮点 `SUM`/`AVG`、非 `C` Collation 文本排序/最值/大小写转换、易变函数（`NOW()`/`RANDOM()`）、旧版 `JSON`/JSONPath（`@?`/`@@`）/`JSONB` 表值函数/`ORDER BY jsonb LIMIT K`、分区/外部/`UNLOGGED`/`TEMP` 表与视图。
+- **类型**：`BOOL`/`INT2`/`INT4`/`INT8`/`NUMERIC`/`TEXT`（含 `VARCHAR`）/`BYTEA`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`/`JSONB`（内嵌数字保留 `PgNumeric` 精确精度与 `dscale`，比较严格对齐 PG 18 `compareJsonbContainers` B-tree 顺序）。
+- **明确拒绝（Fail-Closed）**：无 `LIMIT` 的 `ORDER BY`、无 `ORDER BY` 的 `LIMIT`、`FETCH ... WITH TIES`、`DISTINCT ON`、`GROUPS` 窗口帧、`RANGE` 偏移帧、窗口 `EXCLUDE`、`NTILE`/`NTH_VALUE`/`PERCENT_RANK`/`CUME_DIST`、无 `ORDER BY` 的 `ROW_NUMBER`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/非全分区 `ROWS` 帧、浮点窗口聚合、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、浮点 `SUM`/`AVG`、`CHAR(n)`/`BPCHAR`、非确定性 ICU Collation、非 `C` Collation 文本排序/最值/大小写转换、易变函数（`NOW()`/`RANDOM()`）、旧版 `JSON`/JSONPath（`@?`/`@@`）/`JSONB` 表值函数/`ORDER BY jsonb LIMIT K`、分区/传统继承父表（`INHERITS`）/外部/`UNLOGGED`/`TEMP` 表与视图。
 
 > 完整白名单与改写示例见 [`docs/USAGE.md`](docs/USAGE.md#3-sql-写作契约fail-closed-白名单)。
 

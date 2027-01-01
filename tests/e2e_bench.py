@@ -428,7 +428,7 @@ def bench_hot_table_many_views(c: PgCluster) -> None:
 
 
 def bench_large_partition_windows(c: PgCluster) -> None:
-    print(f"[bench 5] Large-partition window sync latency (part sizes={WIN_PART_SIZES})")
+    print(f"[bench 5] Large-partition window sync latency (1 active view each, part sizes={WIN_PART_SIZES})")
     for part_size in WIN_PART_SIZES:
         c.sql(
             f"CREATE TABLE public.win_bench_src "
@@ -458,34 +458,39 @@ def bench_large_partition_windows(c: PgCluster) -> None:
                 "SELECT id, grp, ts, val, rn FROM r WHERE rn <= 5"
             ),
         }
-        for name, q in views.items():
-            c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$);")
-        for name in views:
-            c.wait_active(name, timeout=120.0)
-
-        def sync_ms(dml: str) -> dict[str, float]:
-            c.sql(dml)
-            out: dict[str, float] = {}
-            for name in views:
+        tail_ms: dict[str, float] = {}
+        hist_ms: dict[str, float] = {}
+        with _PsqlSession(c) as sess:
+            def sync_one(vname: str, dml: str) -> float:
+                sess.query(dml)
                 t0 = time.monotonic()
-                assert c.sql(f"SELECT dogpaddle.wait_for_sync('{name}', 60000)") in ("t", "true")
-                out[name] = (time.monotonic() - t0) * 1000.0
-            return out
+                assert sess.query(f"SELECT dogpaddle.wait_for_sync('{vname}', 60000)") in ("t", "true")
+                return (time.monotonic() - t0) * 1000.0
 
-        tail_ms = sync_ms(f"INSERT INTO public.win_bench_src VALUES (999999, 1, {part_size + 1}, 123.45);")
-        hist_ms = sync_ms("UPDATE public.win_bench_src SET val = val + 1.00 WHERE id = 1;")
-        for name, q in views.items():
-            c.assert_equal(f"public.{name}", q, f"wb-{part_size}-{name}")
+            for name, q in views.items():
+                c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$);")
+                c.wait_active(name, timeout=120.0)
+                tail_ms[name] = sync_one(
+                    name, f"INSERT INTO public.win_bench_src VALUES (999999, 1, {part_size + 1}, 123.45);"
+                )
+                hist_ms[name] = sync_one(
+                    name, "UPDATE public.win_bench_src SET val = val + 1.00 WHERE id = 1;"
+                )
+
+                c.assert_equal(f"public.{name}", q, f"wb-{part_size}-{name}")
+                c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}');")
+                c.wait_until(
+                    lambda n=name: int(c.sql(f"SELECT count(*) FROM dogpaddle.views WHERE view_name = '{n}'")) == 0,
+                    timeout=30.0,
+                    err_msg=f"{name} did not drop",
+                )
+                c.sql(
+                    "DELETE FROM public.win_bench_src WHERE id = 999999; "
+                    "UPDATE public.win_bench_src SET val = val - 1.00 WHERE id = 1;"
+                )
         print(
             f"  -> part={part_size:5d} | tail(ms): run={tail_ms['wb_running']:.1f} sld={tail_ms['wb_sliding']:.1f} topk={tail_ms['wb_topk']:.1f} "
             f"| hist_ts1(ms): run={hist_ms['wb_running']:.1f} sld={hist_ms['wb_sliding']:.1f} topk={hist_ms['wb_topk']:.1f} (0 diffs)"
-        )
-        for name in views:
-            c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}');")
-        c.wait_until(
-            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name IN ('wb_running','wb_sliding','wb_topk')")) == 0,
-            timeout=30.0,
-            err_msg="wb_* views did not drop",
         )
         c.sql("DROP TABLE public.win_bench_src;")
 

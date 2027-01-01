@@ -1013,8 +1013,10 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v2_cat', $q${v2_cat_sql}$q$)")
     c.wait_active("dag_v2_reg")
     c.wait_active("dag_v2_cat")
-    # PK-backed dag_v1_paid stays on REPLICA IDENTITY DEFAULT ('d'); nullable GROUP BY dag_v2_reg has no PK.
+    # PK-backed dag_v1_paid and NOT NULL GROUP BY dag_v2_cat stay on 'd'; nullable GROUP BY dag_v2_reg has no PK.
+    assert c.sql("SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.dag_v2_cat'::regclass AND contype = 'p'") == "1"
     assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d"
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v2_cat'::regclass") == "d"
     assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v2_reg'::regclass") == "d"
 
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v3_top', $q${v3_top_sql}$q$)")
@@ -1095,7 +1097,16 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     assert "invalid" in err_inv, err_inv
     _drop_views(c, ["dag_ddl_v2", "dag_ddl_v1"], "DAG ddl cleanup")
     c.sql("DROP TABLE public.dag_ddl_src;")
-    print("  -> PASS (3-layer chain, fan-out, diamond, refresh/pause/DROP guard, RI auto-toggle, DDL cascade)")
+    # Dropping NOT NULL on a column supporting a derived GROUP BY PRIMARY KEY must invalidate cleanly.
+    c.sql("CREATE TABLE public.dag_nn_src (id INT PRIMARY KEY, grp TEXT NOT NULL, v INT NOT NULL);")
+    c.sql("SELECT dogpaddle.create_streaming_table('dag_nn_v1', 'SELECT grp, SUM(v) AS s FROM public.dag_nn_src GROUP BY grp');")
+    c.wait_active("dag_nn_v1")
+    assert c.sql("SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.dag_nn_v1'::regclass AND contype = 'p'") == "1"
+    c.sql("ALTER TABLE public.dag_nn_src ALTER COLUMN grp DROP NOT NULL;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'dag_nn_v1'") == "invalid"
+    _drop_views(c, ["dag_nn_v1"], "DAG nn cleanup")
+    c.sql("DROP TABLE public.dag_nn_src;")
+    print("  -> PASS (3-layer chain, fan-out, diamond, refresh/pause/DROP guard, RI auto-toggle, NOT NULL GROUP BY PK + DROP NOT NULL fuse, DDL cascade)")
 
 
 def _run_query_matrix(
@@ -1387,6 +1398,154 @@ def test_window_lag_lead_and_running(c: PgCluster) -> None:
     print("  -> PASS (LAG/LEAD, FIRST/LAST_VALUE, RANGE vs ROWS peers, sliding/empty frames, FILTER, stacked OVER, GROUP BY + window, fail-closed)")
 
 
+def test_mixed_small_and_chunked_large_tx(c: PgCluster) -> None:
+    print("[Correctness] Mixed rapid small txns + 20k-row chunked large tx (burst coalescing + TxChunk)...")
+    c.sql("CREATE TABLE public.mix_tx (id BIGINT PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL);")
+    q = "SELECT grp, COUNT(*) AS cnt, SUM(v) AS total FROM public.mix_tx GROUP BY grp"
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_mix_agg', $q${q}$q$);")
+    c.wait_active("st_mix_agg")
+
+    # Rapid 1-row txns warm the <=250ms burst-coalescing window right before a >16,384-row chunked tx.
+    for i in range(1, 6):
+        c.sql(f"INSERT INTO public.mix_tx VALUES ({i}, {i % 10}, {i});")
+    c.sql("INSERT INTO public.mix_tx SELECT g, g % 10, (g % 50) + 1 FROM generate_series(100, 20100) g;")
+    for i in range(1, 4):
+        c.sql(f"UPDATE public.mix_tx SET v = v + 7 WHERE id = {i};")
+    c.sql("DELETE FROM public.mix_tx WHERE id IN (4, 5);")
+    assert c.sql("SELECT dogpaddle.wait_for_sync('st_mix_agg', 60000)") in ("t", "true")
+    c.assert_equal("st_mix_agg", q, "mix-tx-insert-phase")
+
+    # Second wave: rapid 1-row UPDATEs immediately followed by a 20k-row chunked UPDATE.
+    for i in range(1, 4):
+        c.sql(f"UPDATE public.mix_tx SET v = v + 3 WHERE id = {i};")
+    c.sql("UPDATE public.mix_tx SET v = v + 2 WHERE id >= 100;")
+    c.sql("INSERT INTO public.mix_tx VALUES (99999, 0, 123);")
+    assert c.sql("SELECT dogpaddle.wait_for_sync('st_mix_agg', 60000)") in ("t", "true")
+    c.assert_equal("st_mix_agg", q, "mix-tx-update-phase")
+
+    _drop_views(c, ["st_mix_agg"], "mix_tx")
+    c.sql("DROP TABLE public.mix_tx;")
+    print("  -> PASS (no dropped TxChunk across small+large burst transitions, 0 diffs)")
+
+
+def test_self_join_jsonb_btree_and_ddl_fuses(c: PgCluster) -> None:
+    print("[Correctness] Fail-closed types/collations/inheritance, self-join, NULLIF join, JSONB B-tree & DDL fuses...")
+    c.sql(
+        """
+        CREATE COLLATION public.dp_nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        CREATE TABLE public.bp_src (id INT PRIMARY KEY, pad CHAR(4) NOT NULL);
+        CREATE TABLE public.nd_src (id INT PRIMARY KEY, c_nd TEXT COLLATE public.dp_nd, c_ok TEXT NOT NULL);
+        CREATE TABLE public.inh_p (id INT PRIMARY KEY, v INT NOT NULL);
+        CREATE TABLE public.inh_c () INHERITS (public.inh_p);
+        CREATE TABLE public.sj_nodes (
+            id INT PRIMARY KEY,
+            parent_id INT,
+            c1 TEXT NOT NULL,
+            c2 INT NOT NULL,
+            c3 TEXT NOT NULL,
+            flag BOOLEAN
+        );
+        INSERT INTO public.sj_nodes VALUES
+            (1, NULL, 'root', 10, 'R0', true),
+            (2, 1,    'n2',   20, 'R2', true),
+            (3, 1,    'n3',   30, 'R3', false),
+            (4, 2,    'n4',   40, 'R4', NULL);
+        CREATE TABLE public.jb_btree (id INT PRIMARY KEY, a JSONB NOT NULL, b JSONB NOT NULL);
+        INSERT INTO public.jb_btree VALUES
+            (1, '[]', 'null'),
+            (2, '"aa"', '"b"'),
+            (3, '[null]', '[[]]'),
+            (4, '{"aa": 1}', '{"b": 1}'),
+            (5, '{"a": 1, "z": 2}', '{"b": 2, "aa": 1}'),
+            (6, '{"n": 1.0}', '{"n": 1.00}');
+        """
+    )
+    bad_sqls = [
+        "SELECT id, pad FROM public.bp_src",
+        "SELECT id, 'x'::char(4) AS p FROM public.sj_nodes",
+        "SELECT id, c_nd FROM public.nd_src",
+        "SELECT id FROM public.nd_src WHERE c_ok = 'abc' COLLATE public.dp_nd",
+        "SELECT id FROM public.nd_src WHERE c_ok IN ('a' COLLATE public.dp_nd, 'b')",
+        "SELECT c_ok COLLATE public.dp_nd AS g, COUNT(*) FROM public.nd_src GROUP BY 1",
+        "SELECT DISTINCT c_ok COLLATE public.dp_nd AS d FROM public.nd_src",
+        "SELECT a.id FROM public.nd_src a JOIN public.nd_src b ON a.c_ok = b.c_ok COLLATE public.dp_nd",
+        "SELECT c_ok COLLATE public.dp_nd AS u FROM public.nd_src UNION SELECT c_ok COLLATE public.dp_nd FROM public.nd_src",
+        "SELECT id, v FROM public.inh_p",
+    ]
+    queries = {
+        "st_sj_asym": (
+            "SELECT a.id, a.c1, b.c3, a.c2 + b.c2 AS sum_c2 "
+            "FROM public.sj_nodes a JOIN public.sj_nodes b ON a.parent_id = b.id"
+        ),
+        "st_nullif_t": (
+            "SELECT a.id, b.id AS pid, a.flag AS af, b.flag AS bf "
+            "FROM public.sj_nodes a JOIN public.sj_nodes b "
+            "ON a.parent_id = b.id AND COALESCE(NULLIF(a.flag, b.flag), false)"
+        ),
+        "st_nullif_n": (
+            "SELECT a.id, b.id AS pid "
+            "FROM public.sj_nodes a JOIN public.sj_nodes b "
+            "ON a.parent_id = b.id AND NULLIF(a.flag, b.flag) IS NULL"
+        ),
+        "st_jb_ord": (
+            "SELECT id, (a < b) AS lt, (a <= b) AS le, (a > b) AS gt, (a >= b) AS ge, "
+            "(a = b) AS eq, GREATEST(a, b) AS hi, LEAST(a, b) AS lo FROM public.jb_btree"
+        ),
+    }
+    _run_query_matrix(
+        c,
+        queries,
+        """
+        UPDATE public.sj_nodes SET c3 = 'R0_new', flag = false WHERE id = 1;
+        INSERT INTO public.sj_nodes VALUES (5, 3, 'n5', 50, 'R5', false);
+        DELETE FROM public.sj_nodes WHERE id = 4;
+        UPDATE public.jb_btree SET a = '[{}]', b = '[[]]' WHERE id = 3;
+        INSERT INTO public.jb_btree VALUES (7, '"a"', '"aa"');
+        """,
+        "sem",
+        bad_sqls,
+    )
+    c.sql("DROP TABLE public.bp_src, public.nd_src, public.inh_c, public.inh_p, public.sj_nodes, public.jb_btree;")
+    c.sql("DROP COLLATION public.dp_nd;")
+
+    # DDL fuses: same-type USING rewrite, RI FULL PK drop, and runtime INHERITS / ALTER INHERIT.
+    c.sql(
+        """
+        CREATE TABLE public.rw_src (id INT PRIMARY KEY, txt TEXT NOT NULL);
+        INSERT INTO public.rw_src VALUES (1, 'hello');
+        CREATE TABLE public.rif_pk (id INT PRIMARY KEY, v INT NOT NULL);
+        ALTER TABLE public.rif_pk REPLICA IDENTITY FULL;
+        CREATE TABLE public.inh_live1 (id INT PRIMARY KEY, v INT NOT NULL);
+        CREATE TABLE public.inh_live2 (id INT PRIMARY KEY, v INT NOT NULL);
+        CREATE TABLE public.inh_stand (id INT NOT NULL, v INT NOT NULL);
+        """
+    )
+    for vn, tbl, cols in [
+        ("st_rw_fuse", "rw_src", "id, txt"),
+        ("st_rif_fuse", "rif_pk", "id, v"),
+        ("st_inh_fuse1", "inh_live1", "id, v"),
+        ("st_inh_fuse2", "inh_live2", "id, v"),
+    ]:
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{vn}', 'SELECT {cols} FROM public.{tbl}');")
+        c.wait_active(vn)
+
+    c.sql("ALTER TABLE public.rw_src ALTER COLUMN txt TYPE TEXT USING upper(txt);")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_rw_fuse'") == "invalid"
+
+    c.sql("ALTER TABLE public.rif_pk DROP CONSTRAINT rif_pk_pkey;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_rif_fuse'") == "invalid"
+
+    c.sql("CREATE TABLE public.inh_live1_c () INHERITS (public.inh_live1);")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_inh_fuse1'") == "invalid"
+
+    c.sql("ALTER TABLE public.inh_stand INHERIT public.inh_live2;")
+    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_inh_fuse2'") == "invalid"
+
+    _drop_views(c, ["st_rw_fuse", "st_rif_fuse", "st_inh_fuse1", "st_inh_fuse2"], "ddl fuse cleanup")
+    c.sql("DROP TABLE public.rw_src, public.rif_pk, public.inh_live1_c, public.inh_live1, public.inh_stand, public.inh_live2;")
+    print("  -> PASS (BPCHAR/ICU/inheritance fail-closed, self-join, NULLIF join, PG18 JSONB B-tree, 4 DDL fuses)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -1403,6 +1562,8 @@ def main() -> None:
         test_partitioned_topk(c)
         test_jsonb_semantics(c)
         test_window_lag_lead_and_running(c)
+        test_mixed_small_and_chunked_large_tx(c)
+        test_self_join_jsonb_btree_and_ddl_fuses(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

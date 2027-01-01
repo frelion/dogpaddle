@@ -198,7 +198,7 @@ def run_jepsen_chaos(
 
     print("[chaos 2/3] Corrupt on-disk DBSP checkpoint files + self-healing fallback...")
     vid, _, _, _, _ = c.view_checkpoint_info("fz_0")
-    vdir = c.storage / f"view_{vid}"
+    vdir = c.db_storage / f"view_{vid}"
     corrupted = 0
     for p in vdir.rglob("*"):
         if p.is_file():

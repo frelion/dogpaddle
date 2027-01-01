@@ -39,15 +39,18 @@ CREATE TABLE public.sk_orders (
 );
 INSERT INTO public.sk_customers SELECT g, (ARRAY['bronze','silver','gold','vip'])[(g % 4) + 1]
 FROM generate_series(1, 50) g;
-INSERT INTO public.sk_orders
-SELECT g, (g % 50) + 1,
-       (ARRAY['us','eu','ap','sa'])[(g % 4) + 1],
-       g,
-       CASE WHEN g % 5 = 0 THEN 'pending' ELSE 'paid' END,
-       (10 + (g % 200))::numeric(12, 2),
-       jsonb_build_object('ok', (g % 7 <> 0), 'ch', (ARRAY['web','ios','api'])[(g % 3) + 1])
-FROM generate_series(1, 400) g;
 """
+
+
+def _bulk_orders_sql(lo: int, hi: int) -> str:
+    return (
+        f"INSERT INTO public.sk_orders "
+        f"SELECT g, ((g % 50) + 1), (ARRAY['us','eu','ap','sa'])[(g % 4) + 1], g::int, "
+        f"CASE WHEN g % 5 = 0 THEN 'pending' ELSE 'paid' END, "
+        f"(10 + (g % 200))::numeric(12, 2), "
+        f"jsonb_build_object('ok', (g % 7 <> 0), 'ch', (ARRAY['web','ios','api'])[(g % 3) + 1]) "
+        f"FROM generate_series({lo}, {hi}) g;"
+    )
 
 _PAID_SQL = (
     "SELECT id, cust_id, region, amount, meta->>'ch' AS ch "
@@ -107,10 +110,7 @@ def _inject_fault(c: PgCluster, fault_idx: int, rng: random.Random, next_id: int
         return "sigkill_pool"
     if kind == 1:
         assert c.sql("SELECT dogpaddle.pause_streaming_table('sk_window')") == "t"
-        c.sql(
-            f"INSERT INTO public.sk_orders VALUES ({next_id}, {(next_id % 50) + 1}, 'us', {next_id}, 'paid', "
-            f"{rng.randint(5, 300)}.00, '{{\"ok\":true,\"ch\":\"web\"}}'::jsonb);"
-        )
+        c.sql(_insert_order_sql(next_id, f"{rng.randint(5, 300)}.00", "web"))
         assert c.sql("SELECT dogpaddle.resume_streaming_table('sk_window')") == "t"
         c.wait_active("sk_window", timeout=25.0)
         return "pause_resume_window"
@@ -119,16 +119,24 @@ def _inject_fault(c: PgCluster, fault_idx: int, rng: random.Random, next_id: int
     return "refresh_topk"
 
 
+def _insert_order_sql(oid: int, amount: str, ch: str) -> str:
+    return (
+        f"INSERT INTO public.sk_orders VALUES ({oid}, {(oid % 50) + 1}, 'us', {oid}, "
+        f"'paid', {amount}, '{{\"ok\":true,\"ch\":\"{ch}\"}}'::jsonb);"
+    )
+
+
 def _verify_and_report(
     c: PgCluster,
     elapsed_s: float,
     tx_total: int,
+    large_txs: int,
     faults: int,
     jsonl_fp,
     label: str,
 ) -> None:
     for v in _LEAVES:
-        assert c.sql(f"SELECT dogpaddle.wait_for_sync('{v}', 30000)") in ("t", "true"), f"sync timeout on {v}"
+        assert c.sql(f"SELECT dogpaddle.wait_for_sync('{v}', 60000)") in ("t", "true"), f"sync timeout on {v}"
     for v, ref_sql in _REFS.items():
         c.assert_equal(f"public.{v}", ref_sql, f"{label}-{v}")
     row = c.sql(
@@ -145,6 +153,7 @@ def _verify_and_report(
         "label": label,
         "elapsed_s": round(elapsed_s, 1),
         "tx_total": tx_total,
+        "large_txs": large_txs,
         "faults": faults,
         "pool_alive": int(alive),
         "active_views": int(act),
@@ -157,6 +166,26 @@ def _verify_and_report(
     if jsonl_fp is not None:
         jsonl_fp.write(json.dumps(rec) + "\n")
         jsonl_fp.flush()
+
+
+def _inject_large_tx_and_burst(
+    c: PgCluster,
+    batch_idx: int,
+    rows: int,
+    prev_range: tuple[int, int] | None,
+    next_id: int,
+) -> tuple[tuple[int, int], int]:
+    if prev_range is not None:
+        lo, hi = prev_range
+        c.sql(f"DELETE FROM public.sk_orders WHERE id BETWEEN {lo} AND {hi};")
+    batch_lo = 1_000_000_000 + batch_idx * (rows + 16)
+    batch_hi = batch_lo + rows - 1
+    c.sql(_bulk_orders_sql(batch_lo, batch_hi))
+    # Follow the chunked tx with 3 rapid single-row OLTP commits to stress burst coalescing.
+    for _ in range(3):
+        c.sql(_insert_order_sql(next_id, "42.50", "api"))
+        next_id += 1
+    return (batch_lo, batch_hi), next_id
 
 
 def run_soak(args: argparse.Namespace) -> None:
@@ -172,7 +201,7 @@ def run_soak(args: argparse.Namespace) -> None:
     jsonl_fp = args.jsonl_out.open("a", encoding="utf-8") if args.jsonl_out else None
     try:
         with PgCluster("dogpaddle-soak-", args.port, conf) as c:
-            c.sql(_SCHEMA_SQL)
+            c.sql(_SCHEMA_SQL + _bulk_orders_sql(1, 400))
             for name, q in (
                 ("sk_paid", _PAID_SQL),
                 ("sk_reg_agg", _REG_SQL),
@@ -186,11 +215,18 @@ def run_soak(args: argparse.Namespace) -> None:
             start = time.monotonic()
             next_report = start + args.report_interval_sec
             next_fault = start + args.fault_interval_sec
+            next_large_tx = start + args.large_tx_interval_sec if args.large_tx_interval_sec > 0 else float("inf")
             next_vacuum = start + 120.0
             next_id = 401
             tx_total = 0
+            large_txs = 0
+            prev_large_range: tuple[int, int] | None = None
             faults = 0
-            print(f"[soak] Running for {duration_s:.0f}s (report={args.report_interval_sec:.0f}s, fault={args.fault_interval_sec:.0f}s)")
+            print(
+                f"[soak] Running for {duration_s:.0f}s "
+                f"(report={args.report_interval_sec:.0f}s, fault={args.fault_interval_sec:.0f}s, "
+                f"large_tx={args.large_tx_interval_sec:.0f}s x {args.large_tx_rows} rows)"
+            )
             while True:
                 now = time.monotonic()
                 if now >= start + duration_s:
@@ -224,6 +260,14 @@ def run_soak(args: argparse.Namespace) -> None:
                 tx_total += 1
 
                 now = time.monotonic()
+                if now >= next_large_tx:
+                    prev_large_range, next_id = _inject_large_tx_and_burst(
+                        c, large_txs, args.large_tx_rows, prev_large_range, next_id
+                    )
+                    large_txs += 1
+                    tx_total += 4
+                    print(f"  [soak] injected chunked large tx #{large_txs}: {args.large_tx_rows} rows + 3 small txns")
+                    next_large_tx = time.monotonic() + args.large_tx_interval_sec
                 if now >= next_vacuum:
                     c.sql("VACUUM public.sk_orders, public.sk_customers, public.sk_paid;")
                     next_vacuum = now + 120.0
@@ -234,10 +278,10 @@ def run_soak(args: argparse.Namespace) -> None:
                     print(f"  [soak] injected fault #{faults}: {kind}")
                     next_fault = time.monotonic() + args.fault_interval_sec
                 if now >= next_report:
-                    _verify_and_report(c, now - start, tx_total, faults, jsonl_fp, f"t+{int(now - start)}s")
+                    _verify_and_report(c, now - start, tx_total, large_txs, faults, jsonl_fp, f"t+{int(now - start)}s")
                     next_report = time.monotonic() + args.report_interval_sec
 
-            _verify_and_report(c, time.monotonic() - start, tx_total, faults, jsonl_fp, "final")
+            _verify_and_report(c, time.monotonic() - start, tx_total, large_txs, faults, jsonl_fp, "final")
             for v in (*_LEAVES, "sk_paid"):
                 assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{v}')") == "t"
             c.wait_all_cleaned(timeout=20.0)
@@ -254,6 +298,8 @@ def main() -> None:
     ap.add_argument("--duration-sec", type=float, default=None, help="Override duration in seconds")
     ap.add_argument("--report-interval-sec", type=float, default=60.0, help="Verification/telemetry interval")
     ap.add_argument("--fault-interval-sec", type=float, default=600.0, help="Fault injection interval")
+    ap.add_argument("--large-tx-interval-sec", type=float, default=120.0, help="Chunked large tx interval (0 disables)")
+    ap.add_argument("--large-tx-rows", type=int, default=18000, help="Rows per chunked large tx (>16,384 DPJC boundary)")
     ap.add_argument("--port", type=int, default=16570, help="PostgreSQL port")
     ap.add_argument("--jsonl-out", type=Path, default=None, help="Optional JSONL telemetry output path")
     run_soak(ap.parse_args())
