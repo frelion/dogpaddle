@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS dogpaddle.views (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (target_schema, target_table)
-);
+) WITH (fillfactor = 70);
 
 CREATE TABLE IF NOT EXISTS dogpaddle.view_sources (
     view_id       BIGINT NOT NULL REFERENCES dogpaddle.views(view_id) ON DELETE CASCADE,

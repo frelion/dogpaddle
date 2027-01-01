@@ -100,6 +100,27 @@ fn compute_lag_lead(
     out
 }
 
+fn compute_first_last_value(
+    rows: &[(&TopKItem, &Row)],
+    peer_start: &[usize],
+    peer_end: &[usize],
+    frame: WindowFrame,
+    expr: &Expr,
+    is_last: bool,
+) -> Vec<Value> {
+    let vals: Vec<Value> = rows
+        .iter()
+        .map(|(_, r)| eval_expr(expr, r).unwrap_or_else(|e| panic!("FIRST/LAST_VALUE expr error: {e}")))
+        .collect();
+    let n = rows.len();
+    (0..n)
+        .map(|i| match frame_bounds(frame, i, peer_start, peer_end, n) {
+            Some((lo, hi)) => vals[if is_last { hi } else { lo }].clone(),
+            None => Value::Null,
+        })
+        .collect()
+}
+
 fn resolve_row_bound(
     bound: WindowFrameBound,
     i: usize,
@@ -292,6 +313,12 @@ fn eval_partition(
                 offset,
                 default,
             } => compute_lag_lead(&rows, expr, offset.as_ref(), default.as_ref(), true),
+            WindowFuncSpec::FirstValue { expr } => {
+                compute_first_last_value(&rows, &peer_start, &peer_end, frame, expr, false)
+            }
+            WindowFuncSpec::LastValue { expr } => {
+                compute_first_last_value(&rows, &peer_start, &peer_end, frame, expr, true)
+            }
             WindowFuncSpec::Agg(spec) => {
                 compute_window_agg(&rows, &peer_start, &peer_end, frame, spec)
             }

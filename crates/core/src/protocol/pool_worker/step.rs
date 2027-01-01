@@ -256,6 +256,25 @@ where
         } => return handle_tx_chunk(mv, relations, commit_lsn, chunk),
         JournalRead::Batch { relations, txs } => (relations, txs),
     };
+    let (mut header_rels, mut txs) = (header_rels, txs);
+    let burst_cap = max_batch.min(32);
+    if cfg.burst_coalesce_ms > 0
+        && mv.staged_chunk_tx.is_none()
+        && !txs.is_empty()
+        && txs.len() < burst_cap
+        && txs.last().is_some_and(|t| t.commit_lsn > mv.watermark.applied())
+        && mv.last_applied_flush_at.elapsed() <= Duration::from_millis(250)
+    {
+        observer.coalesce_wait(cfg.burst_coalesce_ms);
+        if !observer.should_shutdown()
+            && let Some(last_lsn) = txs.last().map(|t| t.commit_lsn)
+            && let Ok(JournalRead::Batch { relations: r2, txs: t2 }) =
+                mv.reader.read_after(last_lsn, max_batch - txs.len())
+        {
+            header_rels.extend(r2);
+            txs.extend(t2);
+        }
+    }
 
     if let Some(res) = apply_header_relations(mv, header_rels)? {
         return Ok(res);

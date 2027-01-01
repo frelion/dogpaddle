@@ -25,7 +25,11 @@ pub(super) fn ensure_streaming_sources_replica_identity_full(
                    ON c.relnamespace = n.oid AND c.relname = v.target_table
                  WHERE v.target_schema = $1
                    AND v.target_table = $2
-                   AND c.relreplident <> 'f'",
+                   AND c.relreplident <> 'f'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_index i
+                       WHERE i.indrelid = c.oid AND i.indisprimary
+                   )",
                 Some(1),
                 &[
                     DatumWithOid::from(schema.as_str()),

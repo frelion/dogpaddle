@@ -1558,3 +1558,88 @@ fn window_lag_lead_running_and_sliding_frames() {
     ]);
     dbsp.kill().unwrap();
 }
+
+#[test]
+fn window_first_and_last_value_frames() {
+    use dogpaddle_core::plan::{
+        SortKeySpec, WindowFrame, WindowFrameBound, WindowFrameMode, WindowFuncSpec,
+    };
+    let sources = vec![SourceTableSpec {
+        source_id: 0,
+        schema: "public".into(),
+        table: "fv".into(),
+        columns: vec![
+            ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "g".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "o".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "v".into(), pg_type: PgType::Int4 },
+        ],
+        pk_col_indices: Some(vec![0]),
+    }];
+    let ord = vec![SortKeySpec { expr: Expr::Column(2), desc: false, nulls_first: false }];
+    let fv = WindowFuncSpec::FirstValue { expr: Expr::Column(3) };
+    let lv = WindowFuncSpec::LastValue { expr: Expr::Column(3) };
+    let mk_win = |input, mode, start, end, funcs| PlanNode::Window {
+        input: Box::new(input),
+        partition_by: vec![Expr::Column(1)],
+        order_by: ord.clone(),
+        frame: WindowFrame { mode, start, end },
+        funcs,
+    };
+    let w1 = mk_win(
+        PlanNode::Scan { source_id: 0 },
+        WindowFrameMode::Range,
+        WindowFrameBound::UnboundedPreceding,
+        WindowFrameBound::CurrentRow,
+        vec![fv.clone(), lv.clone()],
+    );
+    let w2 = mk_win(
+        w1,
+        WindowFrameMode::Rows,
+        WindowFrameBound::UnboundedPreceding,
+        WindowFrameBound::UnboundedFollowing,
+        vec![lv.clone()],
+    );
+    let w3 = mk_win(
+        w2,
+        WindowFrameMode::Rows,
+        WindowFrameBound::Preceding(2),
+        WindowFrameBound::Preceding(1),
+        vec![fv, lv],
+    );
+    let plan = LogicalPlan::new(sources, Vec::new(), w3);
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &plan).unwrap())
+        })
+        .unwrap();
+    let ins = |id: i64, g: &str, o: i32, v: i32| {
+        (0, SourceMutation::MapInsert {
+            pk: Row::new(vec![Value::Int64(id)]),
+            row: Row::new(vec![Value::Int64(id), Value::Text(g.into()), Value::Int32(o), Value::Int32(v)]),
+        })
+    };
+    let mut mv = BTreeMap::new();
+    handles.push_mutations(vec![ins(1, "a", 1, 10), ins(2, "a", 2, 20), ins(3, "a", 2, 30)]).unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    let by_id = |mv: &BTreeMap<Row, i64>, id: i64| mv.keys().find(|r| r.get(0) == &Value::Int64(id)).unwrap().0.clone();
+    // Columns 4..9: rng_fv, rng_lv, full_lv, prev2_fv, prev2_lv
+    assert_eq!(&by_id(&mv, 1)[4..], &[Value::Int32(10), Value::Int32(10), Value::Int32(30), Value::Null, Value::Null]);
+    assert_eq!(&by_id(&mv, 2)[4..], &[Value::Int32(10), Value::Int32(30), Value::Int32(30), Value::Int32(10), Value::Int32(10)]);
+    assert_eq!(&by_id(&mv, 3)[4..], &[Value::Int32(10), Value::Int32(30), Value::Int32(30), Value::Int32(10), Value::Int32(20)]);
+
+    // Update id=1 value and delete id=3; verify incremental recomputation.
+    handles.push_mutations(vec![
+        (0, SourceMutation::MapUpdate {
+            pk: Row::new(vec![Value::Int64(1)]),
+            patch: dogpaddle_core::types::RowPatch::new(vec![None, None, None, Some(Value::Int32(99))]),
+        }),
+        (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(3)]) }),
+    ]).unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(&by_id(&mv, 1)[4..], &[Value::Int32(99), Value::Int32(99), Value::Int32(20), Value::Null, Value::Null]);
+    assert_eq!(&by_id(&mv, 2)[4..], &[Value::Int32(99), Value::Int32(20), Value::Int32(20), Value::Int32(99), Value::Int32(99)]);
+    dbsp.kill().unwrap();
+}

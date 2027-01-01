@@ -318,3 +318,85 @@ fn window_preserves_unique_key_and_extends_arity() {
     );
     assert_eq!(proj.unique_key_columns(), Some(vec![0]));
 }
+
+#[test]
+fn non_null_unique_key_columns_checks_nullability() {
+    let sources = vec![
+        src(0, 3, Some(vec![0])), // fact(id, fk, v)
+        src(1, 2, Some(vec![0])), // dim(k, name)
+        src(2, 2, None),          // bag(a, b)
+    ];
+    let plan_of = |root: PlanNode| LogicalPlan::new(sources.clone(), Vec::new(), root);
+
+    // Scan / Filter / Project / Window over PK source keep PK.
+    let scan = PlanNode::Scan { source_id: 0 };
+    let filt = PlanNode::Filter {
+        input: Box::new(scan.clone()),
+        predicate: Expr::Literal(crate::types::Value::Bool(true)),
+    };
+    let proj = PlanNode::Project {
+        input: Box::new(filt),
+        exprs: vec![Expr::Column(2), Expr::Column(0)],
+    };
+    assert_eq!(plan_of(scan.clone()).non_null_unique_key_columns(), Some(vec![0]));
+    assert_eq!(plan_of(proj).non_null_unique_key_columns(), Some(vec![1]));
+    let win = PlanNode::Window {
+        input: Box::new(scan),
+        partition_by: vec![Expr::Column(1)],
+        order_by: vec![SortKeySpec { expr: Expr::Column(2), desc: false, nulls_first: false }],
+        frame: WindowFrame {
+            mode: WindowFrameMode::Rows,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: WindowFrameBound::CurrentRow,
+        },
+        funcs: vec![WindowFuncSpec::RowNumber],
+    };
+    assert_eq!(plan_of(win).non_null_unique_key_columns(), Some(vec![0]));
+
+    // N:1 INNER/LEFT join keeps left PK; M:N INNER keeps composite; M:N LEFT returns None.
+    let mk_join = |kind, lk, rk| PlanNode::Join {
+        kind,
+        left: Box::new(PlanNode::Scan { source_id: 0 }),
+        right: Box::new(PlanNode::Scan { source_id: 1 }),
+        left_keys: vec![Expr::Column(lk)],
+        right_keys: vec![Expr::Column(rk)],
+        left_arity: 3,
+        right_arity: 2,
+    };
+    assert_eq!(plan_of(mk_join(JoinKind::Inner, 1, 0)).non_null_unique_key_columns(), Some(vec![0]));
+    assert_eq!(plan_of(mk_join(JoinKind::Left, 1, 0)).non_null_unique_key_columns(), Some(vec![0]));
+    assert_eq!(plan_of(mk_join(JoinKind::Inner, 2, 1)).non_null_unique_key_columns(), Some(vec![0, 3]));
+    assert_eq!(plan_of(mk_join(JoinKind::Left, 2, 1)).non_null_unique_key_columns(), None);
+
+    // Aggregate & Distinct may contain NULL keys -> None.
+    let agg = PlanNode::Aggregate {
+        input: Box::new(PlanNode::Scan { source_id: 0 }),
+        group_by: vec![Expr::Column(1)],
+        aggs: Vec::new(),
+        output_exprs: vec![Expr::Column(0)],
+        having: None,
+    };
+    assert_eq!(plan_of(agg).non_null_unique_key_columns(), None);
+    let dist = PlanNode::Distinct { input: Box::new(PlanNode::Scan { source_id: 0 }) };
+    assert_eq!(plan_of(dist).non_null_unique_key_columns(), None);
+
+    // TopK over bag with empty partition_by + emit_rank has non-null rank PK; partitioned returns None.
+    let topk_global = PlanNode::TopK {
+        input: Box::new(PlanNode::Scan { source_id: 2 }),
+        partition_by: Vec::new(),
+        order_by: vec![SortKeySpec { expr: Expr::Column(0), desc: true, nulls_first: false }],
+        limit: 5,
+        offset: 0,
+        emit_rank: true,
+    };
+    assert_eq!(plan_of(topk_global).non_null_unique_key_columns(), Some(vec![2]));
+    let topk_part = PlanNode::TopK {
+        input: Box::new(PlanNode::Scan { source_id: 2 }),
+        partition_by: vec![Expr::Column(0)],
+        order_by: vec![SortKeySpec { expr: Expr::Column(1), desc: true, nulls_first: false }],
+        limit: 5,
+        offset: 0,
+        emit_rank: true,
+    };
+    assert_eq!(plan_of(topk_part).non_null_unique_key_columns(), None);
+}

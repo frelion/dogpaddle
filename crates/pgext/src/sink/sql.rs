@@ -161,3 +161,33 @@ pub(super) fn build_keyed_upsert_sql(target_q: &str, cols: &[ColumnSpec], key_co
         )
     }
 }
+
+pub(super) fn build_keyed_update_sql(
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    non_key_cols: &[usize],
+) -> String {
+    let mut unnest_args = Vec::with_capacity(key_cols.len() + non_key_cols.len());
+    let mut alias_cols = Vec::with_capacity(key_cols.len() + non_key_cols.len());
+    let mut where_preds = Vec::with_capacity(key_cols.len());
+    for (j, &ci) in key_cols.iter().enumerate() {
+        unnest_args.push(unnest_param_expr(j + 1, cols[ci].pg_type));
+        alias_cols.push(format!("_dp_k{j}"));
+        where_preds.push(format!("t.{} = u._dp_k{j}", quote_ident(&cols[ci].name)));
+    }
+    let mut set_clauses = Vec::with_capacity(non_key_cols.len());
+    for (j, &ci) in non_key_cols.iter().enumerate() {
+        let param_idx = key_cols.len() + j + 1;
+        unnest_args.push(unnest_param_expr(param_idx, cols[ci].pg_type));
+        alias_cols.push(format!("_dp_v{j}"));
+        set_clauses.push(format!("{} = u._dp_v{j}", quote_ident(&cols[ci].name)));
+    }
+    format!(
+        "UPDATE {target_q} t SET {} FROM unnest({}) AS u({}) WHERE {}",
+        set_clauses.join(", "),
+        unnest_args.join(", "),
+        alias_cols.join(", "),
+        where_preds.join(" AND ")
+    )
+}

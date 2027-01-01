@@ -206,15 +206,22 @@ fn lower_window_func(
                 _ => WindowFuncSpec::DenseRank,
             })
         }
-        "lag" | "lead" => {
-            if wf.is_star || wf.is_agg || wf.filter.is_some() || !(1..=3).contains(&wf.args.len()) {
-                return Err(format!(
-                    "window function '{fname}()' expects 1..=3 args and no '*' or FILTER"
-                ));
+        "lag" | "lead" | "first_value" | "last_value" => {
+            let is_shift = matches!(fname, "lag" | "lead");
+            let valid_arity = if is_shift { (1..=3).contains(&wf.args.len()) } else { wf.args.len() == 1 };
+            if wf.is_star || wf.is_agg || wf.filter.is_some() || !valid_arity {
+                return Err(format!("invalid arguments or FILTER for window function '{fname}()'"));
             }
             pg_oid_to_type(wf.result_type_oid)?;
             pg_oid_to_type(wf.args[0].1)?;
             let expr = lower_sub(&wf.args[0].0)?;
+            if !is_shift {
+                return Ok(if fname == "first_value" {
+                    WindowFuncSpec::FirstValue { expr }
+                } else {
+                    WindowFuncSpec::LastValue { expr }
+                });
+            }
             let offset = match wf.args.get(1) {
                 Some((off_expr, off_oid)) => {
                     let off_ty = pg_oid_to_type(*off_oid)?;
@@ -266,7 +273,7 @@ fn lower_window_func(
             }))
         }
         other => Err(format!(
-            "unsupported window function '{other}()' (supported: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, COUNT, SUM, AVG, MIN, MAX, BOOL_OR, BOOL_AND, EVERY)"
+            "unsupported window function '{other}()' (supported: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX, BOOL_OR, BOOL_AND, EVERY)"
         )),
     }
 }
@@ -319,8 +326,17 @@ fn lower_window_stage(
     let mut funcs = Vec::with_capacity(wf_indices.len());
     for (func_slot, &(occ_idx, wf)) in wf_indices.iter().enumerate() {
         let spec = lower_window_func(wf, lower_sub)?;
-        if order_by.is_empty() && matches!(spec, WindowFuncSpec::RowNumber | WindowFuncSpec::Lag { .. } | WindowFuncSpec::Lead { .. }) {
-            return Err("ROW_NUMBER()/LAG()/LEAD() require a non-empty ORDER BY clause for deterministic IVM".to_string());
+        if order_by.is_empty()
+            && matches!(
+                spec,
+                WindowFuncSpec::RowNumber
+                    | WindowFuncSpec::Lag { .. }
+                    | WindowFuncSpec::Lead { .. }
+                    | WindowFuncSpec::FirstValue { .. }
+                    | WindowFuncSpec::LastValue { .. }
+            )
+        {
+            return Err("ROW_NUMBER()/LAG()/LEAD()/FIRST_VALUE()/LAST_VALUE() require a non-empty ORDER BY clause for deterministic IVM".to_string());
         }
         funcs.push(spec);
         occ_slots[occ_idx] = (stage_idx, func_slot);

@@ -51,6 +51,23 @@ pub fn wait_latch_or_socket(sock_fd: c_int, timeout_ms: i64) -> bool {
     !BackgroundWorker::sigterm_received() && !postmaster_died
 }
 
+/// Sleep briefly on PostgreSQL's `MyLatch` for `timeout_ms` (interruptible by `SIGTERM`).
+pub fn wait_latch_timeout(timeout_ms: i64) {
+    let wake_events =
+        (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_POSTMASTER_DEATH) as c_int;
+    // SAFETY: called strictly on the BGW main thread.
+    unsafe {
+        pg_sys::WaitLatch(
+            pg_sys::MyLatch,
+            wake_events,
+            timeout_ms as std::ffi::c_long,
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+        pg_sys::ResetLatch(pg_sys::MyLatch);
+    }
+    process_procsignal_barrier();
+}
+
 /// Current PG backend PID (`MyProcPid`).
 pub fn my_proc_pid() -> i32 {
     // SAFETY: `MyProcPid` is initialized for every PG backend/BGW process.

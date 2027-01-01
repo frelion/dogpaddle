@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 
 use dogpaddle_core::plan::ColumnSpec;
-use dogpaddle_core::types::Row;
+use dogpaddle_core::types::{PgType, Row};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use super::bind::{KeyRef, array_oid_for_type, build_row_args, values_to_array_datum};
 use super::spi_sink::{PlanCacheKey, SpiDeltaSink};
 use super::sql::{
-    build_bag_delete_sql, build_batch_insert_sql, build_keyed_delete_sql, build_keyed_upsert_sql,
+    build_bag_delete_sql, build_batch_insert_sql, build_keyed_delete_sql, build_keyed_update_sql,
+    build_keyed_upsert_sql,
 };
 
 const SINK_BATCH_SIZE: usize = 4000;
@@ -73,11 +74,20 @@ fn try_apply_keyed_deltas(
         entry.1 = Some(row);
     }
 
+    let non_key_cols: Vec<usize> = (0..cols.len()).filter(|i| !key_cols.contains(i)).collect();
+    let keys_eq_safe = !non_key_cols.is_empty()
+        && key_cols
+            .iter()
+            .all(|&i| !matches!(cols[i].pg_type, PgType::Numeric | PgType::Jsonb));
     let mut delete_keys: Vec<KeyRef<'_>> = Vec::new();
+    let mut update_rows: Vec<&Row> = Vec::new();
     let mut upsert_rows: Vec<&Row> = Vec::new();
     for (key, (has_del, ins_row)) in grouped {
         match (has_del, ins_row) {
             (true, None) => delete_keys.push(key),
+            (true, Some(row)) if keys_eq_safe && key_cols.iter().all(|&i| !row.get(i).is_null()) => {
+                update_rows.push(row);
+            }
             (_, Some(row)) => upsert_rows.push(row),
             (false, None) => {}
         }
@@ -85,6 +95,9 @@ fn try_apply_keyed_deltas(
 
     if !delete_keys.is_empty() {
         exec_keyed_deletes(sink, client, view_id, target_q, cols, key_cols, delete_keys)?;
+    }
+    if !update_rows.is_empty() {
+        exec_keyed_updates(sink, client, view_id, target_q, cols, key_cols, &non_key_cols, &update_rows)?;
     }
     if !upsert_rows.is_empty() {
         exec_keyed_upserts(sink, client, view_id, target_q, cols, key_cols, &upsert_rows)?;
@@ -175,6 +188,42 @@ fn exec_keyed_upserts(
     for chunk in upsert_rows.chunks(SINK_BATCH_SIZE) {
         let args = build_row_args(cols, &all_cols, chunk)?;
         sink.exec_cached(client, &plan_key, &args, &ctx)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_keyed_updates(
+    sink: &SpiDeltaSink,
+    client: &mut spi::SpiClient<'_>,
+    view_id: i64,
+    target_q: &str,
+    cols: &[ColumnSpec],
+    key_cols: &[usize],
+    non_key_cols: &[usize],
+    update_rows: &[&Row],
+) -> Result<(), String> {
+    let ctx = format!("keyed batch update on {target_q} failed");
+    let plan_key = PlanCacheKey::KeyedUpdate(view_id);
+    let mut ordered_cols = Vec::with_capacity(key_cols.len() + non_key_cols.len());
+    ordered_cols.extend_from_slice(key_cols);
+    ordered_cols.extend_from_slice(non_key_cols);
+    sink.ensure_plan(
+        client,
+        PlanCacheKey::KeyedUpdate(view_id),
+        || build_keyed_update_sql(target_q, cols, key_cols, non_key_cols),
+        || ordered_cols.iter().map(|&i| array_oid_for_type(cols[i].pg_type)).collect(),
+        &ctx,
+    )?;
+    for chunk in update_rows.chunks(SINK_BATCH_SIZE) {
+        let args = build_row_args(cols, &ordered_cols, chunk)?;
+        let updated = sink.exec_cached(client, &plan_key, &args, &ctx)?;
+        if updated != chunk.len() {
+            return Err(format!(
+                "keyed update rowcount mismatch on {target_q}: expected {}, updated {updated}",
+                chunk.len()
+            ));
+        }
     }
     Ok(())
 }

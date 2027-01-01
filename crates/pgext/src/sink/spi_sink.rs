@@ -23,6 +23,7 @@ const MAX_CACHED_PLANS: usize = 256;
 pub(super) enum PlanCacheKey {
     UpdateAppliedLsn,
     BatchInsert(i64),
+    KeyedUpdate(i64),
     KeyedUpsert(i64),
     KeyedDelete(i64, Vec<bool>),
     BagDelete(i64, Vec<bool>),
@@ -33,6 +34,7 @@ impl PlanCacheKey {
         match self {
             Self::UpdateAppliedLsn => false,
             Self::BatchInsert(id)
+            | Self::KeyedUpdate(id)
             | Self::KeyedUpsert(id)
             | Self::KeyedDelete(id, _)
             | Self::BagDelete(id, _) => *id == view_id,

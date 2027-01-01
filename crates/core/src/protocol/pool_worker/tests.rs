@@ -394,6 +394,7 @@ fn default_cfg(cp_tx: u64) -> SessionConfig {
         checkpoint_interval_sec: 0,
         wait_timeout_ms: 10,
         max_batch_txs: 64,
+        burst_coalesce_ms: 0,
     }
 }
 

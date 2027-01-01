@@ -1003,17 +1003,21 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v1_paid', $q${v1_sql}$q$)")
     c.wait_active("dag_v1_paid")
     assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d"
+    assert c.sql("SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.dag_v1_paid'::regclass AND contype = 'p'") == "1"
 
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v2_reg', $q${v2_reg_sql}$q$)")
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v2_cat', $q${v2_cat_sql}$q$)")
     c.wait_active("dag_v2_reg")
     c.wait_active("dag_v2_cat")
-    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "f"
+    # PK-backed dag_v1_paid stays on REPLICA IDENTITY DEFAULT ('d'); nullable GROUP BY dag_v2_reg has no PK.
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d"
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v2_reg'::regclass") == "d"
 
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v3_top', $q${v3_top_sql}$q$)")
     c.sql(f"SELECT dogpaddle.create_streaming_table('dag_v4_dia', $q${v4_dia_sql}$q$)")
     c.wait_active("dag_v3_top")
     c.wait_active("dag_v4_dia")
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v2_reg'::regclass") == "f"
     assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v3_top'::regclass") == "d"
 
     def assert_all(label: str) -> None:
@@ -1060,12 +1064,14 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     err_drop = c.sql("SELECT dogpaddle.drop_streaming_table('dag_v1_paid')", expect_error=True)
     assert "dag_v2_reg" in err_drop and "drop dependents first" in err_drop, err_drop
 
-    _drop_views(c, ["dag_v3_top", "dag_v4_dia", "dag_v2_cat", "dag_v2_reg"], "DAG leaves")
+    _drop_views(c, ["dag_v3_top", "dag_v4_dia", "dag_v2_cat"], "DAG leaves")
     c.wait_until(
-        lambda: c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d",
+        lambda: c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v2_reg'::regclass") == "d",
         timeout=10.0,
-        err_msg="expected dag_v1_paid relreplident reset to 'd' once dependents dropped",
+        err_msg="expected dag_v2_reg relreplident reset to 'd' once dependents dropped",
     )
+    _drop_views(c, ["dag_v2_reg"], "DAG mid")
+    assert c.sql("SELECT relreplident FROM pg_class WHERE oid = 'public.dag_v1_paid'::regclass") == "d"
     _drop_views(c, ["dag_v1_paid"], "DAG root")
     c.sql("DROP TABLE public.dag_orders;")
 
@@ -1301,7 +1307,8 @@ def test_window_lag_lead_and_running(c: PgCluster) -> None:
         "SELECT id, SUM(val) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM public.win_events",
         "SELECT id, SUM(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM public.win_events",
         "SELECT id, NTILE(2) OVER (ORDER BY id) FROM public.win_events",
-        "SELECT id, FIRST_VALUE(val) OVER (ORDER BY id) FROM public.win_events",
+        "SELECT id, FIRST_VALUE(val) OVER (PARTITION BY grp) FROM public.win_events",
+        "SELECT id, LAST_VALUE(val) OVER (PARTITION BY grp) FROM public.win_events",
         "SELECT id, SUM(val::float8) OVER (ORDER BY id) FROM public.win_events",
         "SELECT id, LAG(val) OVER (PARTITION BY grp) FROM public.win_events",
         "SELECT id, SUM(val) OVER (PARTITION BY grp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM public.win_events",
@@ -1325,6 +1332,8 @@ def test_window_lag_lead_and_running(c: PgCluster) -> None:
             f"AVG(val) OVER {w_rng} AS rng_avg, "
             f"MIN(val) OVER {w_rng} AS rng_min, "
             f"MAX(val) OVER {w_rng} AS rng_max, "
+            f"FIRST_VALUE(val) OVER {w_rng} AS rng_fv, "
+            f"LAST_VALUE(val) OVER {w_rng} AS rng_lv, "
             f"SUM(val) FILTER (WHERE flag) OVER {w_rng} AS rng_fsum, "
             f"BOOL_OR(flag) OVER {w_rng} AS rng_bor, "
             f"BOOL_AND(flag) OVER {w_rng} AS rng_band, "
@@ -1342,8 +1351,12 @@ def test_window_lag_lead_and_running(c: PgCluster) -> None:
             f"AVG(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_avg, "
             f"MIN(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_min, "
             f"MAX(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_max, "
+            f"FIRST_VALUE(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_fv, "
+            f"LAST_VALUE(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_lv, "
+            f"LAST_VALUE(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS full_lv, "
             f"COUNT(*) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS emp_cnt, "
             f"SUM(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS emp_sum, "
+            f"FIRST_VALUE(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS emp_fv, "
             f"SUM(val) OVER (PARTITION BY grp) AS part_sum "
             f"FROM public.win_events"
         ),
@@ -1367,7 +1380,7 @@ def test_window_lag_lead_and_running(c: PgCluster) -> None:
         bad_sqls,
     )
     c.sql("DROP TABLE public.win_events;")
-    print("  -> PASS (LAG/LEAD, RANGE vs ROWS peers, sliding/empty frames, FILTER, stacked OVER, GROUP BY + window, fail-closed)")
+    print("  -> PASS (LAG/LEAD, FIRST/LAST_VALUE, RANGE vs ROWS peers, sliding/empty frames, FILTER, stacked OVER, GROUP BY + window, fail-closed)")
 
 
 def main() -> None:

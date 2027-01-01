@@ -27,25 +27,44 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
         .map_err(|e| format!("failed to serialize LogicalPlan: {e}"))?;
 
     let target_q = quote_qualified(&tgt_schema, &tgt_table);
-    let col_defs: Vec<String> = plan
+    let pk_cols = plan.non_null_unique_key_columns();
+    let mut col_defs: Vec<String> = plan
         .output_columns
         .iter()
-        .map(|c| format!("{} {}", quote_ident(&c.name), c.pg_type.sql_name()))
+        .enumerate()
+        .map(|(i, c)| {
+            let nn = if pk_cols.as_ref().is_some_and(|pk| pk.contains(&i)) {
+                " NOT NULL"
+            } else {
+                ""
+            };
+            format!("{} {}{nn}", quote_ident(&c.name), c.pg_type.sql_name())
+        })
         .collect();
-    let create_table_sql = format!("CREATE TABLE {target_q} ({})", col_defs.join(", "));
-    let create_idx_sql = if let Some(key_cols) = plan.unique_key_columns() {
+    let create_idx_sql = if let Some(pk) = &pk_cols {
+        let key_idents: Vec<String> = pk
+            .iter()
+            .map(|&i| quote_ident(&plan.output_columns[i].name))
+            .collect();
+        col_defs.push(format!("PRIMARY KEY ({})", key_idents.join(", ")));
+        None
+    } else if let Some(key_cols) = plan.unique_key_columns() {
         let key_idents: Vec<String> = key_cols
             .iter()
             .map(|&i| quote_ident(&plan.output_columns[i].name))
             .collect();
-        format!(
+        Some(format!(
             "CREATE UNIQUE INDEX ON {target_q} ({}) NULLS NOT DISTINCT",
             key_idents.join(", ")
-        )
+        ))
     } else {
         let first_col_q = quote_ident(&plan.output_columns[0].name);
-        format!("CREATE INDEX ON {target_q} ({first_col_q})")
+        Some(format!("CREATE INDEX ON {target_q} ({first_col_q})"))
     };
+    let create_table_sql = format!(
+        "CREATE TABLE {target_q} ({}) WITH (fillfactor = 75)",
+        col_defs.join(", ")
+    );
 
     let source_pairs: Vec<(String, String)> = plan
         .sources
@@ -56,7 +75,9 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
     let view_id: i64 = Spi::connect_mut(|client| {
         ensure_streaming_sources_replica_identity_full(client, &source_pairs)?;
         client.update(&create_table_sql, None, &[])?;
-        client.update(&create_idx_sql, None, &[])?;
+        if let Some(idx_sql) = &create_idx_sql {
+            client.update(idx_sql, None, &[])?;
+        }
         client.update(
             &format!(
                 "CREATE TRIGGER dogpaddle_guard_dml

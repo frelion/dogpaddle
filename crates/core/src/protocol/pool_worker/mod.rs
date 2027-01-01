@@ -32,6 +32,7 @@ pub struct SessionConfig {
     pub checkpoint_interval_sec: u64,
     pub wait_timeout_ms: i64,
     pub max_batch_txs: usize,
+    pub burst_coalesce_ms: u64,
 }
 
 /// Observer hooks decoupling protocol execution from PostgreSQL logging and signals.
@@ -47,6 +48,9 @@ pub trait SessionObserver {
         None
     }
     fn trim_heap(&self) {}
+    fn coalesce_wait(&self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
 }

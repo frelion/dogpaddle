@@ -53,6 +53,10 @@ impl SessionObserver for PgSessionObserver {
         crate::kernel::trim_heap();
     }
 
+    fn coalesce_wait(&self, ms: u64) {
+        crate::kernel::latch::wait_latch_timeout(ms as i64);
+    }
+
     fn log(&self, msg: &str) {
         pgrx::log!("{msg}");
     }

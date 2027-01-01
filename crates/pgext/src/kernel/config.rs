@@ -193,5 +193,6 @@ pub fn snapshot_session_config() -> SessionConfig {
         checkpoint_interval_sec: GUC_CHECKPOINT_INTERVAL_SEC.get().max(0) as u64,
         wait_timeout_ms: 200,
         max_batch_txs: 256,
+        burst_coalesce_ms: 8,
     }
 }

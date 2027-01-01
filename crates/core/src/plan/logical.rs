@@ -59,13 +59,19 @@ impl LogicalPlan {
             let n = node_arity(input, &self.sources).unwrap_or(self.output_columns.len());
             return (n > 0).then(|| (0..n).collect());
         }
-        node_unique_key(&self.root, &self.sources)
+        node_unique_key(&self.root, &self.sources, false)
+    }
+
+    /// Return output column indices forming a proven non-null unique key
+    /// suitable for a PostgreSQL `PRIMARY KEY` (enabling `REPLICA IDENTITY DEFAULT`).
+    pub fn non_null_unique_key_columns(&self) -> Option<Vec<usize>> {
+        node_unique_key(&self.root, &self.sources, true)
     }
 }
 
 /// Check whether `node` is guaranteed to emit rows with unique identity (`NULLS NOT DISTINCT`).
 pub fn plan_node_is_unique(node: &PlanNode, sources: &[SourceTableSpec]) -> bool {
-    node_unique_key(node, sources).is_some()
+    node_unique_key(node, sources, false).is_some()
 }
 
 fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
@@ -112,13 +118,14 @@ fn join_unique_key(
     left_keys: &[Expr],
     right_keys: &[Expr],
     sources: &[SourceTableSpec],
+    require_non_null: bool,
 ) -> Option<Vec<usize>> {
     if kind == JoinKind::Full {
         return None;
     }
     let left_arity = node_arity(left, sources)?;
-    let l_pk = node_unique_key(left, sources)?;
-    let r_pk = node_unique_key(right, sources)?;
+    let l_pk = node_unique_key(left, sources, require_non_null)?;
+    let r_pk = node_unique_key(right, sources, require_non_null)?;
     // N:1 (FK -> PK): left key stays unique for INNER and LEFT JOIN.
     if kind != JoinKind::Right && all_equated(&r_pk, right_keys) {
         return Some(l_pk);
@@ -128,12 +135,19 @@ fn join_unique_key(
         return Some(r_pk.into_iter().map(|c| c + left_arity).collect());
     }
     // M:N (or unmatched outer side): composite key is unique under NULLS NOT DISTINCT.
+    if require_non_null && kind != JoinKind::Inner {
+        return None;
+    }
     let mut composite = l_pk;
     composite.extend(r_pk.into_iter().map(|c| c + left_arity));
     Some(composite)
 }
 
-fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<usize>> {
+fn node_unique_key(
+    node: &PlanNode,
+    sources: &[SourceTableSpec],
+    require_non_null: bool,
+) -> Option<Vec<usize>> {
     match node {
         PlanNode::Scan { source_id } => sources
             .get(*source_id)?
@@ -141,9 +155,11 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             .as_ref()
             .filter(|pk| !pk.is_empty())
             .cloned(),
-        PlanNode::Filter { input, .. } => node_unique_key(input, sources),
+        PlanNode::Filter { input, .. } | PlanNode::Window { input, .. } => {
+            node_unique_key(input, sources, require_non_null)
+        }
         PlanNode::Project { input, exprs } => {
-            let in_key = node_unique_key(input, sources)?;
+            let in_key = node_unique_key(input, sources, require_non_null)?;
             project_key_positions(&in_key, exprs)
         }
         PlanNode::Join {
@@ -153,19 +169,30 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             left_keys,
             right_keys,
             ..
-        } => join_unique_key(*kind, left, right, left_keys, right_keys, sources),
+        } => join_unique_key(
+            *kind,
+            left,
+            right,
+            left_keys,
+            right_keys,
+            sources,
+            require_non_null,
+        ),
         PlanNode::Aggregate {
             group_by,
             output_exprs,
             ..
         } => {
-            if group_by.is_empty() {
+            if require_non_null || group_by.is_empty() {
                 return None;
             }
             let group_indices: Vec<usize> = (0..group_by.len()).collect();
             project_key_positions(&group_indices, output_exprs)
         }
         PlanNode::Distinct { input } => {
+            if require_non_null {
+                return None;
+            }
             let n = node_arity(input, sources)?;
             (n > 0).then(|| (0..n).collect())
         }
@@ -175,10 +202,10 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             emit_rank,
             ..
         } => {
-            if let Some(k) = node_unique_key(input, sources) {
+            if let Some(k) = node_unique_key(input, sources, require_non_null) {
                 return Some(k);
             }
-            if *emit_rank {
+            if *emit_rank && (!require_non_null || partition_by.is_empty()) {
                 let input_arity = node_arity(input, sources)?;
                 let mut key = Vec::with_capacity(partition_by.len() + 1);
                 for e in partition_by {
@@ -192,7 +219,6 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             }
             None
         }
-        PlanNode::Window { input, .. } => node_unique_key(input, sources),
         PlanNode::UnionAll { .. } => None,
     }
 }
@@ -333,6 +359,12 @@ pub enum WindowFuncSpec {
         expr: Expr,
         offset: Option<Expr>,
         default: Option<Expr>,
+    },
+    FirstValue {
+        expr: Expr,
+    },
+    LastValue {
+        expr: Expr,
     },
     Agg(AggSpec),
 }
