@@ -7,6 +7,7 @@ mod join;
 mod setop;
 mod source;
 mod topk;
+mod window;
 
 use dbsp::{OrdZSet, RootCircuit, Stream};
 use dogpaddle_core::eval::{eval_predicate, eval_row};
@@ -118,6 +119,17 @@ fn compile_node(
                 *emit_rank,
                 unique,
             )
+        }
+
+        PlanNode::Window {
+            input,
+            partition_by,
+            order_by,
+            frame,
+            funcs,
+        } => {
+            let stream = compile_node(circuit, input, sources, sources_spec)?;
+            window::build_window(circuit, stream, partition_by, order_by, *frame, funcs)
         }
 
         PlanNode::UnionAll { inputs } => {

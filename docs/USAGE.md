@@ -14,7 +14,7 @@
 1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有 PRIMARY KEY 或 REPLICA IDENTITY FULL。
 2. 用 SELECT dogpaddle.create_streaming_table('schema.name', $$SELECT ...$$); 创建流式表；它是异步冷启动的。
 3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR）。
-4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）与分组 Top-K（子查询/CTE 内 ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...) + 外层 WHERE 常量上界 <=/< /=/BETWEEN，建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、无上界 ROW_NUMBER() 或其他窗口函数、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、FLOAT4/FLOAT8 的 SUM/AVG、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
+4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）、分组 Top-K 快速路径（子查询/CTE 内 ROW_NUMBER() OVER (...) + 外层 WHERE 常量上界 <=/</=/BETWEEN，O(K) 状态）以及通用窗口函数（LAG/LEAD、ROW_NUMBER/RANK/DENSE_RANK、全分区/累计/常量滑动聚合 COUNT/SUM/AVG/MIN/MAX/BOOL_OR/BOOL_AND/EVERY + FILTER，支持 ROWS 常量偏移与 RANGE UNBOUNDED/CURRENT ROW、多 OVER 叠加、GROUP BY + 窗口；建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、GROUPS 帧、RANGE 偏移帧、EXCLUDE、NTILE/FIRST_VALUE/LAST_VALUE/NTH_VALUE/PERCENT_RANK/CUME_DIST、无 ORDER BY 的 ROW_NUMBER/LAG/LEAD/非全分区 ROWS、浮点 SUM/AVG（含窗口聚合）、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
 5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
 6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）和 dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）。
 7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
@@ -176,8 +176,8 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ### 3.3 支持的 SQL 语法与算子
 
-- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`、全局 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`，支持 `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST`）以及**分组 Top-K（Partitioned Top-K）**。
-- **分组 Top-K（`ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)`）**：
+- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`、全局 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`，支持 `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST`）、**分组 Top-K 快速路径（Partitioned Top-K）**以及**通用增量窗口函数（`PlanNode::Window`）**。
+- **分组 Top-K 快速路径（`ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)`）**：
   - 写法：在 `FROM` 派生子查询或非递归 `WITH` CTE 中计算单个 `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` 列，并在外层 `WHERE` 对该排名列施加**常量上界**过滤：
     ```sql
     WITH ranked AS (
@@ -193,8 +193,25 @@ SELECT * FROM public.sales_by_region ORDER BY region;
     WHERE rn <= 5;
     ```
   - 支持的排名边界谓词：上界 `rn <= K`、`rn < K`、`rn = K`、`rn BETWEEN A AND B`（支持与可选下界 `rn >= A` / `rn > A` 以及其他普通 `AND` 条件组合，也支持常量写在左侧如 `5 >= rn`）。
-  - 约束：单个子查询内最多一个无参无 `FILTER` 的 `ROW_NUMBER()`、`ORDER BY` 不能为空（文本列限 `C`/`POSIX` Collation）、禁止自定义窗口帧（`ROWS`/`RANGE`/`GROUPS`）以及在 `ROW_NUMBER()` 子查询内部使用 `DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`（可放到外层查询）。
-  - **Tie-breaker 建议**：当排序键存在并列值时，`ROW_NUMBER()` 在 SQL 标准中对并列行的先后顺序未定义；**强烈建议在 `ORDER BY` 末尾追加唯一键（如主键 `id ASC`）**，确保增量维护与原生全量重算 100% 逐行一致。
+  - 快速路径条件：单个子查询内最多一个无参无 `FILTER` 的 `ROW_NUMBER()`、`ORDER BY` 不能为空（文本列限 `C`/`POSIX` Collation）、无自定义窗口帧、子查询内无 `DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`。命中时仅维护每分区 `O(K)` 状态；未命中则自动回落至通用 `PlanNode::Window`。
+- **通用增量窗口函数（`PlanNode::Window`）**：
+  - 支持函数：
+    - 排名：`ROW_NUMBER()`、`RANK()`、`DENSE_RANK()`（无需外层上界）
+    - 偏移：`LAG(expr[, offset[, default]])`、`LEAD(expr[, offset[, default]])`（支持自定义/负/`NULL` 偏移与默认值）
+    - 窗口聚合：`COUNT(*)`、`COUNT(x)`、`SUM(x)`、`AVG(x)`、`MIN(x)`、`MAX(x)`、`BOOL_OR(x)`、`BOOL_AND(x)`、`EVERY(x)`（支持 `FILTER (WHERE ...)`）
+  - 支持帧语义：`ROWS` 支持 `UNBOUNDED PRECEDING`、`N PRECEDING`、`CURRENT ROW`、`M FOLLOWING`、`UNBOUNDED FOLLOWING`（含常量滑动窗与空帧）；`RANGE` 支持 `UNBOUNDED PRECEDING`、`CURRENT ROW`、`UNBOUNDED FOLLOWING`（默认 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 精确按并列 peer 组计算）。支持同一 `SELECT` 内多个不同 `OVER (...)` 叠加，以及 `GROUP BY` + 窗口（如 `SUM(SUM(val)) OVER (...)`）。
+  - 示例（累计与滑动窗口）：
+    ```sql
+    SELECT acct_id, ts, amount,
+           LAG(amount, 1, 0) OVER (PARTITION BY acct_id ORDER BY ts, id) AS prev_amt,
+           SUM(amount)       OVER (PARTITION BY acct_id ORDER BY ts, id
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum,
+           SUM(amount)       OVER (PARTITION BY acct_id ORDER BY ts, id
+                                   ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sliding_sum,
+           RANK()            OVER (PARTITION BY acct_id ORDER BY amount DESC) AS amt_rank
+    FROM public.ledger;
+    ```
+  - **Tie-breaker 与性能提示**：`ROW_NUMBER()`/`LAG()`/`LEAD()` 及非全分区 `ROWS` 帧必须带 `ORDER BY`，且**强烈建议在 `ORDER BY` 末尾追加唯一键（如主键 `id ASC`）**确保与原生全量重算 100% 逐行一致。通用 `PlanNode::Window` 在每次变更时会重算受影响的分区；分区基数高、单分区行数少时开销极小，但**单一大分区（如无 `PARTITION BY` 的大表累计窗）或高并发更新超大分区**应谨慎使用，能用分组 Top-K（`WHERE rn <= K`）请优先走 `TopK` 快速路径。
 - **连接**：多表 `INNER JOIN`、`LEFT OUTER JOIN`、`RIGHT OUTER JOIN`、`FULL OUTER JOIN`。
 - **聚合函数**（支持 `DISTINCT` 参数与 `FILTER (WHERE ...)` 短路过滤）：
   - `COUNT(*)`、`COUNT(x)`
@@ -214,7 +231,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | --- | --- |
 | 无 `LIMIT` 的 `ORDER BY` / 无 `ORDER BY` 的 `LIMIT` / `FETCH ... WITH TIES` | Top-K 请同时写 `ORDER BY ... LIMIT K [OFFSET M]`；纯排序请在查询结果表时再加 `ORDER BY` |
 | `SELECT DISTINCT ON (...)` | 改用分组 Top-K（`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) ... WHERE rn = 1`）或 `GROUP BY` |
-| 无常量上界的 `ROW_NUMBER()` 或其他窗口函数（`RANK`/`DENSE_RANK`/`SUM OVER` 等） | 分组 Top-K 请在外层 `WHERE` 对 `ROW_NUMBER()` 加常量上界（`<=`/`<`/`=`/`BETWEEN`）；其他窗口函数改用 `GROUP BY` 或在查询端计算 |
+| `GROUPS` 帧、`RANGE` 偏移帧、`EXCLUDE`、`NTILE`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`PERCENT_RANK`/`CUME_DIST`、无 `ORDER BY` 的 `ROW_NUMBER`/`LAG`/`LEAD`/非全分区 `ROWS`、浮点窗口聚合 | 改用 `ROWS` 常量偏移帧或 `RANGE` `UNBOUNDED`/`CURRENT ROW`；补齐 `ORDER BY`；金额用 `NUMERIC`；其余函数在查询端计算 |
 | 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询） | 改写为 `JOIN` 或非递归 `WITH` CTE / `FROM` 派生子查询 |
 | `WITH RECURSIVE`、数据修改 CTE | 拆到普通表或业务逻辑中 |
 | `GROUPING SETS` / `ROLLUP` / `CUBE` | 拆成多条 `GROUP BY` 用 `UNION ALL` 合并 |

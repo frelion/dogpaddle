@@ -1403,3 +1403,158 @@ fn jsonb_grouping_join_and_scale_semantics() {
     assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 2}"#), Value::Int64(1)])), Some(&1));
     dbsp.kill().unwrap();
 }
+
+#[test]
+fn window_lag_lead_running_and_sliding_frames() {
+    use dogpaddle_core::plan::{
+        SortKeySpec, WindowFrame, WindowFrameBound, WindowFrameMode, WindowFuncSpec,
+    };
+
+    let sources = vec![SourceTableSpec {
+        source_id: 0,
+        schema: "public".into(),
+        table: "w_ev".into(),
+        columns: vec![
+            ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "grp".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "ord".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "val".into(), pg_type: PgType::Int4 },
+        ],
+        pk_col_indices: Some(vec![0]),
+    }];
+    let ord_spec = vec![SortKeySpec { expr: Expr::Column(2), desc: false, nulls_first: false }];
+    let sum_spec = AggSpec {
+        func: AggFunc::Sum,
+        arg: Some(Expr::Column(3)),
+        input_type: Some(PgType::Int4),
+        output_type: PgType::Int8,
+        distinct: false,
+        filter: None,
+    };
+    let cnt_spec = AggSpec {
+        func: AggFunc::CountStar,
+        arg: None,
+        input_type: None,
+        output_type: PgType::Int8,
+        distinct: false,
+        filter: None,
+    };
+    // Stack RANGE running sum/rank/lag/lead + ROWS sliding [1 PRECEDING, 1 FOLLOWING] + empty [2 PRECEDING, 1 PRECEDING].
+    let range_win = PlanNode::Window {
+        input: Box::new(PlanNode::Scan { source_id: 0 }),
+        partition_by: vec![Expr::Column(1)],
+        order_by: ord_spec.clone(),
+        frame: WindowFrame {
+            mode: WindowFrameMode::Range,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: WindowFrameBound::CurrentRow,
+        },
+        funcs: vec![
+            WindowFuncSpec::Rank,
+            WindowFuncSpec::DenseRank,
+            WindowFuncSpec::Lag {
+                expr: Expr::Column(3),
+                offset: Some(Expr::Literal(Value::Int32(1))),
+                default: Some(Expr::Literal(Value::Int32(-1))),
+            },
+            WindowFuncSpec::Lead {
+                expr: Expr::Column(3),
+                offset: Some(Expr::Literal(Value::Int32(1))),
+                default: Some(Expr::Literal(Value::Int32(0))),
+            },
+            WindowFuncSpec::Agg(sum_spec.clone()),
+        ],
+    };
+    let slide_win = PlanNode::Window {
+        input: Box::new(range_win),
+        partition_by: vec![Expr::Column(1)],
+        order_by: ord_spec.clone(),
+        frame: WindowFrame {
+            mode: WindowFrameMode::Rows,
+            start: WindowFrameBound::Preceding(1),
+            end: WindowFrameBound::Following(1),
+        },
+        funcs: vec![WindowFuncSpec::Agg(sum_spec.clone())],
+    };
+    let empty_frame_win = PlanNode::Window {
+        input: Box::new(slide_win),
+        partition_by: vec![Expr::Column(1)],
+        order_by: ord_spec,
+        frame: WindowFrame {
+            mode: WindowFrameMode::Rows,
+            start: WindowFrameBound::Preceding(2),
+            end: WindowFrameBound::Preceding(1),
+        },
+        funcs: vec![WindowFuncSpec::Agg(cnt_spec), WindowFuncSpec::Agg(sum_spec)],
+    };
+    let plan = LogicalPlan::new(sources, Vec::new(), empty_frame_win);
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &plan).unwrap())
+        })
+        .unwrap();
+    let ins = |id: i64, g: &str, o: i32, v: i32| {
+        (0, SourceMutation::MapInsert {
+            pk: Row::new(vec![Value::Int64(id)]),
+            row: Row::new(vec![Value::Int64(id), Value::Text(g.into()), Value::Int32(o), Value::Int32(v)]),
+        })
+    };
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            ins(1, "a", 1, 10),
+            ins(2, "a", 2, 20),
+            ins(3, "a", 2, 30), // peer with id=2 -> RANGE running sum for both = 60
+            ins(4, "a", 3, 40),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 4);
+    let by_id = |mv: &BTreeMap<Row, i64>, id: i64| -> Vec<Value> {
+        mv.keys().find(|r| r.get(0) == &Value::Int64(id)).unwrap().0.clone()
+    };
+    // id=1: rank=1, dense=1, lag=-1, lead=20, range_sum=10, slide=10+20=30, prev2_cnt=0, prev2_sum=NULL
+    assert_eq!(&by_id(&mv, 1)[4..], &[
+        Value::Int64(1), Value::Int64(1), Value::Int32(-1), Value::Int32(20),
+        Value::Int64(10), Value::Int64(30), Value::Int64(0), Value::Null,
+    ]);
+    // id=2: rank=2, dense=2, lag=10, lead=30, range_sum=60, slide=10+20+30=60, prev2_cnt=1, prev2_sum=10
+    assert_eq!(&by_id(&mv, 2)[4..], &[
+        Value::Int64(2), Value::Int64(2), Value::Int32(10), Value::Int32(30),
+        Value::Int64(60), Value::Int64(60), Value::Int64(1), Value::Int64(10),
+    ]);
+    // id=3: rank=2, dense=2, lag=20, lead=40, range_sum=60, slide=20+30+40=90, prev2_cnt=2, prev2_sum=30
+    assert_eq!(&by_id(&mv, 3)[4..], &[
+        Value::Int64(2), Value::Int64(2), Value::Int32(20), Value::Int32(40),
+        Value::Int64(60), Value::Int64(90), Value::Int64(2), Value::Int64(30),
+    ]);
+    // id=4: rank=4, dense=3, lag=30, lead=0, range_sum=100, slide=30+40=70, prev2_cnt=2, prev2_sum=50
+    assert_eq!(&by_id(&mv, 4)[4..], &[
+        Value::Int64(4), Value::Int64(3), Value::Int32(30), Value::Int32(0),
+        Value::Int64(100), Value::Int64(70), Value::Int64(2), Value::Int64(50),
+    ]);
+
+    // Move id=3 to partition "b" and delete id=1.
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapUpdate {
+                pk: Row::new(vec![Value::Int64(3)]),
+                patch: dogpaddle_core::types::RowPatch::new(vec![None, Some(Value::Text("b".into())), None, None]),
+            }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(1)]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 3);
+    assert_eq!(&by_id(&mv, 2)[4..], &[
+        Value::Int64(1), Value::Int64(1), Value::Int32(-1), Value::Int32(40),
+        Value::Int64(20), Value::Int64(60), Value::Int64(0), Value::Null,
+    ]);
+    assert_eq!(&by_id(&mv, 3)[4..], &[
+        Value::Int64(1), Value::Int64(1), Value::Int32(-1), Value::Int32(0),
+        Value::Int64(30), Value::Int64(30), Value::Int64(0), Value::Null,
+    ]);
+    dbsp.kill().unwrap();
+}

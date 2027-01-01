@@ -104,9 +104,14 @@ pub(super) fn collect_vars_expr(expr: &PgExpr, out: &mut HashMap<i32, HashSet<i1
                 collect_vars_expr(d, out);
             }
         }
+        PgExpr::WindowFunc(w) => {
+            w.args.iter().for_each(|(e, _)| collect_vars_expr(e, out));
+            if let Some(f) = &w.filter {
+                collect_vars_expr(f, out);
+            }
+        }
         PgExpr::Const { .. }
         | PgExpr::CaseTest
-        | PgExpr::WindowFunc(_)
         | PgExpr::Unsupported(_) => {}
     }
 }

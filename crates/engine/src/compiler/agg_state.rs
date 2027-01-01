@@ -202,39 +202,87 @@ impl Semigroup<GroupAggState> for GroupAggSemigroup {
     }
 }
 
+pub(super) fn init_agg_slot(spec: &AggSpec) -> AggSlot {
+    match (spec.func, spec.distinct, spec.output_type) {
+        (AggFunc::CountStar, _, _) | (AggFunc::Count, false, _) => AggSlot::Count(0),
+        (AggFunc::Count, true, _) => AggSlot::CountDistinct(Vec::new()),
+        (AggFunc::Sum, true, _) => AggSlot::SumDistinct(Vec::new()),
+        (AggFunc::Sum, false, PgType::Int8) => AggSlot::SumInt {
+            sum: 0,
+            seen: false,
+        },
+        (AggFunc::Sum, false, PgType::Numeric) => AggSlot::SumNumeric {
+            sum: DbspNumeric(PgNumeric::zero()),
+            non_null_cnt: 0,
+        },
+        (AggFunc::Min, _, _) => AggSlot::Min(None),
+        (AggFunc::Max, _, _) => AggSlot::Max(None),
+        (AggFunc::Avg, false, _) => AggSlot::Avg {
+            sum: DbspNumeric(PgNumeric::zero()),
+            non_null_cnt: 0,
+        },
+        (AggFunc::Avg, true, _) => AggSlot::AvgDistinct(Vec::new()),
+        (AggFunc::BoolOr | AggFunc::BoolAnd, _, _) => AggSlot::BoolAgg {
+            true_cnt: 0,
+            false_cnt: 0,
+        },
+        other => panic!("unsupported AggSpec combination: {other:?}"),
+    }
+}
+
+pub(super) fn step_agg_slot(slot: &mut AggSlot, spec: &AggSpec, val: &Value, weight: ZWeight) {
+    match (slot, spec.func) {
+        (AggSlot::Count(c), AggFunc::CountStar) => *c += weight,
+        (AggSlot::Count(c), AggFunc::Count) if !val.is_null() => *c += weight,
+        (AggSlot::Count(_), AggFunc::Count) => {}
+        (AggSlot::CountDistinct(set), AggFunc::Count)
+        | (AggSlot::SumDistinct(set), AggFunc::Sum)
+        | (AggSlot::AvgDistinct(set), AggFunc::Avg) => {
+            if !val.is_null() {
+                insert_sorted_unique(set, DbspValue(val.clone()));
+            }
+        }
+        (AggSlot::SumInt { sum, seen }, AggFunc::Sum) => {
+            if !val.is_null() {
+                *sum += value_to_i64(val) * weight;
+                *seen = true;
+            }
+        }
+        (AggSlot::SumNumeric { sum, non_null_cnt }, AggFunc::Sum)
+        | (AggSlot::Avg { sum, non_null_cnt }, AggFunc::Avg) => {
+            if !val.is_null() {
+                let n = value_to_numeric(val);
+                sum.0 = sum.0.checked_add(&n.mul_i64(weight));
+                *non_null_cnt += weight;
+            }
+        }
+        (AggSlot::Min(cur), AggFunc::Min) => {
+            if !val.is_null() {
+                *cur = merge_min(cur, &Some(DbspValue(val.clone())));
+            }
+        }
+        (AggSlot::Max(cur), AggFunc::Max) => {
+            if !val.is_null() {
+                *cur = merge_max(cur, &Some(DbspValue(val.clone())));
+            }
+        }
+        (AggSlot::BoolAgg { true_cnt, false_cnt }, AggFunc::BoolOr | AggFunc::BoolAnd) => {
+            match val {
+                Value::Bool(true) => *true_cnt += weight,
+                Value::Bool(false) => *false_cnt += weight,
+                Value::Null => {}
+                other => panic!("expected bool for bool aggregate, got {other:?}"),
+            }
+        }
+        _ => panic!("mismatched AggSlot / AggFunc in GroupAggState::step"),
+    }
+}
+
 impl GroupAggState {
     pub fn empty(specs: &[AggSpec]) -> Self {
-        let slots = specs
-            .iter()
-            .map(|spec| match (spec.func, spec.distinct, spec.output_type) {
-                (AggFunc::CountStar, _, _) | (AggFunc::Count, false, _) => AggSlot::Count(0),
-                (AggFunc::Count, true, _) => AggSlot::CountDistinct(Vec::new()),
-                (AggFunc::Sum, true, _) => AggSlot::SumDistinct(Vec::new()),
-                (AggFunc::Sum, false, PgType::Int8) => AggSlot::SumInt {
-                    sum: 0,
-                    seen: false,
-                },
-                (AggFunc::Sum, false, PgType::Numeric) => AggSlot::SumNumeric {
-                    sum: DbspNumeric(PgNumeric::zero()),
-                    non_null_cnt: 0,
-                },
-                (AggFunc::Min, _, _) => AggSlot::Min(None),
-                (AggFunc::Max, _, _) => AggSlot::Max(None),
-                (AggFunc::Avg, false, _) => AggSlot::Avg {
-                    sum: DbspNumeric(PgNumeric::zero()),
-                    non_null_cnt: 0,
-                },
-                (AggFunc::Avg, true, _) => AggSlot::AvgDistinct(Vec::new()),
-                (AggFunc::BoolOr | AggFunc::BoolAnd, _, _) => AggSlot::BoolAgg {
-                    true_cnt: 0,
-                    false_cnt: 0,
-                },
-                other => panic!("unsupported AggSpec combination: {other:?}"),
-            })
-            .collect();
         Self {
             key_dscales: MaxDscales::default(),
-            slots,
+            slots: specs.iter().map(init_agg_slot).collect(),
         }
     }
 
@@ -253,59 +301,14 @@ impl GroupAggState {
             if input.filter_mask.get(idx) == Some(&false) {
                 continue;
             }
-            match (slot, spec.func) {
-                (AggSlot::Count(c), AggFunc::CountStar) => *c += weight,
-                (AggSlot::Count(c), AggFunc::Count) if !val.is_null() => *c += weight,
-                (AggSlot::Count(_), AggFunc::Count) => {}
-                (AggSlot::CountDistinct(set), AggFunc::Count)
-                | (AggSlot::SumDistinct(set), AggFunc::Sum)
-                | (AggSlot::AvgDistinct(set), AggFunc::Avg) => {
-                    if !val.is_null() {
-                        insert_sorted_unique(set, DbspValue(val.clone()));
-                    }
-                }
-                (AggSlot::SumInt { sum, seen }, AggFunc::Sum) => {
-                    if !val.is_null() {
-                        *sum += value_to_i64(val) * weight;
-                        *seen = true;
-                    }
-                }
-                (AggSlot::SumNumeric { sum, non_null_cnt }, AggFunc::Sum)
-                | (AggSlot::Avg { sum, non_null_cnt }, AggFunc::Avg) => {
-                    if !val.is_null() {
-                        let n = value_to_numeric(val);
-                        sum.0 = sum.0.checked_add(&n.mul_i64(weight));
-                        *non_null_cnt += weight;
-                    }
-                }
-                (AggSlot::Min(cur), AggFunc::Min) => {
-                    if !val.is_null() {
-                        *cur = merge_min(cur, &Some(DbspValue(val.clone())));
-                    }
-                }
-                (AggSlot::Max(cur), AggFunc::Max) => {
-                    if !val.is_null() {
-                        *cur = merge_max(cur, &Some(DbspValue(val.clone())));
-                    }
-                }
-                (AggSlot::BoolAgg { true_cnt, false_cnt }, AggFunc::BoolOr | AggFunc::BoolAnd) => {
-                    match val {
-                        Value::Bool(true) => *true_cnt += weight,
-                        Value::Bool(false) => *false_cnt += weight,
-                        Value::Null => {}
-                        other => panic!("expected bool for bool aggregate, got {other:?}"),
-                    }
-                }
-                _ => panic!("mismatched AggSlot / AggFunc in GroupAggState::step"),
-            }
+            step_agg_slot(slot, spec, val, weight);
         }
     }
 
     pub fn finalize(self, specs: &[AggSpec]) -> AggOutput {
         let mut out = Vec::with_capacity(self.slots.len());
         for (slot, spec) in self.slots.into_iter().zip(specs.iter()) {
-            let val = finalize_slot(slot, spec);
-            out.push(val);
+            out.push(finalize_agg_slot(slot, spec));
         }
         AggOutput {
             key_dscales: self.key_dscales,
@@ -314,7 +317,7 @@ impl GroupAggState {
     }
 }
 
-fn finalize_slot(slot: AggSlot, spec: &AggSpec) -> Value {
+pub(super) fn finalize_agg_slot(slot: AggSlot, spec: &AggSpec) -> Value {
     match slot {
         AggSlot::Count(c) => Value::Int64(c),
         AggSlot::CountDistinct(set) => Value::Int64(set.len() as i64),

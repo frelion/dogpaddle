@@ -76,6 +76,7 @@ fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
         PlanNode::TopK {
             input, emit_rank, ..
         } => Some(node_arity(input, sources)? + usize::from(*emit_rank)),
+        PlanNode::Window { input, funcs, .. } => Some(node_arity(input, sources)? + funcs.len()),
         PlanNode::Project { exprs, .. }
         | PlanNode::Aggregate {
             output_exprs: exprs,
@@ -191,6 +192,7 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             }
             None
         }
+        PlanNode::Window { input, .. } => node_unique_key(input, sources),
         PlanNode::UnionAll { .. } => None,
     }
 }
@@ -279,9 +281,60 @@ pub enum PlanNode {
         #[serde(default)]
         emit_rank: bool,
     },
+    Window {
+        input: Box<PlanNode>,
+        partition_by: Vec<Expr>,
+        order_by: Vec<SortKeySpec>,
+        frame: WindowFrame,
+        funcs: Vec<WindowFuncSpec>,
+    },
     UnionAll {
         inputs: Vec<PlanNode>,
     },
+}
+
+/// Window frame unit (`ROWS` or `RANGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowFrameMode {
+    Rows,
+    Range,
+}
+
+/// Window frame start/end boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+/// Complete validated window frame specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowFrame {
+    pub mode: WindowFrameMode,
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+/// Single window function evaluated inside [`PlanNode::Window`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowFuncSpec {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag {
+        expr: Expr,
+        offset: Option<Expr>,
+        default: Option<Expr>,
+    },
+    Lead {
+        expr: Expr,
+        offset: Option<Expr>,
+        default: Option<Expr>,
+    },
+    Agg(AggSpec),
 }
 
 /// Mutation for either a PK-backed source table or a non-PK bag source table.

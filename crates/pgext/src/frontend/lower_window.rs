@@ -33,7 +33,7 @@ pub(super) struct WindowTopKParts<'a> {
     pub order_by: Vec<SortKeySpec>,
 }
 
-fn contains_window_func(expr: &PgExpr) -> bool {
+pub(super) fn contains_window_func(expr: &PgExpr) -> bool {
     match expr {
         PgExpr::WindowFunc(_) => true,
         PgExpr::Relabel { arg, .. }
@@ -71,7 +71,7 @@ fn contains_window_func(expr: &PgExpr) -> bool {
 }
 
 fn validate_row_number_func(wf: &PgWindowFuncInfo) -> Result<(), String> {
-    if wf.name != "row_number" || wf.has_args || wf.has_filter || wf.is_star || wf.is_agg {
+    if wf.name != "row_number" || !wf.args.is_empty() || wf.filter.is_some() || wf.is_star || wf.is_agg {
         return Err(format!(
             "unsupported window function '{}()' (only ROW_NUMBER() with no arguments or FILTER is supported)",
             wf.name

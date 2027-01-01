@@ -19,6 +19,9 @@ pub struct PgWindowClause {
     pub winref: u32,
     pub partition_refs: Vec<u32>,
     pub order_clause: Vec<PgSortItem>,
+    pub frame_options: i32,
+    pub start_offset: Option<PgExpr>,
+    pub end_offset: Option<PgExpr>,
     pub has_custom_frame: bool,
 }
 
@@ -28,8 +31,9 @@ pub struct PgWindowFuncInfo {
     pub name: String,
     pub winref: u32,
     pub result_type_oid: u32,
-    pub has_args: bool,
-    pub has_filter: bool,
+    pub input_collation_is_c: bool,
+    pub args: Vec<(PgExpr, u32)>,
+    pub filter: Option<Box<PgExpr>>,
     pub is_star: bool,
     pub is_agg: bool,
 }

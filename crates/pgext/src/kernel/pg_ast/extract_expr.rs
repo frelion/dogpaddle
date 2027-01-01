@@ -335,12 +335,26 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_WindowFunc => {
             // SAFETY: tag verified as `T_WindowFunc`.
             let wf = unsafe { &*(node as *const pg_sys::WindowFunc) };
+            let mut args = Vec::with_capacity(list_len(wf.args));
+            for arg_ptr in list_iter_ptr::<pg_sys::Node>(wf.args) {
+                let arg_oid = expr_type_oid(arg_ptr as *mut pg_sys::Expr)?.to_u32();
+                args.push((extract_expr(arg_ptr, rtable)?, arg_oid));
+            }
+            let filter = if wf.aggfilter.is_null() {
+                None
+            } else {
+                Some(Box::new(extract_expr(
+                    wf.aggfilter as *mut pg_sys::Node,
+                    rtable,
+                )?))
+            };
             Ok(PgExpr::WindowFunc(PgWindowFuncInfo {
                 name: get_func_name_str(wf.winfnoid),
                 winref: wf.winref,
                 result_type_oid: wf.wintype.to_u32(),
-                has_args: !wf.args.is_null(),
-                has_filter: !wf.aggfilter.is_null(),
+                input_collation_is_c: collation_is_c(wf.inputcollid),
+                args,
+                filter,
                 is_star: wf.winstar,
                 is_agg: wf.winagg,
             }))

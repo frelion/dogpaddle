@@ -1142,18 +1142,14 @@ def test_partitioned_topk(c: PgCluster) -> None:
         f"SELECT * FROM (SELECT id, {expr} AS rn FROM public.ptopk_events) s {tail}"
     )
     bad_queries = [
-        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM public.ptopk_events",
-        wrap("ROW_NUMBER() OVER (ORDER BY id)", ""),
-        wrap("ROW_NUMBER() OVER (ORDER BY id)", "WHERE rn >= 2"),
-        wrap("score, ROW_NUMBER() OVER (ORDER BY id)", "WHERE rn <= 2 OR score > 100"),
-        wrap("RANK() OVER (PARTITION BY grp ORDER BY score DESC)"),
-        wrap("DENSE_RANK() OVER (PARTITION BY grp ORDER BY score DESC)"),
-        wrap("LAG(score, 1) OVER (PARTITION BY grp ORDER BY id)"),
-        wrap("SUM(score) OVER (PARTITION BY grp ORDER BY id)"),
         wrap("ROW_NUMBER() OVER (PARTITION BY grp)"),
-        wrap("ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"),
         wrap("ROW_NUMBER() OVER (PARTITION BY grp ORDER BY grp COLLATE \"en_US.utf8\")"),
-        wrap("ROW_NUMBER() OVER (ORDER BY id) + 1"),
+        wrap("SUM(score) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+        wrap("SUM(score) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+        wrap("SUM(score) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)"),
+        wrap("NTILE(4) OVER (ORDER BY id)"),
+        wrap("FIRST_VALUE(score) OVER (ORDER BY id)"),
+        wrap("SUM(score::float8) OVER (ORDER BY id)"),
     ]
     rn_q = lambda outer, inner, cond, src="public.ptopk_events", tail="": (
         f"SELECT {outer} FROM (SELECT {inner} FROM {src}{tail}) s WHERE {cond}"
@@ -1270,6 +1266,104 @@ def test_jsonb_semantics(c: PgCluster) -> None:
     print("  -> PASS (extraction, ops, casts, strip_nulls, TOAST patch, 1.0=1.00 GROUP BY/JOIN/bag, fail-closed)")
 
 
+def test_window_lag_lead_and_running(c: PgCluster) -> None:
+    print("[P2-3] General window functions (LAG/LEAD, RANK/DENSE_RANK, ROWS/RANGE frames, GROUP BY + window)...")
+    c.sql(
+        """
+        CREATE TABLE public.win_events (
+            id BIGINT PRIMARY KEY,
+            grp TEXT,
+            ts INT NOT NULL,
+            val NUMERIC(10, 2),
+            flag BOOL NOT NULL
+        );
+        INSERT INTO public.win_events VALUES
+            (1, 'a', 10, 5.00,  true),
+            (2, 'a', 20, 10.00, false),
+            (3, 'a', 20, NULL,  true),
+            (4, 'a', 30, 15.00, true),
+            (5, 'b', 10, 2.50,  false),
+            (6, 'b', 10, 7.50,  true),
+            (7, NULL, 1, 100.00, true),
+            (8, NULL, 2, 50.00,  false);
+        """
+    )
+    w_ord = "(PARTITION BY grp ORDER BY ts ASC, id ASC)"
+    w_rng = "(PARTITION BY grp ORDER BY ts ASC)"
+    bad_sqls = [
+        "SELECT id, SUM(val) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM public.win_events",
+        "SELECT id, SUM(val) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM public.win_events",
+        "SELECT id, SUM(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM public.win_events",
+        "SELECT id, NTILE(2) OVER (ORDER BY id) FROM public.win_events",
+        "SELECT id, FIRST_VALUE(val) OVER (ORDER BY id) FROM public.win_events",
+        "SELECT id, SUM(val::float8) OVER (ORDER BY id) FROM public.win_events",
+        "SELECT id, LAG(val) OVER (PARTITION BY grp) FROM public.win_events",
+        "SELECT id, SUM(val) OVER (PARTITION BY grp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM public.win_events",
+        "SELECT id FROM public.win_events WHERE ROW_NUMBER() OVER (ORDER BY id) = 1",
+    ]
+    queries = {
+        "win_lag_lead": (
+            f"SELECT id, grp, ts, val, "
+            f"LAG(val) OVER {w_ord} AS prev_v, "
+            f"LAG(val, 2, -1::numeric) OVER {w_ord} AS prev2_v, "
+            f"LAG(val, -1, 0::numeric) OVER {w_ord} AS neg_lag, "
+            f"LAG(val, NULL::int) OVER {w_ord} AS null_off, "
+            f"LEAD(val, 1, 0::numeric) OVER {w_ord} AS next_v, "
+            f"val - COALESCE(LAG(val) OVER {w_ord}, 0) AS diff_v "
+            f"FROM public.win_events"
+        ),
+        "win_range_vs_rows": (
+            f"SELECT id, grp, ts, "
+            f"SUM(val) OVER {w_rng} AS rng_sum, "
+            f"COUNT(*) OVER {w_rng} AS rng_cnt, "
+            f"AVG(val) OVER {w_rng} AS rng_avg, "
+            f"MIN(val) OVER {w_rng} AS rng_min, "
+            f"MAX(val) OVER {w_rng} AS rng_max, "
+            f"SUM(val) FILTER (WHERE flag) OVER {w_rng} AS rng_fsum, "
+            f"BOOL_OR(flag) OVER {w_rng} AS rng_bor, "
+            f"BOOL_AND(flag) OVER {w_rng} AS rng_band, "
+            f"SUM(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS row_sum, "
+            f"COUNT(*) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS row_cnt, "
+            f"RANK() OVER {w_rng} AS rnk, "
+            f"DENSE_RANK() OVER {w_rng} AS drnk, "
+            f"ROW_NUMBER() OVER {w_ord} AS rn "
+            f"FROM public.win_events"
+        ),
+        "win_sliding_empty": (
+            f"SELECT id, grp, ts, "
+            f"SUM(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_sum, "
+            f"COUNT(*) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_cnt, "
+            f"AVG(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_avg, "
+            f"MIN(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_min, "
+            f"MAX(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sld_max, "
+            f"COUNT(*) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS emp_cnt, "
+            f"SUM(val) OVER (PARTITION BY grp ORDER BY ts ASC, id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS emp_sum, "
+            f"SUM(val) OVER (PARTITION BY grp) AS part_sum "
+            f"FROM public.win_events"
+        ),
+        "win_grp_agg": (
+            "SELECT grp, ts, SUM(val) AS day_sum, "
+            "SUM(SUM(val)) OVER (PARTITION BY grp ORDER BY ts ASC) AS run_sum, "
+            "LAG(SUM(val)) OVER (PARTITION BY grp ORDER BY ts ASC) AS prev_day, "
+            "RANK() OVER (PARTITION BY grp ORDER BY SUM(val) DESC) AS val_rnk "
+            "FROM public.win_events GROUP BY grp, ts"
+        ),
+    }
+    _run_query_matrix(
+        c,
+        queries,
+        """
+        INSERT INTO public.win_events VALUES (9, 'a', 20, 4.00, true), (10, 'c', 5, 9.00, false);
+        UPDATE public.win_events SET grp = 'b', val = 20.00, flag = false WHERE id = 1;
+        DELETE FROM public.win_events WHERE id IN (2, 7, 8);
+        """,
+        "win",
+        bad_sqls,
+    )
+    c.sql("DROP TABLE public.win_events;")
+    print("  -> PASS (LAG/LEAD, RANGE vs ROWS peers, sliding/empty frames, FILTER, stacked OVER, GROUP BY + window, fail-closed)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -1285,6 +1379,7 @@ def main() -> None:
         test_cascading_streaming_tables(c)
         test_partitioned_topk(c)
         test_jsonb_semantics(c)
+        test_window_lag_lead_and_running(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

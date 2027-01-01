@@ -273,3 +273,48 @@ fn topk_legacy_json_compat_and_partitioned_unique_key() {
     );
     assert_eq!(pk_ranked.unique_key_columns(), Some(vec![0]));
 }
+
+#[test]
+fn window_preserves_unique_key_and_extends_arity() {
+    let sources = vec![src(0, 3, Some(vec![0])), src(1, 2, None)];
+    let mk = |src_id| {
+        LogicalPlan::new(
+            sources.clone(),
+            Vec::new(),
+            PlanNode::Window {
+                input: Box::new(PlanNode::Scan { source_id: src_id }),
+                partition_by: vec![Expr::Column(0)],
+                order_by: vec![SortKeySpec {
+                    expr: Expr::Column(1),
+                    desc: false,
+                    nulls_first: false,
+                }],
+                frame: WindowFrame {
+                    mode: WindowFrameMode::Range,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::CurrentRow,
+                },
+                funcs: vec![
+                    WindowFuncSpec::RowNumber,
+                    WindowFuncSpec::Lag {
+                        expr: Expr::Column(1),
+                        offset: None,
+                        default: None,
+                    },
+                ],
+            },
+        )
+    };
+    assert_eq!(mk(0).unique_key_columns(), Some(vec![0]));
+    assert_eq!(mk(1).unique_key_columns(), None);
+    let win_root = mk(0).root;
+    let proj = LogicalPlan::new(
+        sources,
+        Vec::new(),
+        PlanNode::Project {
+            input: Box::new(win_root),
+            exprs: vec![Expr::Column(0), Expr::Column(3), Expr::Column(4)],
+        },
+    );
+    assert_eq!(proj.unique_key_columns(), Some(vec![0]));
+}

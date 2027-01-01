@@ -225,14 +225,21 @@ struct TopKWindowAcc {
     items: Vec<(TopKItem, i64)>,
 }
 
-fn insert_weighted_capped(items: &mut Vec<(TopKItem, i64)>, item: TopKItem, w: i64, cap: usize) {
-    if w <= 0 || cap == 0 {
+pub(super) fn insert_weighted_item(items: &mut Vec<(TopKItem, i64)>, item: TopKItem, w: i64) {
+    if w <= 0 {
         return;
     }
     match items.binary_search_by(|(existing, _)| existing.cmp(&item)) {
         Ok(pos) => items[pos].1 = items[pos].1.saturating_add(w),
         Err(pos) => items.insert(pos, (item, w)),
     }
+}
+
+fn insert_weighted_capped(items: &mut Vec<(TopKItem, i64)>, item: TopKItem, w: i64, cap: usize) {
+    if w <= 0 || cap == 0 {
+        return;
+    }
+    insert_weighted_item(items, item, w);
     let mut seen = 0usize;
     let mut keep_len = items.len();
     for (idx, (_, cnt)) in items.iter_mut().enumerate() {
@@ -298,6 +305,34 @@ fn slice_window(
     out
 }
 
+pub(super) fn index_partition_and_sort(
+    stream: Stream<RootCircuit, OrdZSet<DbspRow>>,
+    partition_by: &[Expr],
+    order_by: &[SortKeySpec],
+) -> Stream<RootCircuit, OrdIndexedZSet<DbspRow, TopKItem>> {
+    let part_exprs = partition_by.to_vec();
+    let specs = order_by.to_vec();
+    stream.map_index(move |row| {
+        let mut pkeys = Vec::with_capacity(part_exprs.len());
+        for pe in &part_exprs {
+            let pv = eval_expr(pe, &row.0)
+                .unwrap_or_else(|e| panic!("PARTITION BY eval error: {e}"));
+            pkeys.push(pv.canonicalize_key());
+        }
+        let mut keys = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let v = eval_expr(&spec.expr, &row.0)
+                .unwrap_or_else(|e| panic!("ORDER BY eval error: {e}"));
+            keys.push(SortValue {
+                value: v.canonicalize_key(),
+                desc: spec.desc,
+                nulls_first: spec.nulls_first,
+            });
+        }
+        (DbspRow::new(pkeys), TopKItem { keys, row: row.clone() })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_topk(
     circuit: &mut RootCircuit,
@@ -315,28 +350,7 @@ pub(super) fn build_topk(
     let cap = offset
         .checked_add(limit)
         .ok_or_else(|| "LIMIT + OFFSET overflow".to_string())?;
-    let part_exprs = partition_by.to_vec();
-    let specs = order_by.to_vec();
-    let indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, TopKItem>> =
-        stream.map_index(move |row| {
-            let mut pkeys = Vec::with_capacity(part_exprs.len());
-            for pe in &part_exprs {
-                let pv = eval_expr(pe, &row.0)
-                    .unwrap_or_else(|e| panic!("PARTITION BY eval error: {e}"));
-                pkeys.push(pv.canonicalize_key());
-            }
-            let mut keys = Vec::with_capacity(specs.len());
-            for spec in &specs {
-                let v = eval_expr(&spec.expr, &row.0)
-                    .unwrap_or_else(|e| panic!("ORDER BY eval error: {e}"));
-                keys.push(SortValue {
-                    value: v.canonicalize_key(),
-                    desc: spec.desc,
-                    nulls_first: spec.nulls_first,
-                });
-            }
-            (DbspRow::new(pkeys), TopKItem { keys, row: row.clone() })
-        });
+    let indexed = index_partition_and_sort(stream, partition_by, order_by);
 
     if input_is_unique && !emit_rank {
         let top_end = indexed.topk_asc(cap);

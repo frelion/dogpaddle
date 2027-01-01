@@ -10,7 +10,7 @@ use crate::kernel::pg_ast::{
 use super::catalog_meta::pg_oid_to_type;
 use super::lower_ops::require_c_collation;
 
-fn parse_const_nonneg_usize(mut expr: &PgExpr, label: &str) -> Result<usize, String> {
+pub(super) fn parse_const_nonneg_usize(mut expr: &PgExpr, label: &str) -> Result<usize, String> {
     loop {
         match expr {
             PgExpr::Relabel { arg, .. } => expr = arg,

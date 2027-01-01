@@ -22,7 +22,7 @@ use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
 use super::validate::{validate_query_flags, validate_source_relation};
 
 #[derive(Default)]
-struct LowerCtx {
+pub(super) struct LowerCtx {
     sources: Vec<SourceTableSpec>,
     relid_to_source_id: HashMap<u32, usize>,
     source_attnum_to_idx: Vec<HashMap<i16, usize>>,
@@ -104,6 +104,12 @@ impl LowerCtx {
         let topk_bounds = parse_topk_bounds(q)?;
         match &q.body {
             PgQueryBody::SetOp { op, output_columns } => {
+                if q.has_window_funcs {
+                    return Err(
+                        "window functions on UNION/set-operation queries are not supported"
+                            .to_string(),
+                    );
+                }
                 self.lower_setop_query(q.has_distinct, op, output_columns, &q.sort_clause, topk_bounds)
             }
             PgQueryBody::Select { .. } => self.lower_simple_select(q, topk_bounds),
@@ -254,36 +260,8 @@ impl LowerCtx {
             collect_vars_expr(&tle.expr, &mut needed);
         }
 
-        let (mut plan, scope) = if let PgFromNode::Subquery { rtindex, query } = &from_list[0]
-            && query.has_window_funcs
-        {
-            let spec = inspect_windowed_subquery(query)?;
-            let (limit, offset, residuals) =
-                extract_rank_bounds(where_qual, *rtindex, spec.rank_attnum)?;
-            let parts = collect_window_junk(&spec)?;
-            let (pre_plan, _) = self.lower_select_core(
-                spec.has_aggs, spec.from_list, spec.where_qual, spec.target_list,
-                &spec.non_rank_visible, &parts.extra_junk, spec.group_clause, spec.having_qual,
-            )?;
-            let mut sub_plan = wrap_window_topk(pre_plan, &spec, parts, limit, offset);
-            let scope = RowScope::single_subquery(*rtindex, spec.visible_len);
-            for rq in residuals {
-                sub_plan = PlanNode::Filter {
-                    input: Box::new(sub_plan),
-                    predicate: lower_expr(rq, &scope, None)?,
-                };
-            }
-            (sub_plan, scope)
-        } else {
-            let (mut plan, scope) = self.lower_from(&from_list[0], &needed)?;
-            if let Some(wq) = where_qual {
-                plan = PlanNode::Filter {
-                    input: Box::new(plan),
-                    predicate: lower_expr(wq, &scope, None)?,
-                };
-            }
-            (plan, scope)
-        };
+        let (mut plan, scope) =
+            self.lower_from_with_where(&from_list[0], where_qual, &needed)?;
 
         let is_agg = has_aggs || !group_clause.is_empty() || having_qual.is_some();
         let mut output_columns = Vec::new();
@@ -333,11 +311,51 @@ impl LowerCtx {
         Ok((plan, output_columns))
     }
 
+    pub(super) fn lower_from_with_where(
+        &mut self,
+        from: &PgFromNode,
+        where_qual: Option<&PgExpr>,
+        needed: &HashMap<i32, HashSet<i16>>,
+    ) -> Result<(PlanNode, RowScope), String> {
+        if let PgFromNode::Subquery { rtindex, query } = from
+            && query.has_window_funcs
+            && let Ok(spec) = inspect_windowed_subquery(query)
+            && let Ok((limit, offset, residuals)) =
+                extract_rank_bounds(where_qual, *rtindex, spec.rank_attnum)
+        {
+            let parts = collect_window_junk(&spec)?;
+            let (pre_plan, _) = self.lower_select_core(
+                spec.has_aggs, spec.from_list, spec.where_qual, spec.target_list,
+                &spec.non_rank_visible, &parts.extra_junk, spec.group_clause, spec.having_qual,
+            )?;
+            let mut sub_plan = wrap_window_topk(pre_plan, &spec, parts, limit, offset);
+            let scope = RowScope::single_subquery(*rtindex, spec.visible_len);
+            for rq in residuals {
+                sub_plan = PlanNode::Filter {
+                    input: Box::new(sub_plan),
+                    predicate: lower_expr(rq, &scope, None)?,
+                };
+            }
+            return Ok((sub_plan, scope));
+        }
+        let (mut plan, scope) = self.lower_from(from, needed)?;
+        if let Some(wq) = where_qual {
+            plan = PlanNode::Filter {
+                input: Box::new(plan),
+                predicate: lower_expr(wq, &scope, None)?,
+            };
+        }
+        Ok((plan, scope))
+    }
+
     fn lower_simple_select(
         &mut self,
         q: &PgQuery,
         topk_bounds: Option<(usize, usize)>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
+        if q.has_window_funcs {
+            return super::lower_win_plan::lower_windowed_select(self, q, topk_bounds);
+        }
         let PgQueryBody::Select {
             from_list, where_qual, target_list, group_clause, having_qual,
         } = &q.body

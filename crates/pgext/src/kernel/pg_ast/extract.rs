@@ -16,6 +16,7 @@ use super::types::{
 fn extract_window_clauses(
     win_list: *mut pg_sys::List,
     target_list: *mut pg_sys::List,
+    rtable: *mut pg_sys::List,
 ) -> Result<Vec<PgWindowClause>, String> {
     let mut out = Vec::with_capacity(list_len(win_list));
     for wc_ptr in list_iter_ptr::<pg_sys::WindowClause>(win_list) {
@@ -28,13 +29,26 @@ fn extract_window_clauses(
             partition_refs.push(sgc.tleSortGroupRef);
         }
         let order_clause = extract_sort_clause(wc.orderClause, target_list)?;
+        let start_offset = if wc.startOffset.is_null() {
+            None
+        } else {
+            Some(extract_expr(wc.startOffset, rtable)?)
+        };
+        let end_offset = if wc.endOffset.is_null() {
+            None
+        } else {
+            Some(extract_expr(wc.endOffset, rtable)?)
+        };
         let has_custom_frame = (wc.frameOptions & (pg_sys::FRAMEOPTION_NONDEFAULT as i32)) != 0
-            || !wc.startOffset.is_null()
-            || !wc.endOffset.is_null();
+            || start_offset.is_some()
+            || end_offset.is_some();
         out.push(PgWindowClause {
             winref: wc.winref,
             partition_refs,
             order_clause,
+            frame_options: wc.frameOptions,
+            start_offset,
+            end_offset,
             has_custom_frame,
         });
     }
@@ -204,7 +218,7 @@ fn extract_query_body(
         }
     };
 
-    let window_clauses = extract_window_clauses(q.windowClause, q.targetList)?;
+    let window_clauses = extract_window_clauses(q.windowClause, q.targetList, q.rtable)?;
     let sort_clause = extract_sort_clause(q.sortClause, q.targetList)?;
     let limit_count = if q.limitCount.is_null() {
         None

@@ -14,15 +14,9 @@ pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
     validate_query_flags_common(q, false)
 }
 
-pub(super) fn validate_query_flags_common(q: &PgQuery, allow_window: bool) -> Result<(), String> {
+pub(super) fn validate_query_flags_common(q: &PgQuery, _allow_window: bool) -> Result<(), String> {
     if !q.is_select {
         return Err("only SELECT queries are supported for streaming tables".to_string());
-    }
-    if q.has_window_funcs && !allow_window {
-        return Err(
-            "unbounded window functions (OVER) are not supported; wrap ROW_NUMBER() OVER (...) in a subquery/CTE with an outer WHERE rank upper bound (e.g. WHERE rn <= K)"
-                .to_string(),
-        );
     }
     if q.has_target_srfs {
         return Err("set-returning functions in SELECT list are not supported".to_string());
@@ -168,23 +162,39 @@ pub(super) fn validate_aggregate(
         ));
     }
 
-    let output_type = pg_oid_to_type(agg.result_type_oid)
+    validate_agg_core(
+        fname,
+        agg.is_star,
+        agg.input_collation_is_c,
+        agg.result_type_oid,
+        &agg.args,
+    )
+}
+
+pub(super) fn validate_agg_core(
+    fname: &str,
+    is_star: bool,
+    input_collation_is_c: bool,
+    result_type_oid: u32,
+    args: &[(crate::kernel::pg_ast::PgExpr, u32)],
+) -> Result<(AggFunc, PgType, Option<PgType>), String> {
+    let output_type = pg_oid_to_type(result_type_oid)
         .map_err(|e| format!("aggregate '{fname}' has unsupported return type: {e}"))?;
 
-    if agg.is_star {
+    if is_star {
         if fname != "count" {
             return Err(format!("unsupported '*' aggregate '{fname}'"));
         }
         return Ok((AggFunc::CountStar, PgType::Int8, None));
     }
 
-    if agg.args.len() != 1 {
+    if args.len() != 1 {
         return Err(format!(
             "aggregate '{fname}' with {} arguments is not supported",
-            agg.args.len()
+            args.len()
         ));
     }
-    let arg_oid = agg.args[0].1;
+    let arg_oid = args[0].1;
     let input_type = pg_oid_to_type(arg_oid).map_err(|e| {
         format!(
             "aggregate '{fname}' has unsupported argument type (float4/float8 aggregates are intentionally rejected for exact IVM): {e}"
@@ -200,7 +210,7 @@ pub(super) fn validate_aggregate(
             input_type,
             PgType::Date | PgType::Timestamp | PgType::Timestamptz
         );
-    let func = match fname.as_str() {
+    let func = match fname {
         "count" => AggFunc::Count,
         "sum" if is_numeric => AggFunc::Sum,
         "sum" => {
@@ -217,7 +227,7 @@ pub(super) fn validate_aggregate(
         "bool_or" if input_type == PgType::Bool => AggFunc::BoolOr,
         "bool_and" | "every" if input_type == PgType::Bool => AggFunc::BoolAnd,
         "min" | "max" if input_type == PgType::Text => {
-            if !agg.input_collation_is_c {
+            if !input_collation_is_c {
                 return Err(format!(
                     "{}({input_type:?}) with non-C collation is rejected for deterministic IVM",
                     fname.to_ascii_uppercase()
