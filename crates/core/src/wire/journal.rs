@@ -1,15 +1,15 @@
 //! Pure-Rust binary framing and CRC32 integrity checks for the local segmented
-//! Change Journal (`seg_<first_lsn>.dpj`).
+//! Change Journal (`seg_<seq:016x>.dpj`).
 //!
-//! Each segment starts with a self-contained [`SegmentHeader`] holding a snapshot
-//! of all active `pgoutput` `Relation` (`'R'`) messages so any View Worker can
-//! start reading from any segment without scanning older segments.
+//! Each segment starts with a self-contained [`SegmentHeader`] recording its
+//! `(epoch, seq, prev_seq)` chain link and a snapshot of all active `pgoutput`
+//! `Relation` (`'R'`) messages so any View Worker can start reading from any
+//! segment without scanning older segments.
 //!
 //! Large in-flight transactions may emit zero or more uncommitted
 //! [`JournalTxChunk`] (`"DPJC"`) frames before their final committing
-//! [`JournalTxRecord`] (`"DPJF"`) frame carrying `commit_lsn`. Readers and tail
-//! recovery only advance past `Commit` frames; orphan trailing chunks are
-//! truncated on restart or aborted cleanly.
+//! [`JournalTxRecord`] (`"DPJF"`) frame carrying `commit_lsn`. Committed ranges
+//! are sealed and tracked authoritatively in [`super::JournalManifest`].
 
 use thiserror::Error;
 
@@ -22,7 +22,7 @@ pub const FRAME_MAGIC: [u8; 4] = *b"DPJF";
 /// Uncommitted intermediate transaction chunk magic (`"DPJC"`).
 pub const CHUNK_MAGIC: [u8; 4] = *b"DPJC";
 /// Current journal binary format version.
-pub const JOURNAL_VERSION: u8 = 1;
+pub const JOURNAL_VERSION: u8 = 2;
 
 /// Framing / integrity errors when decoding journal files.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -35,12 +35,16 @@ pub enum JournalWireError {
     UnsupportedVersion(u8),
     #[error("journal CRC32 mismatch (expected 0x{expected:08x}, got 0x{actual:08x})")]
     CrcMismatch { expected: u32, actual: u32 },
+    #[error("invalid journal manifest: {0}")]
+    InvalidManifest(String),
 }
 
 /// Self-contained header written at byte 0 of every journal segment file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentHeader {
-    pub first_lsn: Lsn,
+    pub epoch: u64,
+    pub seq: u64,
+    pub prev_seq: u64,
     /// Raw `pgoutput` `'R'` payloads for all relations known when this segment opened.
     pub relations: Vec<Vec<u8>>,
 }
@@ -74,48 +78,27 @@ pub enum JournalFrame {
 }
 
 impl SegmentHeader {
-    /// Encode as `[DPJS][ver:1][body_len:4][crc32:4][first_lsn:8][rel_count:4]([len:4][bytes])...`.
+    /// Encode as `[DPJS][ver:1][body_len:4][crc32:4][epoch:8][seq:8][prev_seq:8][rel_count:4]([len:4][bytes])...`.
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
-        body.extend_from_slice(&self.first_lsn.0.to_le_bytes());
+        body.extend_from_slice(&self.epoch.to_le_bytes());
+        body.extend_from_slice(&self.seq.to_le_bytes());
+        body.extend_from_slice(&self.prev_seq.to_le_bytes());
         body.extend_from_slice(&(self.relations.len() as u32).to_le_bytes());
         for rel in &self.relations {
             body.extend_from_slice(&(rel.len() as u32).to_le_bytes());
             body.extend_from_slice(rel);
         }
-        let mut out = Vec::with_capacity(13 + body.len());
-        out.extend_from_slice(&SEGMENT_MAGIC);
-        out.push(JOURNAL_VERSION);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&crc32(&body).to_le_bytes());
-        out.extend_from_slice(&body);
-        out
+        wrap_versioned_frame(SEGMENT_MAGIC, &body)
     }
 
     /// Decode a segment header from the start of `buf`, returning `(header, bytes_consumed)`.
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), JournalWireError> {
-        if buf.len() < 13 {
-            return Err(JournalWireError::Truncated("segment header prefix"));
-        }
-        if buf[0..4] != SEGMENT_MAGIC {
-            return Err(JournalWireError::BadMagic);
-        }
-        if buf[4] != JOURNAL_VERSION {
-            return Err(JournalWireError::UnsupportedVersion(buf[4]));
-        }
-        let body_len = u32::from_le_bytes(buf[5..9].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_le_bytes(buf[9..13].try_into().unwrap());
-        let total = 13usize
-            .checked_add(body_len)
-            .ok_or(JournalWireError::Truncated("segment header length overflow"))?;
-        if buf.len() < total {
-            return Err(JournalWireError::Truncated("segment header body"));
-        }
-        let body = &buf[13..total];
-        verify_crc(body, expected_crc)?;
-
+        let (body, total) = unwrap_versioned_frame(buf, SEGMENT_MAGIC)?;
         let mut pos = 0usize;
-        let first_lsn = Lsn(read_u64(body, &mut pos, "first_lsn")?);
+        let epoch = read_u64(body, &mut pos, "epoch")?;
+        let seq = read_u64(body, &mut pos, "seq")?;
+        let prev_seq = read_u64(body, &mut pos, "prev_seq")?;
         let rel_count = read_u32(body, &mut pos, "rel_count")? as usize;
         let mut relations = Vec::with_capacity(rel_count);
         for _ in 0..rel_count {
@@ -125,12 +108,50 @@ impl SegmentHeader {
         }
         Ok((
             Self {
-                first_lsn,
+                epoch,
+                seq,
+                prev_seq,
                 relations,
             },
             total,
         ))
     }
+}
+
+pub(super) fn wrap_versioned_frame(magic: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + body.len());
+    out.extend_from_slice(&magic);
+    out.push(JOURNAL_VERSION);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc32(body).to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+pub(super) fn unwrap_versioned_frame(
+    buf: &[u8],
+    expected_magic: [u8; 4],
+) -> Result<(&[u8], usize), JournalWireError> {
+    if buf.len() < 13 {
+        return Err(JournalWireError::Truncated("versioned header prefix"));
+    }
+    if buf[0..4] != expected_magic {
+        return Err(JournalWireError::BadMagic);
+    }
+    if buf[4] != JOURNAL_VERSION {
+        return Err(JournalWireError::UnsupportedVersion(buf[4]));
+    }
+    let body_len = u32::from_le_bytes(buf[5..9].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(buf[9..13].try_into().unwrap());
+    let total = 13usize
+        .checked_add(body_len)
+        .ok_or(JournalWireError::Truncated("versioned header length overflow"))?;
+    if buf.len() < total {
+        return Err(JournalWireError::Truncated("versioned header body"));
+    }
+    let body = &buf[13..total];
+    verify_crc(body, expected_crc)?;
+    Ok((body, total))
 }
 
 impl JournalTxChunk {
@@ -226,7 +247,7 @@ fn unwrap_frame(buf: &[u8], expected_magic: [u8; 4]) -> Result<(&[u8], usize), J
     Ok((body, total))
 }
 
-fn verify_crc(body: &[u8], expected_crc: u32) -> Result<(), JournalWireError> {
+pub(super) fn verify_crc(body: &[u8], expected_crc: u32) -> Result<(), JournalWireError> {
     let actual_crc = crc32(body);
     if actual_crc != expected_crc {
         return Err(JournalWireError::CrcMismatch {
@@ -268,17 +289,25 @@ fn decode_rel_payloads(
     Ok((rel_ids, payloads))
 }
 
-fn read_u32(buf: &[u8], pos: &mut usize, field: &'static str) -> Result<u32, JournalWireError> {
+pub(super) fn read_u32(
+    buf: &[u8],
+    pos: &mut usize,
+    field: &'static str,
+) -> Result<u32, JournalWireError> {
     let bytes = read_bytes(buf, pos, 4, field)?;
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_u64(buf: &[u8], pos: &mut usize, field: &'static str) -> Result<u64, JournalWireError> {
+pub(super) fn read_u64(
+    buf: &[u8],
+    pos: &mut usize,
+    field: &'static str,
+) -> Result<u64, JournalWireError> {
     let bytes = read_bytes(buf, pos, 8, field)?;
     Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_bytes<'a>(
+pub(super) fn read_bytes<'a>(
     buf: &'a [u8],
     pos: &mut usize,
     len: usize,
@@ -367,7 +396,9 @@ mod tests {
     #[test]
     fn segment_header_and_tx_frame_roundtrip() {
         let hdr = SegmentHeader {
-            first_lsn: Lsn(0x16B3_7480),
+            epoch: 2,
+            seq: 5,
+            prev_seq: 4,
             relations: vec![b"R_rel1".to_vec(), b"R_rel2".to_vec()],
         };
         let encoded_hdr = hdr.encode();

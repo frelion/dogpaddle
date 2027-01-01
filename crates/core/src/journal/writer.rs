@@ -1,247 +1,195 @@
-//! Pure-Rust append-only segmented journal writer and crash recovery protocol.
+//! Pure-Rust append-only segmented journal writer and manifest-driven crash recovery.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::ports::JournalWriter;
 use crate::types::Lsn;
-use crate::wire::{JournalFrame, JournalTxChunk, JournalTxRecord, SegmentHeader};
+use crate::wire::{
+    JournalManifest, JournalTxChunk, JournalTxRecord, SegmentHeader, SegmentMeta,
+};
 
+use super::verify::{VerifiedTail, verify_one_segment};
 use super::{
-    FrameRead, HeaderRead, JournalWatermark, list_segments, read_next_frame, read_segment_header,
-    read_trimmed_lsn, read_watermark, remove_segment_files, segment_path, write_trimmed_lsn,
-    write_watermark,
+    ManifestRead, acquire_journal_lock, has_non_lock_files, read_manifest, remove_file_if_exists,
+    segment_path, sweep_unlisted_files, write_manifest_locked,
 };
 
 /// Recovery diagnostics returned when opening a [`SegmentedJournalWriter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalOpenReport {
     pub flushed_lsn: Lsn,
-    /// `(segment_path, old_len, truncated_to)` when uncommitted or torn tail bytes were trimmed.
+    /// `(segment_path, old_len, truncated_to)` when uncommitted tail bytes or staging files were trimmed.
     pub truncated_tail: Option<(PathBuf, u64, u64)>,
-    /// Set if any closed non-tail segment failed framing/CRC/continuity validation.
+    /// Set if the manifest or any committed segment failed framing/CRC/chain validation.
     pub corrupt_reason: Option<String>,
 }
 
-/// Append-only disk journal writer owned by the single Decoder worker.
+/// Explicit writer tail state machine (makes illegal staging/commit states unrepresentable).
+enum TailState {
+    Closed,
+    ActiveSegment {
+        seq: u64,
+        path: PathBuf,
+        file: File,
+        committed_size: u64,
+        written_size: u64,
+    },
+    StagingNewSegment {
+        seq: u64,
+        prev_seq: u64,
+        path: PathBuf,
+        file: File,
+        written_size: u64,
+    },
+}
+
+impl TailState {
+    const fn has_uncommitted_chunks(&self) -> bool {
+        match self {
+            Self::Closed => false,
+            Self::ActiveSegment {
+                committed_size,
+                written_size,
+                ..
+            } => *written_size > *committed_size,
+            Self::StagingNewSegment { .. } => true,
+        }
+    }
+
+    const fn needs_rotation(&self, segment_bytes: u64) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::ActiveSegment {
+                committed_size,
+                written_size,
+                ..
+            } => *written_size == *committed_size && *committed_size >= segment_bytes,
+            Self::StagingNewSegment { .. } => false,
+        }
+    }
+}
+
+/// Append-only disk journal writer owned exclusively by the single Decoder worker.
 pub struct SegmentedJournalWriter {
     dir: PathBuf,
     segment_bytes: u64,
-    flushed_lsn: Lsn,
-    cached_safe_lsn: Lsn,
+    manifest: JournalManifest,
     corrupt_reason: Option<String>,
-    current_path: Option<PathBuf>,
-    current_file: Option<File>,
-    header_size: u64,
-    current_size: u64,
-    committed_size: u64,
-    in_streamed_tx: bool,
+    tail: TailState,
 }
 
 impl SegmentedJournalWriter {
-    fn verify_closed_segment(
-        path: &Path,
-        flushed_lsn: &mut Lsn,
-        scratch: &mut Vec<u8>,
-    ) -> Result<Option<String>, String> {
-        let mut f = File::open(path)
-            .map_err(|e| format!("failed to open segment '{}': {e}", path.display()))?;
-        let hdr = match read_segment_header(&mut f, scratch)? {
-            HeaderRead::Header(hdr, _) => hdr,
-            HeaderRead::CleanEof => {
-                return Ok(Some(format!(
-                    "closed segment '{}' has truncated header",
-                    path.display()
-                )));
-            }
-            HeaderRead::Corrupt(err) => {
-                return Ok(Some(format!(
-                    "closed segment '{}' header corrupt: {err}",
-                    path.display()
-                )));
-            }
-        };
-        if hdr.first_lsn <= *flushed_lsn && *flushed_lsn > Lsn::ZERO {
-            return Ok(Some(format!(
-                "closed segment '{}' first_lsn {} does not advance past {}",
-                path.display(),
-                hdr.first_lsn,
-                *flushed_lsn
-            )));
-        }
-        let mut commits = 0usize;
-        let mut pending_chunks = false;
-        loop {
-            match read_next_frame(&mut f, scratch)? {
-                FrameRead::Frame(JournalFrame::Chunk(_), _) => pending_chunks = true,
-                FrameRead::Frame(JournalFrame::Commit(rec), _) => {
-                    if rec.commit_lsn <= *flushed_lsn {
-                        return Ok(Some(format!(
-                            "non-monotonic commit_lsn {} <= {} in '{}'",
-                            rec.commit_lsn,
-                            *flushed_lsn,
-                            path.display()
-                        )));
-                    }
-                    *flushed_lsn = rec.commit_lsn;
-                    commits += 1;
-                    pending_chunks = false;
-                }
-                FrameRead::CleanEof { partial_bytes: 0 } => break,
-                FrameRead::CleanEof { partial_bytes } => {
-                    return Ok(Some(format!(
-                        "closed segment '{}' has {partial_bytes} truncated trailing bytes",
-                        path.display()
-                    )));
-                }
-                FrameRead::Corrupt(err) => {
-                    return Ok(Some(format!(
-                        "closed segment '{}' frame corrupt: {err}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        if commits == 0 || pending_chunks {
-            return Ok(Some(format!(
-                "closed segment '{}' missing complete commit (commits={commits}, pending_chunks={pending_chunks})",
-                path.display()
-            )));
-        }
-        Ok(None)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn recover_tail_segment(
-        path: &Path,
-        flushed_lsn: &mut Lsn,
-        scratch: &mut Vec<u8>,
-    ) -> Result<(Option<(File, u64, u64)>, Option<(PathBuf, u64, u64)>), String> {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("failed to reopen '{}': {e}", path.display()))?;
-        let file_len = f
-            .metadata()
-            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-            .len();
-
-        let hdr_end = match read_segment_header(&mut f, scratch)? {
-            HeaderRead::Header(_, hdr_end) => hdr_end,
-            HeaderRead::CleanEof => {
-                drop(f);
-                let _ = fs::remove_file(path); // best-effort removal of incomplete rotation header
-                return Ok((None, None));
-            }
-            HeaderRead::Corrupt(_) => {
-                drop(f);
-                let _ = fs::remove_file(path); // best-effort removal of corrupt tail header
-                let trunc = (file_len > 0).then(|| (path.to_path_buf(), file_len, 0));
-                return Ok((None, trunc));
-            }
-        };
-
-        let mut pos = hdr_end;
-        let mut last_committed_pos = hdr_end;
-        while let FrameRead::Frame(frame, consumed) = read_next_frame(&mut f, scratch)? {
-            pos += consumed;
-            if let JournalFrame::Commit(rec) = frame {
-                if rec.commit_lsn <= *flushed_lsn {
-                    break;
-                }
-                *flushed_lsn = rec.commit_lsn;
-                last_committed_pos = pos;
-            }
-        }
-
-        let truncated = if last_committed_pos < file_len {
-            Some((path.to_path_buf(), file_len, last_committed_pos))
-        } else {
-            None
-        };
-
-        if last_committed_pos == hdr_end {
-            // Segment holds zero committed transactions (crashed right after rotation or
-            // during uncommitted chunks); delete it so its speculative `first_lsn` never lingers.
-            drop(f);
-            let _ = fs::remove_file(path); // best-effort removal of commit-less tail segment
-            return Ok((None, truncated));
-        }
-
-        if last_committed_pos < file_len {
-            f.set_len(last_committed_pos)
-                .map_err(|e| format!("failed to truncate tail segment: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("failed to fsync truncated segment: {e}"))?;
-        }
-        f.seek(SeekFrom::Start(last_committed_pos))
-            .map_err(|e| format!("failed to seek tail segment: {e}"))?;
-        Ok((Some((f, hdr_end, last_committed_pos)), truncated))
-    }
-
-    /// Open or create the journal directory, verifying all closed segments and
-    /// recovering the tail segment to its last verified `Commit` frame.
+    /// Open or initialize the journal directory, verifying `journal_manifest` and
+    /// every committed segment in the chain.
     pub fn open(dir: PathBuf, segment_bytes: u64) -> Result<(Self, JournalOpenReport), String> {
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create journal dir '{}': {e}", dir.display()))?;
-        let segs = list_segments(&dir)?;
-        let mut flushed_lsn = read_trimmed_lsn(&dir);
-        let mut corrupt_reason = None;
-        let mut truncated_tail = None;
-        let mut scratch = Vec::new();
+        let lock = acquire_journal_lock(&dir)?;
+        let segment_bytes = segment_bytes.max(64);
+        let manifest = match read_manifest(&dir)? {
+            ManifestRead::Missing => {
+                if has_non_lock_files(&dir)? {
+                    let rep = JournalOpenReport {
+                        flushed_lsn: Lsn::ZERO,
+                        truncated_tail: None,
+                        corrupt_reason: Some(
+                            "journal_manifest missing in non-empty journal directory".to_string(),
+                        ),
+                    };
+                    return Ok((Self::new_corrupt(dir, segment_bytes, rep.corrupt_reason.clone()), rep));
+                }
+                let init = JournalManifest::initial();
+                write_manifest_locked(&dir, &lock, &init)?;
+                let rep = JournalOpenReport {
+                    flushed_lsn: Lsn::ZERO,
+                    truncated_tail: None,
+                    corrupt_reason: None,
+                };
+                return Ok((
+                    Self {
+                        dir,
+                        segment_bytes,
+                        manifest: init,
+                        corrupt_reason: None,
+                        tail: TailState::Closed,
+                    },
+                    rep,
+                ));
+            }
+            ManifestRead::Corrupt(reason) => {
+                let rep = JournalOpenReport {
+                    flushed_lsn: Lsn::ZERO,
+                    truncated_tail: None,
+                    corrupt_reason: Some(reason.clone()),
+                };
+                return Ok((Self::new_corrupt(dir, segment_bytes, Some(reason)), rep));
+            }
+            ManifestRead::Loaded(m) => m,
+        };
 
-        if segs.len() > 1 {
-            for seg in &segs[..segs.len() - 1] {
-                if let Some(reason) =
-                    Self::verify_closed_segment(&seg.path, &mut flushed_lsn, &mut scratch)?
-                {
-                    corrupt_reason = Some(reason);
-                    break;
+        let mut prev_lsn = manifest.retained_after_lsn;
+        let mut scratch = Vec::new();
+        let mut tail = TailState::Closed;
+        let mut truncated_tail = None;
+
+        for (idx, meta) in manifest.segments.iter().enumerate() {
+            let is_tail = idx + 1 == manifest.segments.len();
+            match verify_one_segment(&dir, manifest.epoch, meta, is_tail, &mut prev_lsn, &mut scratch)? {
+                VerifiedTail::Corrupt(reason) => {
+                    let rep = JournalOpenReport {
+                        flushed_lsn: Lsn::ZERO,
+                        truncated_tail: None,
+                        corrupt_reason: Some(reason.clone()),
+                    };
+                    return Ok((Self::new_corrupt(dir, segment_bytes, Some(reason)), rep));
+                }
+                VerifiedTail::Clean(opened, trunc) => {
+                    if trunc.is_some() {
+                        truncated_tail = trunc;
+                    }
+                    if let Some((file, sz)) = opened {
+                        tail = TailState::ActiveSegment {
+                            seq: meta.seq,
+                            path: segment_path(&dir, meta.seq),
+                            file,
+                            committed_size: sz,
+                            written_size: sz,
+                        };
+                    }
                 }
             }
         }
 
-        let (current_path, current_file, header_size, current_size) =
-            match (corrupt_reason.is_none(), segs.last()) {
-                (true, Some(last)) => {
-                    let (opened, trunc) =
-                        Self::recover_tail_segment(&last.path, &mut flushed_lsn, &mut scratch)?;
-                    truncated_tail = trunc;
-                    match opened {
-                        Some((f, hdr_sz, sz)) => (Some(last.path.clone()), Some(f), hdr_sz, sz),
-                        None => (None, None, 0, 0),
-                    }
-                }
-                _ => (None, None, 0, 0),
-            };
-
-        let cached_safe_lsn = read_watermark(&dir)
-            .filter(|wm| wm.commit_lsn == flushed_lsn && wm.safe_lsn > flushed_lsn)
-            .map_or(flushed_lsn, |wm| wm.safe_lsn);
-
+        let keep: Vec<u64> = manifest.segments.iter().map(|s| s.seq).collect();
+        let swept = sweep_unlisted_files(&dir, &keep)?;
+        if truncated_tail.is_none() {
+            truncated_tail = swept;
+        }
         let report = JournalOpenReport {
-            flushed_lsn,
+            flushed_lsn: manifest.durable_commit_lsn,
             truncated_tail,
-            corrupt_reason: corrupt_reason.clone(),
+            corrupt_reason: None,
         };
         Ok((
             Self {
                 dir,
-                segment_bytes: segment_bytes.max(64),
-                flushed_lsn,
-                cached_safe_lsn,
-                corrupt_reason,
-                current_path,
-                current_file,
-                header_size,
-                current_size,
-                committed_size: current_size,
-                in_streamed_tx: false,
+                segment_bytes,
+                manifest,
+                corrupt_reason: None,
+                tail,
             },
             report,
         ))
+    }
+
+    fn new_corrupt(dir: PathBuf, segment_bytes: u64, corrupt_reason: Option<String>) -> Self {
+        Self {
+            dir,
+            segment_bytes,
+            manifest: JournalManifest::initial(),
+            corrupt_reason,
+            tail: TailState::Closed,
+        }
     }
 
     pub fn set_segment_bytes(&mut self, bytes: u64) {
@@ -253,11 +201,34 @@ impl SegmentedJournalWriter {
         if self.corrupt_reason.is_some() {
             return Lsn::ZERO;
         }
-        self.flushed_lsn.max(self.cached_safe_lsn)
+        self.manifest.acked_safe_lsn
     }
 
-    fn rotate_segment(&mut self, first_lsn: Lsn, active_relations: &[Vec<u8>]) -> Result<(), String> {
-        let path = segment_path(&self.dir, first_lsn);
+    fn ensure_healthy(&self) -> Result<(), String> {
+        if let Some(reason) = &self.corrupt_reason {
+            return Err(format!(
+                "refusing journal write before ACK reconciliation ({reason})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_disk_manifest_for_update(&self) -> Result<JournalManifest, String> {
+        match read_manifest(&self.dir)? {
+            ManifestRead::Loaded(m) if m.epoch == self.manifest.epoch => Ok(m),
+            ManifestRead::Loaded(m) => Err(format!(
+                "journal_manifest epoch changed unexpectedly ({} != {})",
+                m.epoch, self.manifest.epoch
+            )),
+            ManifestRead::Missing => Err("journal_manifest vanished during active write".to_string()),
+            ManifestRead::Corrupt(reason) => Err(reason),
+        }
+    }
+
+    fn stage_new_segment(&mut self, active_relations: &[Vec<u8>]) -> Result<(), String> {
+        let seq = self.manifest.next_seq;
+        let prev_seq = seq.saturating_sub(1);
+        let path = segment_path(&self.dir, seq);
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -266,25 +237,62 @@ impl SegmentedJournalWriter {
             .open(&path)
             .map_err(|e| format!("failed to create segment '{}': {e}", path.display()))?;
         let hdr = SegmentHeader {
-            first_lsn,
+            epoch: self.manifest.epoch,
+            seq,
+            prev_seq,
             relations: active_relations.to_vec(),
         };
         let encoded = hdr.encode();
         file.write_all(&encoded)
             .map_err(|e| format!("failed to write segment header: {e}"))?;
-        let hdr_len = encoded.len() as u64;
-        self.header_size = hdr_len;
-        self.current_size = hdr_len;
-        self.committed_size = hdr_len;
-        self.current_path = Some(path);
-        self.current_file = Some(file);
+        self.tail = TailState::StagingNewSegment {
+            seq,
+            prev_seq,
+            path,
+            file,
+            written_size: encoded.len() as u64,
+        };
         Ok(())
+    }
+
+    fn rollback_uncommitted(&mut self) -> Result<(), String> {
+        match &mut self.tail {
+            TailState::Closed => Ok(()),
+            TailState::ActiveSegment {
+                file,
+                committed_size,
+                written_size,
+                ..
+            } => {
+                if *written_size > *committed_size {
+                    file.set_len(*committed_size)
+                        .map_err(|e| format!("failed to truncate aborted tx chunks: {e}"))?;
+                    file.sync_data()
+                        .map_err(|e| format!("failed to fsync truncated segment: {e}"))?;
+                    file.seek(SeekFrom::Start(*committed_size))
+                        .map_err(|e| format!("failed to seek after aborting tx chunks: {e}"))?;
+                    *written_size = *committed_size;
+                }
+                Ok(())
+            }
+            TailState::StagingNewSegment { .. } => {
+                let TailState::StagingNewSegment { path, .. } =
+                    std::mem::replace(&mut self.tail, TailState::Closed)
+                else {
+                    unreachable!()
+                };
+                remove_file_if_exists(&path)
+            }
+        }
     }
 }
 
 impl JournalWriter for SegmentedJournalWriter {
     fn flushed_lsn(&self) -> Lsn {
-        self.flushed_lsn
+        if self.corrupt_reason.is_some() {
+            return Lsn::ZERO;
+        }
+        self.manifest.durable_commit_lsn
     }
 
     fn append_batch(
@@ -292,98 +300,164 @@ impl JournalWriter for SegmentedJournalWriter {
         active_relations: &[Vec<u8>],
         txs: &[JournalTxRecord],
     ) -> Result<Lsn, String> {
+        self.ensure_healthy()?;
         if txs.is_empty() {
-            return Ok(self.flushed_lsn);
+            return Ok(self.manifest.durable_commit_lsn);
         }
-        if !self.in_streamed_tx
-            && (self.current_file.is_none() || self.current_size >= self.segment_bytes)
-        {
-            self.rotate_segment(txs[0].commit_lsn, active_relations)?;
+        let mut check_lsn = self.manifest.durable_commit_lsn;
+        for tx in txs {
+            if tx.commit_lsn <= check_lsn {
+                return Err(format!(
+                    "non-monotonic journal commit batch ({} <= {})",
+                    tx.commit_lsn, check_lsn
+                ));
+            }
+            check_lsn = tx.commit_lsn;
+        }
+
+        if !self.tail.has_uncommitted_chunks() && self.tail.needs_rotation(self.segment_bytes) {
+            self.stage_new_segment(active_relations)?;
         }
 
         let mut buf = Vec::new();
         for tx in txs {
             buf.extend_from_slice(&tx.encode());
         }
+        let first_lsn = txs[0].commit_lsn;
+        let last_lsn = txs.last().expect("checked non-empty").commit_lsn;
+        let tx_added = txs.len() as u64;
 
-        let file = self.current_file.as_mut().expect("segment file must be open");
-        file.write_all(&buf)
-            .map_err(|e| format!("failed to append journal batch: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("failed to fsync journal batch: {e}"))?;
+        let new_written = match &mut self.tail {
+            TailState::ActiveSegment {
+                file, written_size, ..
+            }
+            | TailState::StagingNewSegment {
+                file, written_size, ..
+            } => {
+                file.write_all(&buf)
+                    .map_err(|e| format!("failed to append journal batch: {e}"))?;
+                file.sync_data()
+                    .map_err(|e| format!("failed to fsync journal batch: {e}"))?;
+                *written_size + buf.len() as u64
+            }
+            TailState::Closed => unreachable!("stage_new_segment opens tail when Closed"),
+        };
 
-        self.current_size += buf.len() as u64;
-        self.committed_size = self.current_size;
-        self.in_streamed_tx = false;
-        self.flushed_lsn = txs.last().unwrap().commit_lsn;
-        self.cached_safe_lsn = self.cached_safe_lsn.max(self.flushed_lsn);
-        Ok(self.flushed_lsn)
+        let lock = acquire_journal_lock(&self.dir)?;
+        let mut disk_manifest = self.load_disk_manifest_for_update()?;
+        match std::mem::replace(&mut self.tail, TailState::Closed) {
+            TailState::ActiveSegment {
+                seq, path, file, ..
+            } => {
+                let Some(last_meta) = disk_manifest.segments.last_mut().filter(|m| m.seq == seq) else {
+                    return Err(format!("active tail segment seq={seq} missing from manifest"));
+                };
+                last_meta.last_commit_lsn = last_lsn;
+                last_meta.committed_bytes = new_written;
+                last_meta.tx_count += tx_added;
+                self.tail = TailState::ActiveSegment {
+                    seq,
+                    path,
+                    file,
+                    committed_size: new_written,
+                    written_size: new_written,
+                };
+            }
+            TailState::StagingNewSegment {
+                seq,
+                prev_seq,
+                path,
+                file,
+                ..
+            } => {
+                if let Some(prev_tail) = disk_manifest.segments.last_mut() {
+                    prev_tail.sealed = true;
+                }
+                disk_manifest.segments.push(SegmentMeta {
+                    seq,
+                    prev_seq,
+                    first_commit_lsn: first_lsn,
+                    last_commit_lsn: last_lsn,
+                    committed_bytes: new_written,
+                    tx_count: tx_added,
+                    sealed: false,
+                });
+                disk_manifest.next_seq = seq + 1;
+                self.tail = TailState::ActiveSegment {
+                    seq,
+                    path,
+                    file,
+                    committed_size: new_written,
+                    written_size: new_written,
+                };
+            }
+            TailState::Closed => unreachable!(),
+        }
+        disk_manifest.durable_commit_lsn = last_lsn;
+        disk_manifest.acked_safe_lsn = disk_manifest.acked_safe_lsn.max(last_lsn);
+        write_manifest_locked(&self.dir, &lock, &disk_manifest)?;
+        self.manifest = disk_manifest;
+        Ok(last_lsn)
     }
 
     fn append_tx_chunk(
         &mut self,
-        begin_lsn: Lsn,
+        _begin_lsn: Lsn,
         active_relations: &[Vec<u8>],
         chunk: &JournalTxChunk,
     ) -> Result<(), String> {
-        if !self.in_streamed_tx
-            && (self.current_file.is_none() || self.current_size >= self.segment_bytes)
-        {
-            let seg_lsn = begin_lsn.max(Lsn(self.flushed_lsn.0.saturating_add(1)));
-            self.rotate_segment(seg_lsn, active_relations)?;
+        self.ensure_healthy()?;
+        if !self.tail.has_uncommitted_chunks() && self.tail.needs_rotation(self.segment_bytes) {
+            self.stage_new_segment(active_relations)?;
         }
-
         let encoded = chunk.encode();
-        let file = self.current_file.as_mut().expect("segment file must be open");
-        file.write_all(&encoded)
-            .map_err(|e| format!("failed to append journal tx chunk: {e}"))?;
-        self.current_size += encoded.len() as u64;
-        self.in_streamed_tx = true;
-        Ok(())
+        match &mut self.tail {
+            TailState::ActiveSegment {
+                file, written_size, ..
+            }
+            | TailState::StagingNewSegment {
+                file, written_size, ..
+            } => {
+                file.write_all(&encoded)
+                    .map_err(|e| format!("failed to append journal tx chunk: {e}"))?;
+                *written_size += encoded.len() as u64;
+                Ok(())
+            }
+            TailState::Closed => unreachable!("stage_new_segment opens tail when Closed"),
+        }
     }
 
     fn abort_tx_chunks(&mut self) -> Result<(), String> {
-        if !self.in_streamed_tx {
-            return Ok(());
-        }
-        self.in_streamed_tx = false;
-        if self.committed_size <= self.header_size {
-            self.current_file = None;
-            if let Some(path) = self.current_path.take() {
-                let _ = fs::remove_file(path); // best-effort removal of uncommitted rotated segment
-            }
-            self.header_size = 0;
-            self.current_size = 0;
-            self.committed_size = 0;
-            return Ok(());
-        }
-        if let Some(file) = self.current_file.as_mut() {
-            file.set_len(self.committed_size)
-                .map_err(|e| format!("failed to truncate aborted tx chunks: {e}"))?;
-            file.seek(SeekFrom::Start(self.committed_size))
-                .map_err(|e| format!("failed to seek after aborting tx chunks: {e}"))?;
-        }
-        self.current_size = self.committed_size;
-        Ok(())
+        self.rollback_uncommitted()
     }
 
     fn record_idle_ack(&mut self, safe_lsn: Lsn) -> Result<(), String> {
+        self.ensure_healthy()?;
         if safe_lsn <= self.proven_safe_lsn() {
             return Ok(());
         }
-        write_watermark(
-            &self.dir,
-            JournalWatermark {
-                commit_lsn: self.flushed_lsn,
-                safe_lsn,
-            },
-        )?;
-        self.cached_safe_lsn = safe_lsn;
+        let lock = acquire_journal_lock(&self.dir)?;
+        let mut disk_manifest = self.load_disk_manifest_for_update()?;
+        if safe_lsn > disk_manifest.acked_safe_lsn {
+            disk_manifest.acked_safe_lsn = safe_lsn;
+            write_manifest_locked(&self.dir, &lock, &disk_manifest)?;
+        }
+        self.manifest = disk_manifest;
         Ok(())
     }
 
     fn reconcile_acked_lsn(&mut self, acked_lsn: Lsn) -> Result<bool, String> {
-        if self.corrupt_reason.is_none() && self.proven_safe_lsn() >= acked_lsn {
+        self.rollback_uncommitted()?;
+        if self.corrupt_reason.is_none()
+            && let ManifestRead::Loaded(disk_m) = read_manifest(&self.dir)?
+            && disk_m.epoch == self.manifest.epoch
+            && disk_m.acked_safe_lsn >= acked_lsn
+            && disk_m
+                .segments
+                .iter()
+                .all(|s| segment_path(&self.dir, s.seq).is_file())
+        {
+            self.manifest = disk_m;
             return Ok(false);
         }
         self.corrupt_reason = None;
@@ -392,26 +466,18 @@ impl JournalWriter for SegmentedJournalWriter {
     }
 
     fn reset_to_origin(&mut self, origin_lsn: Lsn) -> Result<(), String> {
-        self.current_file = None;
-        self.current_path = None;
-        self.header_size = 0;
-        self.current_size = 0;
-        self.committed_size = 0;
-        self.in_streamed_tx = false;
+        self.tail = TailState::Closed;
         self.corrupt_reason = None;
-
-        let trim_target = self.flushed_lsn.max(origin_lsn);
-        write_trimmed_lsn(&self.dir, trim_target)?;
-        write_watermark(
-            &self.dir,
-            JournalWatermark {
-                commit_lsn: origin_lsn,
-                safe_lsn: origin_lsn,
-            },
-        )?;
-        remove_segment_files(&list_segments(&self.dir)?)?;
-        self.flushed_lsn = origin_lsn;
-        self.cached_safe_lsn = origin_lsn;
+        let lock = acquire_journal_lock(&self.dir)?;
+        let prev_epoch = match read_manifest(&self.dir)? {
+            ManifestRead::Loaded(m) => m.epoch.max(self.manifest.epoch),
+            _ => self.manifest.epoch,
+        };
+        let next_epoch = prev_epoch.saturating_add(1).max(1);
+        let fresh = JournalManifest::at_origin(next_epoch, origin_lsn);
+        write_manifest_locked(&self.dir, &lock, &fresh)?;
+        sweep_unlisted_files(&self.dir, &[])?;
+        self.manifest = fresh;
         Ok(())
     }
 }

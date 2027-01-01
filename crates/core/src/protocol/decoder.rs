@@ -67,16 +67,6 @@ impl DecoderTx {
         matches!(self, Self::InTx { .. })
     }
 
-    const fn has_streamed_chunks(&self) -> bool {
-        matches!(
-            self,
-            Self::InTx {
-                streamed_chunks: true,
-                ..
-            }
-        )
-    }
-
     fn begin(&mut self, begin_lsn: Lsn) {
         *self = Self::InTx {
             begin_lsn,
@@ -223,13 +213,6 @@ fn flush_pending_batch<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     wal.send_standby_status(new_flushed, false)
 }
 
-fn abort_chunks_if_any<J: JournalWriter>(tx: &DecoderTx, journal: &mut J) -> Result<(), String> {
-    if tx.has_streamed_chunks() {
-        journal.abort_tx_chunks()?;
-    }
-    Ok(())
-}
-
 fn maybe_flush_chunk<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     ctx: &mut XlogCtx<'_, W, J, O>,
 ) -> Result<(), String> {
@@ -261,7 +244,7 @@ fn process_xlog_payload<W: WalClient, J: JournalWriter, O: DecoderObserver>(
         .map_err(|e| format!("decoder pgoutput decode error: {e}"))?;
     match hdr {
         PgOutputHeader::Begin { final_lsn } => {
-            abort_chunks_if_any(ctx.tx, ctx.journal)?;
+            ctx.journal.abort_tx_chunks()?;
             ctx.tx.begin(Lsn(final_lsn));
         }
         PgOutputHeader::Commit { end_lsn } => {
@@ -351,6 +334,86 @@ fn handle_keepalive<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     wal.send_standby_status(ack, false)
 }
 
+fn stream_decoder_loop<W, J, O>(
+    wal: &W,
+    journal: &mut J,
+    observer: &O,
+    limits: ChunkLimits,
+) -> Result<DecoderOutcome, String>
+where
+    W: WalClient,
+    J: JournalWriter,
+    O: DecoderObserver,
+{
+    let mut active_relations: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut tx = DecoderTx::Idle;
+
+    loop {
+        if observer.should_shutdown() {
+            return Ok(DecoderOutcome::Shutdown);
+        }
+        observer.poll_signals();
+
+        let mut pending_batch: Vec<JournalTxRecord> = Vec::new();
+        let mut copy_ended = false;
+
+        // Drain all immediately ready WAL events into a single fsync batch.
+        while let Some(event) = wal.poll_event()? {
+            match event {
+                WalEvent::CopyEnded => {
+                    copy_ended = true;
+                    break;
+                }
+                WalEvent::Keepalive {
+                    wal_end,
+                    reply_requested,
+                } => handle_keepalive(
+                    wal,
+                    journal,
+                    observer,
+                    &tx,
+                    &pending_batch,
+                    wal_end,
+                    reply_requested,
+                )?,
+                WalEvent::XLogData(payload) => {
+                    let mut ctx = XlogCtx {
+                        wal,
+                        journal,
+                        observer,
+                        tx: &mut tx,
+                        active_relations: &mut active_relations,
+                        pending_batch: &mut pending_batch,
+                        limits,
+                    };
+                    if process_xlog_payload(payload, &mut ctx)? {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !pending_batch.is_empty() {
+            flush_pending_batch(
+                wal,
+                journal,
+                observer,
+                &active_relations,
+                &mut pending_batch,
+            )?;
+            continue;
+        }
+
+        if copy_ended {
+            return Ok(DecoderOutcome::Reconnect);
+        }
+
+        if !wal.wait_readable_or_shutdown(observer.wait_timeout_ms()) {
+            return Ok(DecoderOutcome::Shutdown);
+        }
+    }
+}
+
 fn run_decoder_session_with_limits<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
@@ -377,7 +440,7 @@ where
         Some(confirmed_lsn) => {
             if journal.reconcile_acked_lsn(confirmed_lsn)? {
                 observer.warn(&format!(
-                    "dogpaddle[decoder]: local journal continuity could not be proven up to slot '{}' confirmed_flush_lsn={confirmed_lsn}; advanced trimmed_lsn to force lagging view resync",
+                    "dogpaddle[decoder]: local journal continuity could not be proven up to slot '{}' confirmed_flush_lsn={confirmed_lsn}; advanced retention boundary to force lagging view resync",
                     slot_name
                 ));
             }
@@ -393,76 +456,16 @@ where
         journal.flushed_lsn()
     ));
 
-    let mut active_relations: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-    let mut tx = DecoderTx::Idle;
-
-    loop {
-        if observer.should_shutdown() {
-            abort_chunks_if_any(&tx, journal)?;
-            return Ok(DecoderOutcome::Shutdown);
-        }
-        observer.poll_signals();
-
-        let mut pending_batch: Vec<JournalTxRecord> = Vec::new();
-        let mut copy_ended = false;
-
-        // Drain all immediately ready WAL events into a single fsync batch.
-        while let Some(event) = wal.poll_event()? {
-            match event {
-                WalEvent::CopyEnded => {
-                    copy_ended = true;
-                    break;
-                }
-                WalEvent::Keepalive {
-                    wal_end,
-                    reply_requested,
-                } => handle_keepalive(
-                    &wal,
-                    journal,
-                    observer,
-                    &tx,
-                    &pending_batch,
-                    wal_end,
-                    reply_requested,
-                )?,
-                WalEvent::XLogData(payload) => {
-                    let mut ctx = XlogCtx {
-                        wal: &wal,
-                        journal,
-                        observer,
-                        tx: &mut tx,
-                        active_relations: &mut active_relations,
-                        pending_batch: &mut pending_batch,
-                        limits,
-                    };
-                    if process_xlog_payload(payload, &mut ctx)? {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !pending_batch.is_empty() {
-            flush_pending_batch(
-                &wal,
-                journal,
-                observer,
-                &active_relations,
-                &mut pending_batch,
-            )?;
-            continue;
-        }
-
-        if copy_ended {
-            abort_chunks_if_any(&tx, journal)?;
-            return Ok(DecoderOutcome::Reconnect);
-        }
-
-        if !wal.wait_readable_or_shutdown(observer.wait_timeout_ms()) {
-            abort_chunks_if_any(&tx, journal)?;
-            return Ok(DecoderOutcome::Shutdown);
+    let res = stream_decoder_loop(&wal, journal, observer, limits);
+    if let Err(abort_err) = journal.abort_tx_chunks() {
+        observer.warn(&format!(
+            "dogpaddle[decoder]: failed to roll back uncommitted tx chunks on session exit: {abort_err}"
+        ));
+        if res.is_ok() {
+            return Err(abort_err);
         }
     }
+    res
 }
 
 #[cfg(test)]
@@ -474,13 +477,17 @@ mod tests {
     use crate::ports::SlotSnapshot;
 
     struct FakeWal {
-        events: RefCell<VecDeque<WalEvent>>,
+        events: RefCell<VecDeque<Result<WalEvent, String>>>,
         acks: std::rc::Rc<RefCell<Vec<Lsn>>>,
         created: RefCell<Vec<String>>,
     }
 
     impl FakeWal {
         fn new(events: Vec<WalEvent>) -> Self {
+            Self::from_results(events.into_iter().map(Ok).collect())
+        }
+
+        fn from_results(events: Vec<Result<WalEvent, String>>) -> Self {
             Self {
                 events: RefCell::new(events.into()),
                 acks: std::rc::Rc::new(RefCell::new(Vec::new())),
@@ -505,7 +512,7 @@ mod tests {
             Ok(())
         }
         fn poll_event(&self) -> Result<Option<WalEvent>, String> {
-            Ok(self.events.borrow_mut().pop_front())
+            self.events.borrow_mut().pop_front().transpose()
         }
         fn send_standby_status(&self, flushed: Lsn, _req: bool) -> Result<(), String> {
             self.acks.borrow_mut().push(flushed);
@@ -516,11 +523,16 @@ mod tests {
         }
     }
 
-    struct FakeWalFactory(RefCell<Option<FakeWal>>);
+    struct FakeWalFactory(RefCell<VecDeque<FakeWal>>);
+    impl FakeWalFactory {
+        fn single(wal: FakeWal) -> Self {
+            Self(RefCell::new(VecDeque::from([wal])))
+        }
+    }
     impl WalClientFactory for FakeWalFactory {
         type Client = FakeWal;
         fn connect(&self) -> Result<FakeWal, String> {
-            Ok(self.0.borrow_mut().take().unwrap())
+            Ok(self.0.borrow_mut().pop_front().unwrap())
         }
     }
 
@@ -529,6 +541,7 @@ mod tests {
         flushed: Lsn,
         batches: Vec<(Vec<Vec<u8>>, Vec<JournalTxRecord>)>,
         chunks: Vec<(Lsn, JournalTxChunk)>,
+        staged_chunks: usize,
         aborts: usize,
     }
 
@@ -544,6 +557,7 @@ mod tests {
             if let Some(last) = txs.last() {
                 self.flushed = last.commit_lsn;
             }
+            self.staged_chunks = 0;
             self.batches.push((active_relations.to_vec(), txs.to_vec()));
             Ok(self.flushed)
         }
@@ -553,11 +567,15 @@ mod tests {
             _active_relations: &[Vec<u8>],
             chunk: &JournalTxChunk,
         ) -> Result<(), String> {
+            self.staged_chunks += 1;
             self.chunks.push((begin_lsn, chunk.clone()));
             Ok(())
         }
         fn abort_tx_chunks(&mut self) -> Result<(), String> {
-            self.aborts += 1;
+            if self.staged_chunks > 0 {
+                self.staged_chunks = 0;
+                self.aborts += 1;
+            }
             Ok(())
         }
     }
@@ -607,19 +625,16 @@ mod tests {
     #[test]
     fn decoder_dedups_already_flushed_and_batches_new_commits() {
         let wal = FakeWal::new(vec![
-            // Already flushed tx (LSN 100 <= 100): must be deduplicated
             WalEvent::XLogData(begin_bytes(100)),
             WalEvent::XLogData(insert_bytes(16384)),
             WalEvent::XLogData(commit_bytes(100)),
-            // New tx 1 (LSN 200)
             WalEvent::XLogData(begin_bytes(200)),
             WalEvent::XLogData(insert_bytes(16384)),
             WalEvent::XLogData(commit_bytes(200)),
-            // New tx 2 (LSN 300, barrier / empty)
             WalEvent::XLogData(begin_bytes(300)),
             WalEvent::XLogData(commit_bytes(300)),
         ]);
-        let factory = FakeWalFactory(RefCell::new(Some(wal)));
+        let factory = FakeWalFactory::single(wal);
         let mut journal = FakeJournal {
             flushed: Lsn(100),
             ..FakeJournal::default()
@@ -644,11 +659,9 @@ mod tests {
     #[test]
     fn decoder_streams_large_tx_chunks_and_aborts_orphans_on_copy_ended() {
         let wal = FakeWal::new(vec![
-            // Prior small tx committed before streamed chunks
             WalEvent::XLogData(begin_bytes(150)),
             WalEvent::XLogData(insert_bytes(10)),
             WalEvent::XLogData(commit_bytes(150)),
-            // Large tx (5 inserts with max_msgs=2 -> 2 chunks + 1 tail commit)
             WalEvent::XLogData(begin_bytes(200)),
             WalEvent::XLogData(insert_bytes(20)),
             WalEvent::XLogData(insert_bytes(20)),
@@ -656,13 +669,12 @@ mod tests {
             WalEvent::XLogData(insert_bytes(20)),
             WalEvent::XLogData(insert_bytes(21)),
             WalEvent::XLogData(commit_bytes(250)),
-            // Interrupted large tx -> must abort orphan chunks without advancing flushed_lsn
             WalEvent::XLogData(begin_bytes(300)),
             WalEvent::XLogData(insert_bytes(30)),
             WalEvent::XLogData(insert_bytes(30)),
             WalEvent::CopyEnded,
         ]);
-        let factory = FakeWalFactory(RefCell::new(Some(wal)));
+        let factory = FakeWalFactory::single(wal);
         let mut journal = FakeJournal::default();
         let obs = FakeObs {
             slot_confirmed: Cell::new(Some(Lsn::ZERO)),
@@ -681,19 +693,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, DecoderOutcome::Reconnect);
-        // Committed LSN stopped at 250; interrupted tx at 300 must not advance flushed_lsn.
         assert_eq!(journal.flushed, Lsn(250));
-        // 3 chunks emitted total: 2 for tx 200->250, 1 orphan for interrupted tx 300.
         assert_eq!(journal.chunks.len(), 3);
         assert_eq!(journal.chunks[0].0, Lsn(200));
         assert_eq!(journal.chunks[1].0, Lsn(200));
         assert_eq!(journal.chunks[2].0, Lsn(300));
-        // First batch flushed tx 150 BEFORE tx 200 chunks; second batch committed tx 250 tail.
         assert_eq!(journal.batches.len(), 2);
         assert_eq!(journal.batches[0].1[0].commit_lsn, Lsn(150));
         assert_eq!(journal.batches[1].1[0].commit_lsn, Lsn(250));
         assert_eq!(journal.batches[1].1[0].payloads.len(), 1);
         assert_eq!(journal.aborts, 1);
+    }
+
+    #[test]
+    fn decoder_reconnect_after_mid_tx_transport_error_never_duplicates_chunks() {
+        use crate::journal::{SegmentedJournalReader, SegmentedJournalWriter};
+        use crate::ports::{JournalRead, JournalReader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dogpaddle-decoder-midtx-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut journal, _) = SegmentedJournalWriter::open(dir.clone(), 4096).unwrap();
+
+        // Session 1: commits LSN 100, then flushes 1 chunk of tx 200 before hitting a transport error!
+        let wal1 = FakeWal::from_results(vec![
+            Ok(WalEvent::XLogData(begin_bytes(100))),
+            Ok(WalEvent::XLogData(insert_bytes(10))),
+            Ok(WalEvent::XLogData(commit_bytes(100))),
+            Ok(WalEvent::XLogData(begin_bytes(200))),
+            Ok(WalEvent::XLogData(insert_bytes(20))),
+            Ok(WalEvent::XLogData(insert_bytes(21))),
+            Err("simulated libpq socket disconnect mid-transaction".to_string()),
+        ]);
+        // Session 2: reconnects on the SAME journal instance; PG re-streams tx 200 from the beginning.
+        let wal2 = FakeWal::new(vec![
+            WalEvent::XLogData(begin_bytes(200)),
+            WalEvent::XLogData(insert_bytes(20)),
+            WalEvent::XLogData(insert_bytes(21)),
+            WalEvent::XLogData(insert_bytes(22)),
+            WalEvent::XLogData(commit_bytes(200)),
+        ]);
+        let factory = FakeWalFactory(RefCell::new(VecDeque::from([wal1, wal2])));
+        let obs = FakeObs {
+            slot_confirmed: Cell::new(Some(Lsn::ZERO)),
+        };
+        let limits = ChunkLimits {
+            max_bytes: usize::MAX,
+            max_msgs: 2,
+        };
+
+        let err = run_decoder_session_with_limits(
+            &factory,
+            &mut journal,
+            &obs,
+            "dogpaddle_slot_shared",
+            limits,
+        );
+        assert!(err.is_err());
+        assert_eq!(journal.flushed_lsn(), Lsn(100));
+
+        obs.slot_confirmed.set(Some(Lsn(100)));
+        let out = run_decoder_session_with_limits(
+            &factory,
+            &mut journal,
+            &obs,
+            "dogpaddle_slot_shared",
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out, DecoderOutcome::Shutdown);
+        assert_eq!(journal.flushed_lsn(), Lsn(200));
+
+        // Verify reader observes tx 100 (1 payload) and tx 200 (exactly 3 payloads, zero duplicate chunk!).
+        let mut reader = SegmentedJournalReader::new(dir.clone());
+        match reader.read_after(Lsn::ZERO, 16).unwrap() {
+            JournalRead::Batch { txs, .. } => {
+                assert_eq!(txs.len(), 1);
+                assert_eq!(txs[0].commit_lsn, Lsn(100));
+                assert_eq!(txs[0].payloads.len(), 1);
+            }
+            other => panic!("expected tx 100 batch, got {other:?}"),
+        }
+        let mut tx200_payloads = Vec::new();
+        match reader.read_after(Lsn(100), 16).unwrap() {
+            JournalRead::TxChunk {
+                commit_lsn, chunk, ..
+            } => {
+                assert_eq!(commit_lsn, Lsn(200));
+                tx200_payloads.extend(chunk.payloads);
+            }
+            other => panic!("expected tx 200 chunk, got {other:?}"),
+        }
+        match reader.read_after(Lsn(100), 16).unwrap() {
+            JournalRead::Batch { txs, .. } => {
+                assert_eq!(txs.len(), 1);
+                assert_eq!(txs[0].commit_lsn, Lsn(200));
+                tx200_payloads.extend(txs[0].payloads.clone());
+            }
+            other => panic!("expected tx 200 tail commit, got {other:?}"),
+        }
+        assert_eq!(
+            tx200_payloads,
+            vec![insert_bytes(20), insert_bytes(21), insert_bytes(22)],
+            "mid-tx transport error reconnect must not duplicate uncommitted chunks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -709,7 +815,7 @@ mod tests {
             WalEvent::XLogData(commit_bytes(500)),
         ]);
         let acks = std::rc::Rc::clone(&wal.acks);
-        let factory = FakeWalFactory(RefCell::new(Some(wal)));
+        let factory = FakeWalFactory::single(wal);
         let mut journal = FakeJournal {
             flushed: Lsn(100),
             ..FakeJournal::default()

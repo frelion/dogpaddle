@@ -32,9 +32,11 @@ impl FsJournalWriter {
             );
         }
         if let Some(reason) = &report.corrupt_reason {
-            pgrx::warning!("dogpaddle[journal]: detected segment corruption during open: {reason}");
+            pgrx::warning!("dogpaddle[journal]: detected journal corruption during open: {reason}");
+            shmem::reset_journal_flushed_lsn();
+        } else {
+            shmem::set_journal_flushed_lsn(inner.flushed_lsn().0);
         }
-        shmem::set_journal_flushed_lsn(inner.flushed_lsn().0);
         Ok(Self { inner })
     }
 
@@ -77,9 +79,7 @@ impl JournalWriter for FsJournalWriter {
 
     fn reconcile_acked_lsn(&mut self, acked_lsn: Lsn) -> Result<bool, String> {
         let reset = self.inner.reconcile_acked_lsn(acked_lsn)?;
-        if reset {
-            shmem::set_journal_flushed_lsn(self.inner.flushed_lsn().0);
-        }
+        shmem::set_journal_flushed_lsn(self.inner.flushed_lsn().0);
         Ok(reset)
     }
 
@@ -90,17 +90,15 @@ impl JournalWriter for FsJournalWriter {
     }
 }
 
-/// PG-aware journal reader adding zero-syscall shared-memory fast-path and BGW latch waits.
+/// PG-aware journal reader delegating reads to [`SegmentedJournalReader`] and sleeps to BGW latches.
 pub struct FsJournalReader {
-    dir: PathBuf,
     inner: SegmentedJournalReader,
 }
 
 impl FsJournalReader {
     pub fn new(dir: PathBuf) -> Self {
         Self {
-            inner: SegmentedJournalReader::new(dir.clone()),
-            dir,
+            inner: SegmentedJournalReader::new(dir),
         }
     }
 }
@@ -115,17 +113,6 @@ fn wait_for_journal_or_shutdown(known_lsn: Lsn, timeout_ms: i64) -> bool {
 
 impl JournalReader for FsJournalReader {
     fn read_after(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String> {
-        let trimmed = dogpaddle_core::journal::read_trimmed_lsn(&self.dir);
-        if trimmed > after_lsn {
-            self.inner.reset_cursor();
-            return Ok(JournalRead::Trimmed {
-                earliest_lsn: trimmed,
-            });
-        }
-        let flushed = Lsn(shmem::journal_flushed_lsn());
-        if flushed > Lsn::ZERO && flushed <= after_lsn {
-            return Ok(JournalRead::Empty);
-        }
         self.inner.read_after_disk(after_lsn, max_txs)
     }
 
@@ -209,7 +196,10 @@ mod tests {
         assert!(shmem::journal_flushed_lsn() >= 500);
 
         let mut reader = FsJournalReader::new(dir.clone());
-        assert_eq!(reader.read_after(Lsn(500), 8).expect("fast empty"), JournalRead::Empty);
+        assert_eq!(
+            reader.read_after(Lsn(500), 8).expect("fast empty"),
+            JournalRead::Empty
+        );
         match reader.read_after(Lsn(100), 8).expect("read batch") {
             JournalRead::Batch { txs, .. } => assert_eq!(txs.len(), 1),
             other => panic!("expected batch, got {other:?}"),
@@ -221,4 +211,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort test dir cleanup
     }
 }
-

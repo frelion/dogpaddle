@@ -1,4 +1,4 @@
-//! Pure-Rust cursor-based segmented journal reader enforcing strict LSN continuity.
+//! Pure-Rust manifest-driven segmented journal reader enforcing gap-free LSN continuity.
 
 use std::fs::File;
 use std::io::{ErrorKind, Seek, SeekFrom};
@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use crate::ports::{JournalRead, JournalReader};
 use crate::types::Lsn;
-use crate::wire::{JournalFrame, JournalTxChunk, JournalTxRecord};
+use crate::wire::{JournalFrame, JournalTxChunk, JournalTxRecord, SegmentMeta};
 
 use super::{
-    FrameRead, HeaderRead, list_segments, read_next_frame, read_segment_header, read_trimmed_lsn,
+    BoundedFrameRead, ManifestRead, VerifiedHeader, read_manifest, read_next_frame_bounded,
+    read_verified_header, segment_path,
 };
 
 /// Default per-`read_after` payload budget (8 MiB).
@@ -17,35 +18,32 @@ pub const DEFAULT_READER_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 enum PeekCommit {
     Committed(Lsn),
-    InFlight,
     Corrupt(String),
 }
 
 /// Verify CRC32 of all chunks and the terminating `DPJF` commit frame starting
-/// at `tx_start`, returning its `commit_lsn` and rewinding `file` to `tx_start`.
+/// at `tx_start` within `[tx_start..committed_bytes)`, rewinding `file` to `tx_start`.
 fn peek_committed_tx_lsn(
     file: &mut File,
     tx_start: u64,
-    is_final_seg: bool,
+    committed_bytes: u64,
     scratch: &mut Vec<u8>,
 ) -> Result<PeekCommit, String> {
     file.seek(SeekFrom::Start(tx_start))
         .map_err(|e| format!("failed to seek journal segment: {e}"))?;
+    let mut pos = tx_start;
     let outcome = loop {
-        match read_next_frame(file, scratch)? {
-            FrameRead::Frame(JournalFrame::Chunk(_), _) => continue,
-            FrameRead::Frame(JournalFrame::Commit(rec), _) => {
+        match read_next_frame_bounded(file, pos, committed_bytes, scratch)? {
+            BoundedFrameRead::Frame(JournalFrame::Chunk(_), consumed) => pos += consumed,
+            BoundedFrameRead::Frame(JournalFrame::Commit(rec), _) => {
                 break PeekCommit::Committed(rec.commit_lsn);
             }
-            FrameRead::CleanEof { .. } => {
-                if is_final_seg {
-                    break PeekCommit::InFlight;
-                }
+            BoundedFrameRead::CommittedEof => {
                 break PeekCommit::Corrupt(
-                    "uncommitted chunked transaction in closed journal segment".to_string(),
+                    "uncommitted chunked transaction inside manifest committed_bytes".to_string(),
                 );
             }
-            FrameRead::Corrupt(err) => break PeekCommit::Corrupt(err),
+            BoundedFrameRead::Corrupt(err) => break PeekCommit::Corrupt(err),
         }
     };
     file.seek(SeekFrom::Start(tx_start))
@@ -60,13 +58,16 @@ fn push_relation_payloads(payloads: Vec<Vec<u8>>, relations: &mut Vec<Vec<u8>>) 
 fn skip_chunks_through_commit(
     file: &mut File,
     start_pos: u64,
+    committed_bytes: u64,
     scratch: &mut Vec<u8>,
     relations: &mut Vec<Vec<u8>>,
 ) -> Result<Option<u64>, String> {
     file.seek(SeekFrom::Start(start_pos))
         .map_err(|e| format!("failed to seek journal segment: {e}"))?;
     let mut pos = start_pos;
-    while let FrameRead::Frame(frame, consumed) = read_next_frame(file, scratch)? {
+    while let BoundedFrameRead::Frame(frame, consumed) =
+        read_next_frame_bounded(file, pos, committed_bytes, scratch)?
+    {
         pos += consumed;
         match frame {
             JournalFrame::Chunk(chunk) => push_relation_payloads(chunk.payloads, relations),
@@ -80,18 +81,13 @@ fn skip_chunks_through_commit(
 }
 
 enum SegmentStop {
-    /// Reached clean EOF of this segment; caller may proceed to the next segment.
     EndOfSegment { offset: u64 },
-    /// Stopped mid-segment (hit `max_txs`, `byte_budget`, chunk boundary, or in-flight tail);
-    /// caller MUST NOT advance to subsequent segments in this `read_after` call.
     PausedAt { offset: u64 },
-    /// First chunk of a verified committed large transaction (`txs` is empty).
     FirstChunk {
         offset: u64,
         commit_lsn: Lsn,
         chunk: JournalTxChunk,
     },
-    /// Detected framing or CRC32 corruption on disk.
     Corrupt { reason: String },
 }
 
@@ -105,7 +101,7 @@ fn handle_chunk_frame(
     file: &mut File,
     frame_start: u64,
     pos: u64,
-    is_final_seg: bool,
+    committed_bytes: u64,
     after_lsn: Lsn,
     chunk: JournalTxChunk,
     has_prior_txs: bool,
@@ -115,11 +111,12 @@ fn handle_chunk_frame(
     if has_prior_txs {
         return Ok(ChunkAction::Stop(SegmentStop::PausedAt { offset: frame_start }));
     }
-    match peek_committed_tx_lsn(file, frame_start, is_final_seg, scratch)? {
-        PeekCommit::InFlight => Ok(ChunkAction::Stop(SegmentStop::PausedAt { offset: frame_start })),
+    match peek_committed_tx_lsn(file, frame_start, committed_bytes, scratch)? {
         PeekCommit::Corrupt(reason) => Ok(ChunkAction::Stop(SegmentStop::Corrupt { reason })),
         PeekCommit::Committed(commit_lsn) if commit_lsn <= after_lsn => {
-            let Some(after_commit) = skip_chunks_through_commit(file, frame_start, scratch, relations)? else {
+            let Some(after_commit) =
+                skip_chunks_through_commit(file, frame_start, committed_bytes, scratch, relations)?
+            else {
                 return Ok(ChunkAction::Stop(SegmentStop::Corrupt {
                     reason: "committed chunked tx vanished during skip".to_string(),
                 }));
@@ -129,16 +126,20 @@ fn handle_chunk_frame(
         PeekCommit::Committed(commit_lsn) => {
             file.seek(SeekFrom::Start(pos))
                 .map_err(|e| format!("failed to seek past first chunk: {e}"))?;
-            Ok(ChunkAction::Stop(SegmentStop::FirstChunk { offset: pos, commit_lsn, chunk }))
+            Ok(ChunkAction::Stop(SegmentStop::FirstChunk {
+                offset: pos,
+                commit_lsn,
+                chunk,
+            }))
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_frames_from_file(
+fn read_frames_bounded(
     file: &mut File,
     start_offset: u64,
-    is_final_seg: bool,
+    meta: &SegmentMeta,
     after_lsn: Lsn,
     max_txs: usize,
     byte_budget: usize,
@@ -152,24 +153,32 @@ fn read_frames_from_file(
 
     let mut pos = start_offset;
     let mut committed_offset = start_offset;
+    let mut prev_lsn = Lsn::ZERO;
 
     while txs.len() < max_txs && *batch_bytes < byte_budget {
         let frame_start = pos;
-        let (frame, consumed) = match read_next_frame(file, scratch)? {
-            FrameRead::CleanEof { partial_bytes } if !is_final_seg && partial_bytes > 0 => {
-                return Ok(SegmentStop::Corrupt {
-                    reason: format!("truncated trailing frame ({partial_bytes} bytes) in closed segment"),
+        let (frame, consumed) = match read_next_frame_bounded(file, pos, meta.committed_bytes, scratch)? {
+            BoundedFrameRead::CommittedEof => {
+                return Ok(SegmentStop::EndOfSegment {
+                    offset: committed_offset,
                 });
             }
-            FrameRead::CleanEof { .. } => return Ok(SegmentStop::EndOfSegment { offset: committed_offset }),
-            FrameRead::Corrupt(reason) => return Ok(SegmentStop::Corrupt { reason }),
-            FrameRead::Frame(f, c) => (f, c),
+            BoundedFrameRead::Corrupt(reason) => return Ok(SegmentStop::Corrupt { reason }),
+            BoundedFrameRead::Frame(f, c) => (f, c),
         };
         pos += consumed;
         match frame {
             JournalFrame::Chunk(chunk) => {
                 match handle_chunk_frame(
-                    file, frame_start, pos, is_final_seg, after_lsn, chunk, !txs.is_empty(), scratch, relations,
+                    file,
+                    frame_start,
+                    pos,
+                    meta.committed_bytes,
+                    after_lsn,
+                    chunk,
+                    !txs.is_empty(),
+                    scratch,
+                    relations,
                 )? {
                     ChunkAction::Stop(stop) => return Ok(stop),
                     ChunkAction::SkippedTo(after_commit) => {
@@ -179,6 +188,18 @@ fn read_frames_from_file(
                 }
             }
             JournalFrame::Commit(rec) => {
+                if rec.commit_lsn <= prev_lsn
+                    || rec.commit_lsn < meta.first_commit_lsn
+                    || rec.commit_lsn > meta.last_commit_lsn
+                {
+                    return Ok(SegmentStop::Corrupt {
+                        reason: format!(
+                            "commit_lsn {} violates segment seq={} bounds ({}..={})",
+                            rec.commit_lsn, meta.seq, meta.first_commit_lsn, meta.last_commit_lsn
+                        ),
+                    });
+                }
+                prev_lsn = rec.commit_lsn;
                 committed_offset = pos;
                 if rec.commit_lsn <= after_lsn {
                     push_relation_payloads(rec.payloads, relations);
@@ -187,17 +208,22 @@ fn read_frames_from_file(
                 *batch_bytes += consumed as usize;
                 txs.push(rec);
                 if txs.len() >= max_txs || *batch_bytes >= byte_budget {
-                    return Ok(SegmentStop::PausedAt { offset: committed_offset });
+                    return Ok(SegmentStop::PausedAt {
+                        offset: committed_offset,
+                    });
                 }
             }
         }
     }
 
-    Ok(SegmentStop::PausedAt { offset: committed_offset })
+    Ok(SegmentStop::PausedAt {
+        offset: committed_offset,
+    })
 }
 
 struct ActiveSegment {
-    first_lsn: Lsn,
+    epoch: u64,
+    seq: u64,
     file: File,
     offset: u64,
 }
@@ -210,6 +236,11 @@ pub struct SegmentedJournalReader {
     active_chunk_tx: Option<Lsn>,
     last_returned_lsn: Lsn,
     read_buf: Vec<u8>,
+}
+
+enum OpenedSeg {
+    Ready(File, u64),
+    Early(JournalRead),
 }
 
 impl SegmentedJournalReader {
@@ -233,165 +264,176 @@ impl SegmentedJournalReader {
         self.active_chunk_tx = None;
     }
 
-    fn read_next_chunk_frame(&mut self, commit_lsn: Lsn) -> Result<Option<JournalRead>, String> {
+    fn read_next_chunk_frame(
+        &mut self,
+        commit_lsn: Lsn,
+        committed_bytes: u64,
+    ) -> Result<JournalRead, String> {
         let Some(mut seg) = self.active_seg.take() else {
             self.active_chunk_tx = None;
-            return Ok(None);
+            return Ok(JournalRead::Corrupt {
+                reason: "chunked tx cursor lost active segment".to_string(),
+            });
         };
         seg.file
             .seek(SeekFrom::Start(seg.offset))
             .map_err(|e| format!("failed to seek active chunk segment: {e}"))?;
-        match read_next_frame(&mut seg.file, &mut self.read_buf)? {
-            FrameRead::CleanEof { .. } => {
+        match read_next_frame_bounded(&mut seg.file, seg.offset, committed_bytes, &mut self.read_buf)? {
+            BoundedFrameRead::CommittedEof => {
                 self.reset_cursor();
-                Ok(Some(JournalRead::Corrupt {
+                Ok(JournalRead::Corrupt {
                     reason: format!(
                         "unexpected EOF mid-chunked transaction (commit_lsn={commit_lsn})"
                     ),
-                }))
+                })
             }
-            FrameRead::Corrupt(reason) => {
+            BoundedFrameRead::Corrupt(reason) => {
                 self.reset_cursor();
-                Ok(Some(JournalRead::Corrupt { reason }))
+                Ok(JournalRead::Corrupt { reason })
             }
-            FrameRead::Frame(frame, consumed) => {
+            BoundedFrameRead::Frame(JournalFrame::Chunk(chunk), consumed) => {
                 seg.offset += consumed;
                 self.active_seg = Some(seg);
-                match frame {
-                    JournalFrame::Chunk(chunk) => Ok(Some(JournalRead::TxChunk {
-                        relations: Vec::new(),
-                        commit_lsn,
-                        chunk,
-                    })),
-                    JournalFrame::Commit(rec) => {
-                        self.active_chunk_tx = None;
-                        self.last_returned_lsn = rec.commit_lsn;
-                        Ok(Some(JournalRead::Batch {
-                            relations: Vec::new(),
-                            txs: vec![rec],
-                        }))
-                    }
+                Ok(JournalRead::TxChunk {
+                    relations: Vec::new(),
+                    commit_lsn,
+                    chunk,
+                })
+            }
+            BoundedFrameRead::Frame(JournalFrame::Commit(rec), consumed) => {
+                if rec.commit_lsn != commit_lsn {
+                    self.reset_cursor();
+                    return Ok(JournalRead::Corrupt {
+                        reason: format!(
+                            "chunked tx commit_lsn mismatch ({} != {commit_lsn})",
+                            rec.commit_lsn
+                        ),
+                    });
                 }
+                seg.offset += consumed;
+                self.active_seg = Some(seg);
+                self.active_chunk_tx = None;
+                self.last_returned_lsn = rec.commit_lsn;
+                Ok(JournalRead::Batch {
+                    relations: Vec::new(),
+                    txs: vec![rec],
+                })
             }
         }
     }
 
-    fn read_active_tail(
+    fn open_verified_segment(
         &mut self,
+        epoch: u64,
+        meta: &SegmentMeta,
         after_lsn: Lsn,
-        max_txs: usize,
-    ) -> Result<Option<JournalRead>, String> {
-        if self.last_returned_lsn != after_lsn {
-            self.active_chunk_tx = None;
-            return Ok(None);
-        }
-        if let Some(commit_lsn) = self.active_chunk_tx {
-            return self.read_next_chunk_frame(commit_lsn);
-        }
-        let Some(mut seg) = self.active_seg.take() else {
-            return Ok(None);
-        };
-        let segs = list_segments(&self.dir)?;
-        let has_newer = segs.iter().any(|s| s.first_lsn > seg.first_lsn);
-        let mut relations = Vec::new();
-        let mut txs = Vec::new();
-        let mut batch_bytes = 0usize;
-        match read_frames_from_file(
-            &mut seg.file, seg.offset, !has_newer, after_lsn, max_txs,
-            self.byte_budget, &mut batch_bytes, &mut self.read_buf, &mut relations, &mut txs,
-        )? {
-            SegmentStop::Corrupt { reason } => {
+        relations: &mut Vec<Vec<u8>>,
+    ) -> Result<OpenedSeg, String> {
+        let path = segment_path(&self.dir, meta.seq);
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.reset_cursor();
-                return Ok(Some(JournalRead::Corrupt { reason }));
-            }
-            SegmentStop::FirstChunk { offset, commit_lsn, chunk } => {
-                seg.offset = offset;
-                self.active_seg = Some(seg);
-                self.active_chunk_tx = Some(commit_lsn);
-                return Ok(Some(JournalRead::TxChunk { relations, commit_lsn, chunk }));
-            }
-            SegmentStop::PausedAt { offset } => {
-                seg.offset = offset;
-                self.active_seg = Some(seg);
-                if let Some(last) = txs.last() {
-                    self.last_returned_lsn = last.commit_lsn;
-                    return Ok(Some(JournalRead::Batch { relations, txs }));
+                if let ManifestRead::Loaded(m2) = read_manifest(&self.dir)?
+                    && after_lsn < m2.retained_after_lsn
+                {
+                    return Ok(OpenedSeg::Early(JournalRead::Trimmed {
+                        earliest_lsn: m2.retained_after_lsn,
+                    }));
                 }
-                return Ok(Some(JournalRead::Empty));
+                return Ok(OpenedSeg::Early(JournalRead::Corrupt {
+                    reason: format!(
+                        "missing journal segment seq={} ('{}') referenced by journal_manifest",
+                        meta.seq,
+                        path.display()
+                    ),
+                }));
             }
-            SegmentStop::EndOfSegment { offset } => seg.offset = offset,
+            Err(e) => return Err(format!("failed to open '{}': {e}", path.display())),
+        };
+        match read_verified_header(&mut file, epoch, meta, &mut self.read_buf)? {
+            VerifiedHeader::Ok(hdr, hdr_end) => {
+                relations.extend(hdr.relations);
+                Ok(OpenedSeg::Ready(file, hdr_end))
+            }
+            VerifiedHeader::Corrupt(reason) => {
+                self.reset_cursor();
+                Ok(OpenedSeg::Early(JournalRead::Corrupt { reason }))
+            }
         }
-        if let Some(last) = txs.last() {
-            self.last_returned_lsn = last.commit_lsn;
-            self.active_seg = Some(seg);
-            return Ok(Some(JournalRead::Batch { relations, txs }));
-        }
-        let segs_after = list_segments(&self.dir)?;
-        if !segs_after.iter().any(|s| s.first_lsn > seg.first_lsn) {
-            self.active_seg = Some(seg);
-            return Ok(Some(JournalRead::Empty));
-        }
-        Ok(None)
     }
 
     /// Read committed frames strictly after `after_lsn` up to `max_txs` and `self.byte_budget`.
     pub fn read_after_disk(&mut self, after_lsn: Lsn, max_txs: usize) -> Result<JournalRead, String> {
-        let trimmed = read_trimmed_lsn(&self.dir);
-        if trimmed > after_lsn {
+        let manifest = match read_manifest(&self.dir)? {
+            ManifestRead::Loaded(m) => m,
+            ManifestRead::Missing => {
+                self.reset_cursor();
+                return Ok(JournalRead::Corrupt {
+                    reason: "journal_manifest missing".to_string(),
+                });
+            }
+            ManifestRead::Corrupt(reason) => {
+                self.reset_cursor();
+                return Ok(JournalRead::Corrupt { reason });
+            }
+        };
+        if after_lsn < manifest.retained_after_lsn {
             self.reset_cursor();
-            return Ok(JournalRead::Trimmed { earliest_lsn: trimmed });
+            return Ok(JournalRead::Trimmed {
+                earliest_lsn: manifest.retained_after_lsn,
+            });
         }
         if max_txs == 0 {
             return Ok(JournalRead::Empty);
         }
-        if let Some(res) = self.read_active_tail(after_lsn, max_txs)? {
-            return Ok(res);
-        }
-        let segs = list_segments(&self.dir)?;
-        if segs.is_empty() {
+
+        if self.last_returned_lsn != after_lsn {
             self.reset_cursor();
+        }
+        let cached_pos = self.active_seg.as_ref().and_then(|seg| {
+            (seg.epoch == manifest.epoch)
+                .then(|| manifest.segments.iter().position(|m| m.seq == seg.seq))
+                .flatten()
+        });
+        if cached_pos.is_none() {
+            self.reset_cursor();
+        }
+
+        if let (Some(commit_lsn), Some(idx)) = (self.active_chunk_tx, cached_pos) {
+            return self.read_next_chunk_frame(commit_lsn, manifest.segments[idx].committed_bytes);
+        }
+        if after_lsn >= manifest.durable_commit_lsn {
+            self.last_returned_lsn = after_lsn;
             return Ok(JournalRead::Empty);
         }
-        let trimmed = read_trimmed_lsn(&self.dir);
-        if trimmed > after_lsn {
-            self.reset_cursor();
-            return Ok(JournalRead::Trimmed { earliest_lsn: trimmed });
-        }
-        let start_idx = segs.partition_point(|s| s.first_lsn <= after_lsn).saturating_sub(1);
+
+        let mut resumed = cached_pos.and_then(|idx| {
+            self.active_seg
+                .take()
+                .map(|seg| (idx, seg.file, seg.offset))
+        });
+        let start_idx = resumed
+            .as_ref()
+            .map_or_else(|| manifest.segments.partition_point(|m| m.last_commit_lsn <= after_lsn), |(idx, _, _)| *idx);
+
         let mut relations = Vec::new();
         let mut txs = Vec::new();
         let mut batch_bytes = 0usize;
         let mut next_active: Option<ActiveSegment> = None;
 
-        for (rel_idx, seg) in segs[start_idx..].iter().enumerate() {
-            let is_final_seg = start_idx + rel_idx + 1 == segs.len();
-            let mut file = match File::open(&seg.path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.reset_cursor();
-                    let t = read_trimmed_lsn(&self.dir).max(seg.first_lsn);
-                    return Ok(JournalRead::Trimmed { earliest_lsn: t });
-                }
-                Err(e) => return Err(format!("failed to open '{}': {e}", seg.path.display())),
+        for (rel_idx, meta) in manifest.segments[start_idx..].iter().enumerate() {
+            let cur_idx = start_idx + rel_idx;
+            let (mut file, start_offset) = match resumed.take() {
+                Some((idx, f, off)) if idx == cur_idx => (f, off),
+                _ => match self.open_verified_segment(manifest.epoch, meta, after_lsn, &mut relations)? {
+                    OpenedSeg::Ready(f, off) => (f, off),
+                    OpenedSeg::Early(early) => return Ok(early),
+                },
             };
-            let (hdr, hdr_end) = match read_segment_header(&mut file, &mut self.read_buf)? {
-                HeaderRead::Header(hdr, hdr_end) => (hdr, hdr_end),
-                HeaderRead::CleanEof if is_final_seg => break,
-                HeaderRead::CleanEof => {
-                    self.reset_cursor();
-                    return Ok(JournalRead::Corrupt {
-                        reason: format!("truncated header in closed segment '{}'", seg.path.display()),
-                    });
-                }
-                HeaderRead::Corrupt(reason) => {
-                    self.reset_cursor();
-                    return Ok(JournalRead::Corrupt { reason });
-                }
-            };
-            relations.extend(hdr.relations);
 
-            match read_frames_from_file(
-                &mut file, hdr_end, is_final_seg, after_lsn, max_txs,
+            match read_frames_bounded(
+                &mut file, start_offset, meta, after_lsn, max_txs,
                 self.byte_budget, &mut batch_bytes, &mut self.read_buf, &mut relations, &mut txs,
             )? {
                 SegmentStop::Corrupt { reason } => {
@@ -399,17 +441,17 @@ impl SegmentedJournalReader {
                     return Ok(JournalRead::Corrupt { reason });
                 }
                 SegmentStop::FirstChunk { offset, commit_lsn, chunk } => {
-                    self.active_seg = Some(ActiveSegment { first_lsn: seg.first_lsn, file, offset });
+                    self.active_seg = Some(ActiveSegment { epoch: manifest.epoch, seq: meta.seq, file, offset });
                     self.active_chunk_tx = Some(commit_lsn);
                     self.last_returned_lsn = after_lsn;
                     return Ok(JournalRead::TxChunk { relations, commit_lsn, chunk });
                 }
                 SegmentStop::PausedAt { offset } => {
-                    next_active = Some(ActiveSegment { first_lsn: seg.first_lsn, file, offset });
+                    next_active = Some(ActiveSegment { epoch: manifest.epoch, seq: meta.seq, file, offset });
                     break;
                 }
                 SegmentStop::EndOfSegment { offset } => {
-                    next_active = Some(ActiveSegment { first_lsn: seg.first_lsn, file, offset });
+                    next_active = Some(ActiveSegment { epoch: manifest.epoch, seq: meta.seq, file, offset });
                 }
             }
 

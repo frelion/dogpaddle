@@ -84,8 +84,9 @@ pub trait JournalWriter {
 
     /// Reconcile local journal recovery state against PostgreSQL's persisted
     /// `slot.confirmed_flush_lsn`. If continuity up to `acked_lsn` cannot be
-    /// proven, resets `trimmed_lsn` to `acked_lsn`, clears broken segments, and
-    /// returns `Ok(true)` so lagging views cold-start resync.
+    /// proven, advances `manifest.retained_after_lsn` to `acked_lsn` under a new
+    /// `epoch`, clears broken segments, and returns `Ok(true)` so lagging views
+    /// cold-start resync.
     fn reconcile_acked_lsn(&mut self, _acked_lsn: Lsn) -> Result<bool, String> {
         Ok(false)
     }

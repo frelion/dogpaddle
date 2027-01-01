@@ -1,132 +1,121 @@
-//! Pure-Rust filesystem-backed segmented Change Journal (`seg_<first_lsn>.dpj`).
+//! Pure-Rust filesystem-backed segmented Change Journal (`journal_manifest` + `seg_<seq:016x>.dpj`).
 //!
-//! Enforces the five core journal invariants without any PostgreSQL dependency:
-//! 1. **Durable LSN**: `flushed_lsn` advances strictly on `fsync`ed `Commit` frames
-//!    (never from speculative segment headers or uncommitted chunks).
-//! 2. **Reader continuity**: hitting `max_txs`, the byte budget, or a chunk boundary
-//!    pauses inside the current segment and never skips remaining segment frames.
-//! 3. **Transaction atomicity**: streamed `DPJC` chunks stay invisible until their
-//!    terminating `DPJF` commit frame is durable, and abort cleanly on interruption.
-//! 4. **Recovery**: `reconcile_acked_lsn` verifies continuity up to PostgreSQL's
-//!    `confirmed_flush_lsn`; any unrecoverable gap advances `trimmed_lsn` to force
-//!    deterministic cold-start resyncs.
-//! 5. **ACK discipline**: idle WAL advances past `flushed_lsn` are persisted in
-//!    `journal_watermark` before acknowledging PostgreSQL.
+//! Enforces a single authoritative persistence model via [`JournalManifest`]:
+//! 1. **Single source of truth**: `journal_manifest` (`DPJM` + CRC32, updated via
+//!    locked atomic RMW + rename) owns the epoch, `retained_after_lsn`,
+//!    `durable_commit_lsn`, `acked_safe_lsn`, and the gap-free `SegmentMeta` chain.
+//! 2. **Proof-based continuity**: given any checkpoint `after_lsn`, continuity up
+//!    to `durable_commit_lsn` holds iff `journal_manifest` is valid,
+//!    `after_lsn >= retained_after_lsn`, and every required segment in the
+//!    `(epoch, seq, prev_seq)` chain passes header + bounded frame CRC32 checks.
+//! 3. **Uncommitted isolation**: readers and GC strictly bound segment access to
+//!    `[0..meta.committed_bytes)`; uncommitted `DPJC` chunks and staging segments
+//!    outside `journal_manifest` remain invisible and roll back deterministically.
+//! 4. **Lock-serialized GC**: rolling GC trims only `sealed` prefix segments under
+//!    `journal.lock`, advancing `retained_after_lsn` to `doomed.last().last_commit_lsn`
+//!    before unlinking files so retained segments always satisfy `first_commit_lsn > retained_after_lsn`.
 
 mod gc;
 mod reader;
+mod verify;
 mod writer;
 
-pub use gc::{SegmentedJournalAdmin, plan_gc};
+pub use gc::{GcPlan, SegmentedJournalAdmin, plan_gc};
 pub use reader::{DEFAULT_READER_BATCH_BYTES, SegmentedJournalReader};
 pub use writer::{JournalOpenReport, SegmentedJournalWriter};
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::types::Lsn;
 use crate::wire::{
-    CHUNK_MAGIC, FRAME_MAGIC, JOURNAL_VERSION, JournalFrame, SEGMENT_MAGIC, SegmentHeader, crc32,
+    CHUNK_MAGIC, FRAME_MAGIC, JOURNAL_VERSION, JournalFrame, JournalManifest, SEGMENT_MAGIC,
+    SegmentHeader, SegmentMeta,
 };
 
-pub(super) const TRIMMED_LSN_FILE: &str = "trimmed_lsn";
-pub(super) const WATERMARK_FILE: &str = "journal_watermark";
+pub(super) const MANIFEST_FILE: &str = "journal_manifest";
+pub(super) const MANIFEST_TMP_FILE: &str = "journal_manifest.tmp";
+pub(super) const LOCK_FILE: &str = "journal.lock";
 pub(super) const SEG_HEADER_PREFIX_LEN: usize = 13;
 pub(super) const FRAME_PREFIX_LEN: usize = 12;
 
-/// Metadata for one on-disk `.dpj` segment file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentFile {
-    pub first_lsn: Lsn,
-    pub path: PathBuf,
-    pub size: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct JournalWatermark {
-    pub(super) commit_lsn: Lsn,
-    pub(super) safe_lsn: Lsn,
-}
-
-pub(super) enum HeaderRead {
-    Header(SegmentHeader, u64),
-    CleanEof,
+pub(super) enum ManifestRead {
+    Loaded(JournalManifest),
+    Missing,
     Corrupt(String),
 }
 
-pub(super) enum FrameRead {
+pub(super) enum VerifiedHeader {
+    Ok(SegmentHeader, u64),
+    Corrupt(String),
+}
+
+pub(super) enum BoundedFrameRead {
     Frame(JournalFrame, u64),
-    CleanEof { partial_bytes: usize },
+    CommittedEof,
     Corrupt(String),
 }
 
-pub fn list_segments(dir: &Path) -> Result<Vec<SegmentFile>, String> {
-    let entries = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("failed to read journal dir '{}': {e}", dir.display())),
-    };
-    let mut segs = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(hex) = name_str
-            .strip_prefix("seg_")
-            .and_then(|s| s.strip_suffix(".dpj"))
-            && let Ok(first_lsn) = u64::from_str_radix(hex, 16)
-        {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            segs.push(SegmentFile {
-                first_lsn: Lsn(first_lsn),
-                path: entry.path(),
-                size,
-            });
-        }
-    }
-    segs.sort_by_key(|s| s.first_lsn);
-    Ok(segs)
+pub fn segment_path(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("seg_{seq:016x}.dpj"))
 }
 
-/// Return total on-disk bytes occupied by `.dpj` segment files in `dir`.
-pub fn journal_dir_bytes(dir: &Path) -> u64 {
-    list_segments(dir)
-        .map(|segs| segs.iter().map(|s| s.size).sum())
-        .unwrap_or(0)
-}
-
-pub(super) fn remove_segment_files(segs: &[SegmentFile]) -> Result<(), String> {
-    for seg in segs {
-        match fs::remove_file(&seg.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to remove journal segment '{}': {e}",
-                    seg.path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn segment_path(dir: &Path, first_lsn: Lsn) -> PathBuf {
-    dir.join(format!("seg_{:016x}.dpj", first_lsn.0))
-}
-
-fn atomic_write_file(dir: &Path, tmp_name: &str, dst_name: &str, data: &[u8]) -> Result<(), String> {
+pub(super) fn acquire_journal_lock(dir: &Path) -> Result<File, String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create journal dir '{}': {e}", dir.display()))?;
-    let tmp = dir.join(tmp_name);
-    let dst = dir.join(dst_name);
+    let lock_path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open journal lock '{}': {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to acquire journal lock '{}': {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+pub(super) fn read_manifest(dir: &Path) -> Result<ManifestRead, String> {
+    let path = dir.join(MANIFEST_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ManifestRead::Missing),
+        Err(e) => return Err(format!("failed to read '{}': {e}", path.display())),
+    };
+    match JournalManifest::decode(&bytes) {
+        Ok((m, consumed)) if consumed == bytes.len() => Ok(ManifestRead::Loaded(m)),
+        Ok(_) => Ok(ManifestRead::Corrupt(
+            "trailing bytes after journal_manifest payload".to_string(),
+        )),
+        Err(e) => Ok(ManifestRead::Corrupt(format!("journal_manifest corrupt: {e}"))),
+    }
+}
+
+/// Read `retained_after_lsn` from `journal_manifest`, returning `None` if missing or corrupt.
+pub fn read_retained_after_lsn(dir: &Path) -> Option<Lsn> {
+    match read_manifest(dir) {
+        Ok(ManifestRead::Loaded(m)) => Some(m.retained_after_lsn),
+        _ => None,
+    }
+}
+
+pub(super) fn write_manifest_locked(
+    dir: &Path,
+    _lock: &File,
+    manifest: &JournalManifest,
+) -> Result<(), String> {
+    manifest
+        .validate()
+        .map_err(|e| format!("refusing to write invalid journal_manifest: {e}"))?;
+    let data = manifest.encode();
+    let tmp = dir.join(MANIFEST_TMP_FILE);
+    let dst = dir.join(MANIFEST_FILE);
     {
         let mut f = File::create(&tmp)
             .map_err(|e| format!("failed to create '{}': {e}", tmp.display()))?;
-        f.write_all(data)
+        f.write_all(&data)
             .map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| format!("failed to fsync '{}': {e}", tmp.display()))?;
@@ -139,47 +128,84 @@ fn atomic_write_file(dir: &Path, tmp_name: &str, dst_name: &str, data: &[u8]) ->
     Ok(())
 }
 
-pub fn read_trimmed_lsn(dir: &Path) -> Lsn {
-    let p = dir.join(TRIMMED_LSN_FILE);
-    match fs::read(&p) {
-        Ok(bytes) if bytes.len() == 8 => Lsn(u64::from_le_bytes(bytes.try_into().unwrap())),
-        _ => Lsn::ZERO,
+fn read_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf, u64)>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read journal dir '{}': {e}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push((name, entry.path(), size));
     }
+    Ok(out)
 }
 
-pub(super) fn write_trimmed_lsn(dir: &Path, lsn: Lsn) -> Result<(), String> {
-    let prev = read_trimmed_lsn(dir);
-    if lsn <= prev {
-        return Ok(());
-    }
-    atomic_write_file(dir, "trimmed_lsn.tmp", TRIMMED_LSN_FILE, &lsn.0.to_le_bytes())
+pub(super) fn has_non_lock_files(dir: &Path) -> Result<bool, String> {
+    Ok(read_dir_entries(dir)?
+        .iter()
+        .any(|(s, _, _)| s != LOCK_FILE && s != MANIFEST_TMP_FILE))
 }
 
-pub(super) fn read_watermark(dir: &Path) -> Option<JournalWatermark> {
-    let bytes = fs::read(dir.join(WATERMARK_FILE)).ok()?;
-    if bytes.len() != 20 {
+pub(super) fn parse_segment_seq(name: &str) -> Option<u64> {
+    let hex = name.strip_prefix("seg_")?.strip_suffix(".dpj")?;
+    if hex.len() != 16 {
         return None;
     }
-    let expected_crc = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    if crc32(&bytes[..16]) != expected_crc {
-        return None;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+pub(super) fn list_dpj_files(dir: &Path) -> Result<Vec<(Option<u64>, PathBuf, u64)>, String> {
+    let mut out: Vec<_> = read_dir_entries(dir)?
+        .into_iter()
+        .filter(|(s, _, _)| s.ends_with(".dpj"))
+        .map(|(s, path, size)| (parse_segment_seq(&s), path, size))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(out)
+}
+
+/// Return total on-disk bytes occupied by `.dpj` segment files and `journal_manifest` in `dir`.
+pub fn journal_dir_bytes(dir: &Path) -> u64 {
+    let seg_bytes: u64 = list_dpj_files(dir)
+        .map(|v| v.iter().map(|(_, _, sz)| *sz).sum())
+        .unwrap_or(0);
+    let manifest_bytes = fs::metadata(dir.join(MANIFEST_FILE))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    seg_bytes.saturating_add(manifest_bytes)
+}
+
+pub(super) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to remove '{}': {e}", path.display())),
     }
-    Some(JournalWatermark {
-        commit_lsn: Lsn(u64::from_le_bytes(bytes[0..8].try_into().unwrap())),
-        safe_lsn: Lsn(u64::from_le_bytes(bytes[8..16].try_into().unwrap())),
-    })
 }
 
-pub(super) fn write_watermark(dir: &Path, wm: JournalWatermark) -> Result<(), String> {
-    let mut buf = [0u8; 20];
-    buf[0..8].copy_from_slice(&wm.commit_lsn.0.to_le_bytes());
-    buf[8..16].copy_from_slice(&wm.safe_lsn.0.to_le_bytes());
-    let checksum = crc32(&buf[..16]);
-    buf[16..20].copy_from_slice(&checksum.to_le_bytes());
-    atomic_write_file(dir, "journal_watermark.tmp", WATERMARK_FILE, &buf)
+pub(super) fn sweep_unlisted_files(
+    dir: &Path,
+    keep_seqs: &[u64],
+) -> Result<Option<(PathBuf, u64, u64)>, String> {
+    let mut removed_staging = None;
+    for (s, path, size) in read_dir_entries(dir)? {
+        if s == LOCK_FILE || s == MANIFEST_FILE {
+            continue;
+        }
+        if parse_segment_seq(&s).is_some_and(|seq| keep_seqs.contains(&seq)) {
+            continue;
+        }
+        remove_file_if_exists(&path)?;
+        if s.ends_with(".dpj") && size > 0 && removed_staging.is_none() {
+            removed_staging = Some((path, size, 0));
+        }
+    }
+    Ok(removed_staging)
 }
 
-/// Fill up to `buf.len()` bytes until EOF, returning the exact byte count read.
 pub(super) fn read_up_to_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, String> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -193,77 +219,91 @@ pub(super) fn read_up_to_eof(file: &mut File, buf: &mut [u8]) -> Result<usize, S
     Ok(filled)
 }
 
-pub(super) fn read_segment_header(
+pub(super) fn read_verified_header(
     file: &mut File,
+    expected_epoch: u64,
+    meta: &SegmentMeta,
     scratch: &mut Vec<u8>,
-) -> Result<HeaderRead, String> {
+) -> Result<VerifiedHeader, String> {
+    if meta.committed_bytes < SEG_HEADER_PREFIX_LEN as u64 {
+        return Ok(VerifiedHeader::Corrupt("segment committed_bytes smaller than header".to_string()));
+    }
     let mut prefix = [0u8; SEG_HEADER_PREFIX_LEN];
     let n = read_up_to_eof(file, &mut prefix)?;
-    if n == 0 {
-        return Ok(HeaderRead::CleanEof);
-    }
-    let mlen = n.min(4);
-    if prefix[..mlen] != SEGMENT_MAGIC[..mlen] {
-        return Ok(HeaderRead::Corrupt("invalid segment header magic".to_string()));
-    }
     if n < SEG_HEADER_PREFIX_LEN {
-        return Ok(HeaderRead::CleanEof);
+        return Ok(VerifiedHeader::Corrupt("truncated segment header prefix".to_string()));
+    }
+    if prefix[..4] != SEGMENT_MAGIC {
+        return Ok(VerifiedHeader::Corrupt("invalid segment header magic".to_string()));
     }
     if prefix[4] != JOURNAL_VERSION {
-        return Ok(HeaderRead::Corrupt(format!(
-            "unsupported journal segment version {}",
-            prefix[4]
-        )));
+        return Ok(VerifiedHeader::Corrupt(format!("unsupported segment version {}", prefix[4])));
     }
     let body_len = u32::from_le_bytes(prefix[5..9].try_into().unwrap()) as usize;
     let Some(total) = SEG_HEADER_PREFIX_LEN.checked_add(body_len) else {
-        return Ok(HeaderRead::Corrupt("segment header length overflow".to_string()));
+        return Ok(VerifiedHeader::Corrupt("segment header length overflow".to_string()));
     };
+    if total as u64 > meta.committed_bytes {
+        return Ok(VerifiedHeader::Corrupt("segment header exceeds committed_bytes".to_string()));
+    }
     scratch.clear();
     scratch.resize(total, 0);
     scratch[..SEG_HEADER_PREFIX_LEN].copy_from_slice(&prefix);
-    let body_read = read_up_to_eof(file, &mut scratch[SEG_HEADER_PREFIX_LEN..total])?;
-    if body_read < body_len {
-        return Ok(HeaderRead::CleanEof);
+    if read_up_to_eof(file, &mut scratch[SEG_HEADER_PREFIX_LEN..total])? < body_len {
+        return Ok(VerifiedHeader::Corrupt("truncated segment header body".to_string()));
     }
-    match SegmentHeader::decode(scratch) {
-        Ok((hdr, consumed)) => Ok(HeaderRead::Header(hdr, consumed as u64)),
-        Err(e) => Ok(HeaderRead::Corrupt(e.to_string())),
+    let (hdr, consumed) = match SegmentHeader::decode(scratch) {
+        Ok(pair) => pair,
+        Err(e) => return Ok(VerifiedHeader::Corrupt(e.to_string())),
+    };
+    if hdr.epoch != expected_epoch || hdr.seq != meta.seq || hdr.prev_seq != meta.prev_seq {
+        return Ok(VerifiedHeader::Corrupt(format!(
+            "segment chain mismatch: header (epoch={}, seq={}, prev={}) != manifest (epoch={}, seq={}, prev={})",
+            hdr.epoch, hdr.seq, hdr.prev_seq, expected_epoch, meta.seq, meta.prev_seq
+        )));
     }
+    Ok(VerifiedHeader::Ok(hdr, consumed as u64))
 }
 
-pub(super) fn read_next_frame(
+pub(super) fn read_next_frame_bounded(
     file: &mut File,
+    pos: u64,
+    committed_bytes: u64,
     scratch: &mut Vec<u8>,
-) -> Result<FrameRead, String> {
+) -> Result<BoundedFrameRead, String> {
+    if pos == committed_bytes {
+        return Ok(BoundedFrameRead::CommittedEof);
+    }
+    if pos > committed_bytes {
+        return Ok(BoundedFrameRead::Corrupt("offset exceeded committed_bytes".to_string()));
+    }
+    let rem = committed_bytes - pos;
+    if rem < FRAME_PREFIX_LEN as u64 {
+        return Ok(BoundedFrameRead::Corrupt(format!("truncated committed frame prefix ({rem} bytes)")));
+    }
     let mut prefix = [0u8; FRAME_PREFIX_LEN];
-    let n = read_up_to_eof(file, &mut prefix)?;
-    if n == 0 {
-        return Ok(FrameRead::CleanEof { partial_bytes: 0 });
+    if read_up_to_eof(file, &mut prefix)? < FRAME_PREFIX_LEN {
+        return Ok(BoundedFrameRead::Corrupt("segment truncated below manifest committed_bytes".to_string()));
     }
-    let mlen = n.min(4);
-    if prefix[..mlen] != CHUNK_MAGIC[..mlen] && prefix[..mlen] != FRAME_MAGIC[..mlen] {
-        return Ok(FrameRead::Corrupt("invalid journal frame magic".to_string()));
-    }
-    if n < FRAME_PREFIX_LEN {
-        return Ok(FrameRead::CleanEof { partial_bytes: n });
+    if prefix[..4] != CHUNK_MAGIC && prefix[..4] != FRAME_MAGIC {
+        return Ok(BoundedFrameRead::Corrupt("invalid journal frame magic".to_string()));
     }
     let body_len = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize;
     let Some(total) = FRAME_PREFIX_LEN.checked_add(body_len) else {
-        return Ok(FrameRead::Corrupt("journal frame length overflow".to_string()));
+        return Ok(BoundedFrameRead::Corrupt("journal frame length overflow".to_string()));
     };
+    if total as u64 > rem {
+        return Ok(BoundedFrameRead::Corrupt("committed frame extends past manifest committed_bytes".to_string()));
+    }
     scratch.clear();
     scratch.resize(total, 0);
     scratch[..FRAME_PREFIX_LEN].copy_from_slice(&prefix);
-    let body_read = read_up_to_eof(file, &mut scratch[FRAME_PREFIX_LEN..total])?;
-    if body_read < body_len {
-        return Ok(FrameRead::CleanEof {
-            partial_bytes: FRAME_PREFIX_LEN + body_read,
-        });
+    if read_up_to_eof(file, &mut scratch[FRAME_PREFIX_LEN..total])? < body_len {
+        return Ok(BoundedFrameRead::Corrupt("segment truncated mid-frame below committed_bytes".to_string()));
     }
     match JournalFrame::decode(scratch) {
-        Ok((frame, consumed)) => Ok(FrameRead::Frame(frame, consumed as u64)),
-        Err(e) => Ok(FrameRead::Corrupt(e.to_string())),
+        Ok((frame, consumed)) => Ok(BoundedFrameRead::Frame(frame, consumed as u64)),
+        Err(e) => Ok(BoundedFrameRead::Corrupt(e.to_string())),
     }
 }
 
