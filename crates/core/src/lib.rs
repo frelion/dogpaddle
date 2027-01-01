@@ -5,6 +5,7 @@
 //! ports, and Sans-I/O synchronization/supervision state machines.
 
 pub mod eval;
+pub mod journal;
 pub mod plan;
 pub mod ports;
 pub mod protocol;

@@ -54,10 +54,8 @@ impl DecoderObserver for PgDecoderObserver {
         100
     }
 
-    fn query_slot_exists(&self, slot_name: &str) -> Result<bool, String> {
-        Ok(PgCatalogRepo
-            .query_slot_confirmed_flush(slot_name)?
-            .is_some())
+    fn query_slot_confirmed_flush(&self, slot_name: &str) -> Result<Option<Lsn>, String> {
+        PgCatalogRepo.query_slot_confirmed_flush(slot_name)
     }
 
     fn on_safe_lsn(&self, lsn: Lsn) {

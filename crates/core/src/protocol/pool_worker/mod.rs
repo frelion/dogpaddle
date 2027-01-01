@@ -90,6 +90,8 @@ pub(super) struct MountedView<E: ComputeEngine, R: JournalReader> {
     pub(super) last_applied_flush_at: Instant,
     /// Active committed multi-chunk tx currently staged into DBSP: `(commit_lsn, pushed_any)`.
     pub(super) staged_chunk_tx: Option<(Lsn, bool)>,
+    /// First `TxChunk` observed during burst coalescing, deferred until the current small batch commits.
+    pub(super) pending_chunk: Option<(Vec<Vec<u8>>, Lsn, crate::wire::JournalTxChunk)>,
     /// Accumulated execution time (us) used by CFS-style fair scheduling within a shard.
     pub(super) vruntime_us: u64,
     /// Per-view adaptive `read_after` transaction cap to slice heavy views on shared shards.
@@ -134,6 +136,7 @@ pub(super) fn next_adaptive_batch(current: usize, elapsed_us: u64, max_batch: us
     }
 }
 
+mod memory;
 mod step;
 use step::step_mounted_view;
 
@@ -184,7 +187,7 @@ where
         }
 
         if last_mem_check.elapsed() >= MEMORY_CHECK_INTERVAL {
-            step::enforce_memory_budget(deps, cfg, &mut mounted);
+            memory::enforce_memory_budget(deps, cfg, &mut mounted);
             last_mem_check = Instant::now();
         }
 
@@ -400,10 +403,18 @@ where
     }
 
     let mut reader = deps.journal_factory.open_reader();
-    if let JournalRead::Trimmed { earliest_lsn } = reader.read_after(checkpoint_lsn, 0)? {
-        return Err(format!(
-            "local journal trimmed past checkpoint_lsn ({checkpoint_lsn} < earliest {earliest_lsn})"
-        ));
+    match reader.read_after(checkpoint_lsn, 0)? {
+        JournalRead::Trimmed { earliest_lsn } => {
+            return Err(format!(
+                "local journal trimmed past checkpoint_lsn ({checkpoint_lsn} < earliest {earliest_lsn})"
+            ));
+        }
+        JournalRead::Corrupt { reason } => {
+            return Err(format!(
+                "local journal corrupt past checkpoint_lsn ({checkpoint_lsn}: {reason})"
+            ));
+        }
+        _ => {}
     }
 
     let engine = deps
@@ -446,6 +457,7 @@ where
         skipped_empty_batches: 0,
         last_applied_flush_at: Instant::now(),
         staged_chunk_tx: None,
+        pending_chunk: None,
         vruntime_us: base_vruntime,
         adaptive_batch_txs: cfg.max_batch_txs.max(1),
     })

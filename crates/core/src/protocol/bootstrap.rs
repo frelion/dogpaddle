@@ -12,19 +12,21 @@
 //!    up the newly `active` view on its next tick.
 
 use crate::ports::{
-    ComputeEngine, ComputeEngineFactory, DeltaSink, EngineLaunchConfig, SnapshotScanner,
-    StateStore, StorageSpec, ViewCatalog, ViewRecord, WalClient, WalClientFactory,
+    ComputeEngine, ComputeEngineFactory, DeltaSink, EngineLaunchConfig, PublicationAdmin,
+    SHARED_PUBLICATION_NAME, SnapshotScanner, StateStore, StorageSpec, ViewCatalog, ViewRecord,
+    WalClient, WalClientFactory,
 };
 
 use super::SessionObserver;
 
 /// All outer-adapter ports required to execute one cold-start bootstrap.
-pub struct BootstrapDeps<'a, C, W, S, K, D, O>
+pub struct BootstrapDeps<'a, C, W, S, K, P, D, O>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
     S: SnapshotScanner,
     K: ViewCatalog,
+    P: PublicationAdmin,
     D: DeltaSink,
     O: SessionObserver,
 {
@@ -32,27 +34,37 @@ where
     pub wal_factory: &'a W,
     pub scanner: &'a S,
     pub catalog: &'a K,
+    pub publications: &'a P,
     pub sink: &'a D,
     pub state_store: &'a dyn StateStore,
     pub observer: &'a O,
 }
 
 /// Execute one streaming chunked cold-start snapshot alignment for `view`.
-pub fn run_bootstrap_view<C, W, S, K, D, O>(
+pub fn run_bootstrap_view<C, W, S, K, P, D, O>(
     view: &ViewRecord,
-    deps: &BootstrapDeps<'_, C, W, S, K, D, O>,
+    deps: &BootstrapDeps<'_, C, W, S, K, P, D, O>,
 ) -> Result<(), String>
 where
     C: ComputeEngineFactory,
     W: WalClientFactory,
     S: SnapshotScanner,
     K: ViewCatalog,
+    P: PublicationAdmin,
     D: DeltaSink,
     O: SessionObserver,
 {
     const SNAPSHOT_CHUNK_ROWS: usize = 50_000;
 
     let cfg = deps.observer.config();
+    let source_pairs: Vec<(String, String)> = view
+        .plan
+        .sources
+        .iter()
+        .map(|s| (s.schema.clone(), s.table.clone()))
+        .collect();
+    deps.publications
+        .verify_tables_published(SHARED_PUBLICATION_NAME, &source_pairs)?;
     deps.catalog.clear_checkpoint_for_resync(view.view_id)?;
     let view_dir = deps.state_store.prepare_clean_dir(view.view_id)?;
 

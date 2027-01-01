@@ -110,6 +110,7 @@ impl SlotAdmin for FakeSlots {
 
 #[derive(Default)]
 struct FakePubs {
+    fail_sync: RefCell<bool>,
     synced: RefCell<Vec<Vec<(String, String)>>>,
     dropped: RefCell<Vec<String>>,
 }
@@ -119,7 +120,17 @@ impl PublicationAdmin for FakePubs {
         _pub_name: &str,
         tables: &[(String, String)],
     ) -> Result<(), String> {
+        if *self.fail_sync.borrow() {
+            return Err("simulated ALTER PUBLICATION lock failure".to_string());
+        }
         self.synced.borrow_mut().push(tables.to_vec());
+        Ok(())
+    }
+    fn verify_tables_published(
+        &self,
+        _pub_name: &str,
+        _tables: &[(String, String)],
+    ) -> Result<(), String> {
         Ok(())
     }
     fn drop_shared_publication(&self, pub_name: &str) -> Result<(), String> {
@@ -647,6 +658,72 @@ fn wal_lag_fuse_invalidates_paused_checkpoint_and_clears_journal() {
     assert!(*journal.removed_all.borrow());
     assert_eq!(store.removed.borrow().as_slice(), &[2]);
     assert!(cat.events.borrow().contains(&"invalidate_paused:2".to_string()));
+}
+
+#[test]
+fn publication_sync_failure_blocks_bootstrap_spawn_until_recovered() {
+    let cat = FakeCatalog {
+        entries: vec![
+            entry(1, ViewStatus::Active, Some(Lsn(100)), &["orders"]),
+            entry(2, ViewStatus::Initializing, None, &["new_table"]),
+        ],
+        shared_slot_exists: Some(Lsn(100)),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers::default();
+    let slots = FakeSlots::default();
+    let pubs = FakePubs {
+        fail_sync: RefCell::new(true),
+        ..Default::default()
+    };
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+    let mut backoff = ResyncBackoffState::default();
+
+    {
+        let mut deps = SupervisorDeps {
+            catalog: &cat,
+            workers: &mut workers,
+            slots: &slots,
+            publications: &pubs,
+            journal: &journal,
+            state_store: &store,
+            observer: &obs,
+            slot_name: SHARED_SLOT_NAME,
+            max_slot_lag_bytes: None,
+            max_journal_bytes: 64 * 1024 * 1024,
+            pool_size: 2,
+            max_bootstrap_workers: 2,
+        };
+        reconcile_once(&mut deps, &mut backoff);
+    }
+    assert!(workers.decoder);
+    assert_eq!(workers.pools, HashSet::from([0, 1]));
+    assert!(
+        workers.bootstraps.is_empty(),
+        "bootstrap must not spawn before publication sync succeeds"
+    );
+
+    *pubs.fail_sync.borrow_mut() = false;
+    {
+        let mut deps = SupervisorDeps {
+            catalog: &cat,
+            workers: &mut workers,
+            slots: &slots,
+            publications: &pubs,
+            journal: &journal,
+            state_store: &store,
+            observer: &obs,
+            slot_name: SHARED_SLOT_NAME,
+            max_slot_lag_bytes: None,
+            max_journal_bytes: 64 * 1024 * 1024,
+            pool_size: 2,
+            max_bootstrap_workers: 2,
+        };
+        reconcile_once(&mut deps, &mut backoff);
+    }
+    assert_eq!(workers.bootstraps, HashSet::from([2]));
 }
 
 

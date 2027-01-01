@@ -37,7 +37,7 @@ pub trait DecoderObserver {
     fn should_shutdown(&self) -> bool;
     fn poll_signals(&self);
     fn wait_timeout_ms(&self) -> i64;
-    fn query_slot_exists(&self, slot_name: &str) -> Result<bool, String>;
+    fn query_slot_confirmed_flush(&self, slot_name: &str) -> Result<Option<Lsn>, String>;
     fn on_safe_lsn(&self, _lsn: Lsn) {}
     fn log(&self, msg: &str);
     fn warn(&self, msg: &str);
@@ -325,7 +325,7 @@ where
 
 fn handle_keepalive<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     wal: &W,
-    journal: &J,
+    journal: &mut J,
     observer: &O,
     tx: &DecoderTx,
     pending_batch: &[JournalTxRecord],
@@ -339,9 +339,11 @@ fn handle_keepalive<W: WalClient, J: JournalWriter, O: DecoderObserver>(
     if !reply_requested {
         return Ok(());
     }
-    // Advance PG's confirmed_flush_lsn only when idle with no buffered commits;
-    // mid-tx replies keep walsender alive at the last durably flushed LSN.
+    // Advance PG's confirmed_flush_lsn only when idle with no buffered commits
+    // and after persisting the idle watermark in the local journal; mid-tx
+    // replies keep walsender alive at the last durably flushed LSN.
     let ack = if is_idle && wal_end > journal.flushed_lsn() {
+        journal.record_idle_ack(wal_end)?;
         wal_end
     } else {
         journal.flushed_lsn()
@@ -362,14 +364,25 @@ where
     O: DecoderObserver,
 {
     let wal = wal_factory.connect()?;
-    if !observer.query_slot_exists(slot_name)? {
-        let snap = wal.create_slot_export_snapshot(slot_name)?;
-        journal.reset_to_origin(snap.consistent_point)?;
-        observer.on_safe_lsn(snap.consistent_point);
-        observer.log(&format!(
-            "dogpaddle[decoder]: created shared slot '{}' at consistent_point={}",
-            snap.slot_name, snap.consistent_point
-        ));
+    match observer.query_slot_confirmed_flush(slot_name)? {
+        None => {
+            let snap = wal.create_slot_export_snapshot(slot_name)?;
+            journal.reset_to_origin(snap.consistent_point)?;
+            observer.on_safe_lsn(snap.consistent_point);
+            observer.log(&format!(
+                "dogpaddle[decoder]: created shared slot '{}' at consistent_point={}",
+                snap.slot_name, snap.consistent_point
+            ));
+        }
+        Some(confirmed_lsn) => {
+            if journal.reconcile_acked_lsn(confirmed_lsn)? {
+                observer.warn(&format!(
+                    "dogpaddle[decoder]: local journal continuity could not be proven up to slot '{}' confirmed_flush_lsn={confirmed_lsn}; advanced trimmed_lsn to force lagging view resync",
+                    slot_name
+                ));
+            }
+            observer.on_safe_lsn(confirmed_lsn.max(journal.flushed_lsn()));
+        }
     }
 
     // `Lsn(0)` tells PostgreSQL to start streaming from the slot's `confirmed_flush_lsn`.
@@ -550,7 +563,7 @@ mod tests {
     }
 
     struct FakeObs {
-        slot_exists: Cell<bool>,
+        slot_confirmed: Cell<Option<Lsn>>,
     }
     impl DecoderObserver for FakeObs {
         fn should_shutdown(&self) -> bool {
@@ -560,8 +573,8 @@ mod tests {
         fn wait_timeout_ms(&self) -> i64 {
             10
         }
-        fn query_slot_exists(&self, _slot: &str) -> Result<bool, String> {
-            Ok(self.slot_exists.get())
+        fn query_slot_confirmed_flush(&self, _slot: &str) -> Result<Option<Lsn>, String> {
+            Ok(self.slot_confirmed.get())
         }
         fn log(&self, _msg: &str) {}
         fn warn(&self, _msg: &str) {}
@@ -612,7 +625,7 @@ mod tests {
             ..FakeJournal::default()
         };
         let obs = FakeObs {
-            slot_exists: Cell::new(true),
+            slot_confirmed: Cell::new(Some(Lsn(100))),
         };
 
         let out = run_decoder_session(&factory, &mut journal, &obs, "dogpaddle_slot_shared").unwrap();
@@ -652,7 +665,7 @@ mod tests {
         let factory = FakeWalFactory(RefCell::new(Some(wal)));
         let mut journal = FakeJournal::default();
         let obs = FakeObs {
-            slot_exists: Cell::new(true),
+            slot_confirmed: Cell::new(Some(Lsn::ZERO)),
         };
         let limits = ChunkLimits {
             max_bytes: usize::MAX,
@@ -702,7 +715,7 @@ mod tests {
             ..FakeJournal::default()
         };
         let obs = FakeObs {
-            slot_exists: Cell::new(true),
+            slot_confirmed: Cell::new(Some(Lsn(100))),
         };
 
         let out = run_decoder_session(&factory, &mut journal, &obs, "dogpaddle_slot_shared").unwrap();

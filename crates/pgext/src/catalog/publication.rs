@@ -178,6 +178,44 @@ impl PublicationAdmin for PgCatalogRepo {
         })
     }
 
+    fn verify_tables_published(
+        &self,
+        pub_name: &str,
+        tables: &[(String, String)],
+    ) -> Result<(), String> {
+        if tables.is_empty() {
+            return Ok(());
+        }
+        run_bgw_tx_fallible(|| {
+            let published: BTreeSet<(String, String)> = Spi::connect(|client| {
+                let rows = client.select(
+                    "SELECT schemaname::text, tablename::text
+                     FROM pg_catalog.pg_publication_tables
+                     WHERE pubname = $1",
+                    None,
+                    &[DatumWithOid::from(pub_name)],
+                )?;
+                let mut set = BTreeSet::new();
+                for row in rows {
+                    if let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) {
+                        set.insert((s, t));
+                    }
+                }
+                Ok::<_, spi::Error>(set)
+            })
+            .map_err(|e| e.to_string())?;
+
+            for (schema, table) in tables {
+                if !published.contains(&(schema.clone(), table.clone())) {
+                    return Err(format!(
+                        "source table '{schema}.{table}' is not yet published in '{pub_name}'"
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn drop_shared_publication(&self, pub_name: &str) -> Result<(), String> {
         let pub_q = quote_ident(pub_name);
         run_bgw_tx_fallible(|| {

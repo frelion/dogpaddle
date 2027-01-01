@@ -42,6 +42,7 @@ fn sample_view(
                     pg_type: PgType::Int8,
                 }],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             }],
             output_columns: vec![ColumnSpec {
                 name: "id".to_string(),
@@ -317,6 +318,9 @@ impl SessionObserver for FakeObserver {
     fn config(&self) -> SessionConfig {
         self.cfg
     }
+    fn coalesce_wait(&self, ms: u64) {
+        self.trace.borrow_mut().logs.push(format!("coalesce_wait:{ms}"));
+    }
     fn log(&self, msg: &str) {
         self.trace.borrow_mut().logs.push(msg.to_string());
     }
@@ -538,6 +542,25 @@ fn pool_worker_checkpoint_failure_marks_only_failing_view_error() {
     assert!(t.gcs.is_empty(), "must NOT GC old checkpoint when catalog commit fails");
 }
 
+struct FakeBootstrapPubs {
+    allow: bool,
+}
+impl crate::ports::PublicationAdmin for FakeBootstrapPubs {
+    fn ensure_shared_publication(&self, _: &str, _: &[(String, String)]) -> Result<(), String> {
+        Ok(())
+    }
+    fn verify_tables_published(&self, pub_name: &str, tables: &[(String, String)]) -> Result<(), String> {
+        if self.allow {
+            Ok(())
+        } else {
+            Err(format!("missing tables {tables:?} in {pub_name}"))
+        }
+    }
+    fn drop_shared_publication(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[test]
 fn bootstrap_view_creates_and_immediately_drops_temp_slot() {
     let trace = Rc::new(RefCell::new(Trace::default()));
@@ -556,6 +579,7 @@ fn bootstrap_view_creates_and_immediately_drops_temp_slot() {
             trace: trace.clone(),
             fail_update_cp: false,
         },
+        publications: &FakeBootstrapPubs { allow: true },
         sink: &FakeSink {
             trace: trace.clone(),
         },
@@ -577,6 +601,45 @@ fn bootstrap_view_creates_and_immediately_drops_temp_slot() {
         t.temp_slots_dropped,
         vec!["dogpaddle_snap_v7", "dogpaddle_snap_v7"]
     );
+}
+
+#[test]
+fn bootstrap_view_aborts_before_snapshot_when_source_not_published() {
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let view = sample_view(8, REL_A, ViewStatus::Initializing, None, None, None);
+    let deps = BootstrapDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: Rc::new(RefCell::new(0)),
+        },
+        wal_factory: &FakeWalFactory {
+            trace: trace.clone(),
+        },
+        scanner: &FakeScanner,
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![view.clone()]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        publications: &FakeBootstrapPubs { allow: false },
+        sink: &FakeSink {
+            trace: trace.clone(),
+        },
+        state_store: &FakeStore {
+            present: HashMap::new(),
+        },
+        observer: &FakeObserver {
+            trace: trace.clone(),
+            cfg: default_cfg(10),
+            shutdown: Cell::new(false),
+        },
+    };
+
+    let err = run_bootstrap_view(&view, &deps).expect_err("must reject unpublished source");
+    assert!(err.contains("dogpaddle_pub_shared"), "unexpected error: {err}");
+    let t = trace.borrow();
+    assert!(t.temp_slots_created.is_empty(), "must not export snapshot before pub fence");
+    assert!(t.sink_initial.is_empty());
 }
 
 #[test]
@@ -932,6 +995,7 @@ fn make_mounted_view(
         skipped_empty_batches: 0,
         last_applied_flush_at: Instant::now(),
         staged_chunk_tx: None,
+        pending_chunk: None,
         vruntime_us,
         adaptive_batch_txs: 64,
     }
@@ -978,7 +1042,7 @@ fn memory_guard_soft_reclaims_via_checkpoint_and_trim() {
 
     let mut mounted = BTreeMap::new();
     mounted.insert(1, make_mounted_view(1, 200, 100, 1_000, &trace, &next_cp));
-    step::enforce_memory_budget(&deps, cfg, &mut mounted);
+    memory::enforce_memory_budget(&deps, cfg, &mut mounted);
 
     assert_eq!(obs.trims.get(), 1);
     assert_eq!(trace.borrow().checkpoints.len(), 1);
@@ -1028,7 +1092,7 @@ fn memory_guard_hard_circuit_breaks_heaviest_view_at_120_pct() {
     let mut mounted = BTreeMap::new();
     mounted.insert(1, make_mounted_view(1, 200, 100, 90_000, &trace, &next_cp));
     mounted.insert(2, make_mounted_view(2, 200, 200, 5_000, &trace, &next_cp));
-    step::enforce_memory_budget(&deps, cfg, &mut mounted);
+    memory::enforce_memory_budget(&deps, cfg, &mut mounted);
 
     assert_eq!(obs.trims.get(), 2);
     assert!(!mounted.contains_key(&1));
@@ -1106,6 +1170,111 @@ fn pool_worker_binds_shifted_runtime_oid_and_detects_truncate() {
     let t = trace.borrow();
     assert_eq!(t.sink_deltas, vec![(1, Lsn(150), 1)]);
     assert_eq!(t.resyncs, vec![1]);
+}
+
+#[test]
+fn burst_coalesce_preserves_following_chunked_large_tx() {
+    use crate::wire::JournalTxChunk;
+
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let v1 = sample_view(
+        1,
+        REL_A,
+        ViewStatus::Active,
+        Some(Lsn(100)),
+        Some(Lsn(100)),
+        Some(Uuid::from_u128(1)),
+    );
+    let stream = Rc::new(RefCell::new(VecDeque::from([
+        // Step 1 primary: small tx #1 (with Relation header so payloads decode).
+        JournalRead::Batch {
+            relations: vec![pgoutput_relation(REL_A, "id")],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(120),
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "1")],
+            }],
+        },
+        // Step 1 secondary coalesce: Empty.
+        JournalRead::Empty,
+        // Step 2 primary: small tx #2 triggers burst coalescing.
+        JournalRead::Batch {
+            relations: vec![],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(150),
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "2")],
+            }],
+        },
+        // Step 2 secondary coalesce returns TxChunk #1 of large tx (LSN 200)!
+        JournalRead::TxChunk {
+            relations: vec![],
+            commit_lsn: Lsn(200),
+            chunk: JournalTxChunk {
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "10"), pgoutput_insert(REL_A, "11")],
+            },
+        },
+        // Step 3 drains deferred pending_chunk (#1); Step 4 reads chunk #2; Step 5 reads commit tail.
+        JournalRead::TxChunk {
+            relations: vec![],
+            commit_lsn: Lsn(200),
+            chunk: JournalTxChunk {
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "12")],
+            },
+        },
+        JournalRead::Batch {
+            relations: vec![],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(200),
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "13")],
+            }],
+        },
+        // Step 6 primary: trailing small tx #3; secondary coalesce: Empty.
+        JournalRead::Batch {
+            relations: vec![],
+            txs: vec![JournalTxRecord {
+                commit_lsn: Lsn(250),
+                rel_ids: vec![REL_A],
+                payloads: vec![pgoutput_insert(REL_A, "99")],
+            }],
+        },
+        JournalRead::Empty,
+    ])));
+    let mut cfg = default_cfg(100);
+    cfg.burst_coalesce_ms = 1;
+    let deps = PoolWorkerDeps {
+        engine_factory: &FakeEngineFactory {
+            trace: trace.clone(),
+            next_cp: Rc::new(RefCell::new(2)),
+        },
+        journal_factory: &FakeJournalFactory {
+            per_open: RefCell::new(VecDeque::from([stream])),
+        },
+        catalog: &FakeCatalog {
+            views: RefCell::new(vec![v1]),
+            trace: trace.clone(),
+            fail_update_cp: false,
+        },
+        sink: &FakeSink { trace: trace.clone() },
+        state_store: &FakeStore { present: HashMap::new() },
+        observer: &FakeObserver {
+            trace: trace.clone(),
+            cfg,
+            shutdown: Cell::new(false),
+        },
+    };
+    run_pool_worker(0, 1, &deps).unwrap();
+    let t = trace.borrow();
+    assert!(t.logs.iter().any(|l| l == "coalesce_wait:1"), "expected burst coalesce wait: {:?}", t.logs);
+    assert_eq!(
+        t.sink_deltas,
+        vec![(1, Lsn(120), 1), (1, Lsn(150), 1), (1, Lsn(200), 4), (1, Lsn(250), 1)]
+    );
+    assert_eq!(t.pushed, vec![2, 1, 1]);
+    assert_eq!(t.steps, vec![1, 1, 4, 1]);
 }
 
 

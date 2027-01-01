@@ -1,46 +1,43 @@
-//! Rolling FIFO garbage collector for local Change Journal segments.
+//! Pure-Rust rolling FIFO garbage collector for local Change Journal segments.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use dogpaddle_core::ports::{JournalAdmin, JournalGcReport};
-use dogpaddle_core::types::Lsn;
+use crate::ports::{JournalAdmin, JournalGcReport};
+use crate::types::Lsn;
 
-use crate::kernel::shmem;
+use super::{SegmentFile, list_segments, remove_segment_files, write_trimmed_lsn};
 
-use super::{SegmentFile, list_segments, write_trimmed_lsn};
-
+/// Filesystem GC adapter for the segmented Change Journal.
 #[derive(Debug, Clone)]
-pub struct FsJournalAdmin {
+pub struct SegmentedJournalAdmin {
     dir: PathBuf,
 }
 
-impl FsJournalAdmin {
+impl SegmentedJournalAdmin {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
 }
 
 /// Outcome of the pure GC planning step (no filesystem side effects).
-pub(super) struct GcPlan {
-    /// Oldest-first segments to delete.
-    pub(super) doomed: Vec<SegmentFile>,
-    /// Set whenever any segment is deleted (Pass 1 retention or Pass 2 FIFO cap).
-    pub(super) new_trimmed_lsn: Option<Lsn>,
-    remaining_bytes: u64,
-    pub(super) earliest_lsn: Option<Lsn>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcPlan {
+    pub doomed: Vec<SegmentFile>,
+    pub new_trimmed_lsn: Option<Lsn>,
+    pub remaining_bytes: u64,
+    pub earliest_lsn: Option<Lsn>,
 }
 
-pub(super) fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max_bytes: u64) -> GcPlan {
+pub fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max_bytes: u64) -> GcPlan {
     let mut total_bytes: u64 = segs.iter().map(|s| s.size).sum();
     let mut remaining = VecDeque::from(segs);
     let mut doomed = Vec::new();
     let mut new_trimmed_lsn = None;
 
-    // Pass 1: segments strictly older than `min_retained_lsn`. Since segments are
-    // sorted, every frame in `remaining[0]` has `commit_lsn < remaining[1].first_lsn`.
+    // Pass 1: segments strictly older than `min_retained_lsn`.
     if let Some(min_lsn) = min_retained_lsn {
         while remaining.len() > 1 && remaining[1].first_lsn <= min_lsn {
             let oldest = remaining.pop_front().expect("len > 1");
@@ -50,7 +47,7 @@ pub(super) fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max
         }
     }
 
-    // Pass 2: Kafka-style FIFO rolling cap.
+    // Pass 2: FIFO rolling disk budget cap.
     while remaining.len() > 1 && total_bytes > max_bytes {
         let oldest = remaining.pop_front().expect("len > 1");
         total_bytes = total_bytes.saturating_sub(oldest.size);
@@ -66,7 +63,7 @@ pub(super) fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max
     }
 }
 
-impl JournalAdmin for FsJournalAdmin {
+impl JournalAdmin for SegmentedJournalAdmin {
     fn gc_segments(
         &self,
         min_retained_lsn: Option<Lsn>,
@@ -74,13 +71,12 @@ impl JournalAdmin for FsJournalAdmin {
     ) -> Result<JournalGcReport, String> {
         let plan = plan_gc(list_segments(&self.dir)?, min_retained_lsn, max_journal_bytes);
 
-        // Durability order matters: publish the new `trimmed_lsn` BEFORE deleting any
-        // file. A crash in between leaves extra segments (harmless); the reverse order
-        // would leave a gap that lagging readers could not distinguish from valid data.
+        // Persist `trimmed_lsn` BEFORE unlinking segments so lagging readers never
+        // observe a silent gap if a crash occurs mid-GC.
         if let Some(trimmed) = plan.new_trimmed_lsn {
             write_trimmed_lsn(&self.dir, trimmed)?;
         }
-        super::remove_segment_files(&plan.doomed)?;
+        remove_segment_files(&plan.doomed)?;
 
         Ok(JournalGcReport {
             removed_segments: plan.doomed.len(),
@@ -90,7 +86,6 @@ impl JournalAdmin for FsJournalAdmin {
     }
 
     fn remove_all(&self) -> Result<(), String> {
-        shmem::reset_journal_flushed_lsn();
         match fs::remove_dir_all(&self.dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),

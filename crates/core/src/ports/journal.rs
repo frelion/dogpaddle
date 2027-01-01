@@ -36,6 +36,9 @@ pub enum JournalRead {
     /// Requested `after_lsn` fell behind the rolling journal retention window
     /// (older segments were trimmed). The view must auto-resync via cold start.
     Trimmed { earliest_lsn: Lsn },
+    /// On-disk CRC32 or framing corruption detected in a committed journal region.
+    /// The view must discard any staged state and resync via cold start.
+    Corrupt { reason: String },
 }
 
 /// Summary returned by one rolling journal GC pass.
@@ -72,6 +75,20 @@ pub trait JournalWriter {
     /// Truncate any uncommitted chunks written by `append_tx_chunk` (e.g. on
     /// reconnect mid-transaction or duplicate commit `<= flushed_lsn`).
     fn abort_tx_chunks(&mut self) -> Result<(), String>;
+
+    /// Persist that idle WAL up to `safe_lsn` contained no additional published
+    /// commits beyond `flushed_lsn()`, before advancing PG's `confirmed_flush_lsn`.
+    fn record_idle_ack(&mut self, _safe_lsn: Lsn) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reconcile local journal recovery state against PostgreSQL's persisted
+    /// `slot.confirmed_flush_lsn`. If continuity up to `acked_lsn` cannot be
+    /// proven, resets `trimmed_lsn` to `acked_lsn`, clears broken segments, and
+    /// returns `Ok(true)` so lagging views cold-start resync.
+    fn reconcile_acked_lsn(&mut self, _acked_lsn: Lsn) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// Record that the shared replication slot was freshly created at `origin_lsn`
     /// (e.g. cold start, manual slot drop, or Primary->Standby failover).
@@ -113,10 +130,18 @@ pub trait JournalAdmin {
     fn remove_all(&self) -> Result<(), String>;
 }
 
-/// Shared PostgreSQL publication synchronization port used by the Supervisor.
+/// Shared PostgreSQL publication synchronization port used by the Supervisor and Bootstrap.
 pub trait PublicationAdmin {
     /// Ensure `pub_name` exists and publishes exactly the given `(schema, table)` set.
     fn ensure_shared_publication(
+        &self,
+        pub_name: &str,
+        tables: &[(String, String)],
+    ) -> Result<(), String>;
+
+    /// Verify that all `tables` are currently members of `pub_name` before exporting
+    /// a cold-start snapshot, preventing a view from activating without WAL coverage.
+    fn verify_tables_published(
         &self,
         pub_name: &str,
         tables: &[(String, String)],

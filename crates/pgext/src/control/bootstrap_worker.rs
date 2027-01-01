@@ -106,6 +106,7 @@ pub extern "C-unwind" fn dogpaddle_bootstrap_worker_main(arg: pg_sys::Datum) {
         wal_factory: &wal_factory,
         scanner: &scanner,
         catalog: &catalog,
+        publications: &catalog,
         sink: &sink,
         state_store: &state_store,
         observer: &observer,

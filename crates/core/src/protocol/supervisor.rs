@@ -149,12 +149,20 @@ fn collect_runnable_summary(entries: &[crate::ports::ViewScheduleEntry]) -> Runn
     summary
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineHealth {
+    Idle,
+    Ready,
+    PubSyncFailed,
+    FuseTripped,
+}
+
 fn reconcile_shared_pipeline<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
     entries: &[crate::ports::ViewScheduleEntry],
     union_tables: BTreeSet<(String, String)>,
     spawn_pools: bool,
-) -> bool
+) -> PipelineHealth
 where
     C: SupervisorCatalog,
     H: WorkerHost,
@@ -165,21 +173,25 @@ where
     O: SupervisorObserver,
 {
     let tables_vec: Vec<(String, String)> = union_tables.into_iter().collect();
-    if let Err(err) = deps
+    let pub_ok = match deps
         .publications
         .ensure_shared_publication(SHARED_PUBLICATION_NAME, &tables_vec)
     {
-        deps.observer.warn(&format!(
-            "dogpaddle: failed to sync shared publication '{SHARED_PUBLICATION_NAME}': {err}"
-        ));
-    }
+        Ok(()) => true,
+        Err(err) => {
+            deps.observer.warn(&format!(
+                "dogpaddle: failed to sync shared publication '{SHARED_PUBLICATION_NAME}': {err}"
+            ));
+            false
+        }
+    };
 
     if let Some(limit_bytes) = deps.max_slot_lag_bytes
         && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(deps.slot_name)
         && lag_bytes > limit_bytes
     {
         trip_slot_lag_fuse(deps, entries, lag_bytes, limit_bytes);
-        return true;
+        return PipelineHealth::FuseTripped;
     }
 
     if !deps.workers.is_decoder_running() {
@@ -192,7 +204,11 @@ where
             }
         }
     }
-    false
+    if pub_ok {
+        PipelineHealth::Ready
+    } else {
+        PipelineHealth::PubSyncFailed
+    }
 }
 
 fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
@@ -458,32 +474,21 @@ fn reconcile_once_at<C, H, A, P, J, S, O>(
 
     let mut summary = collect_runnable_summary(&entries);
     let union_tables = std::mem::take(&mut summary.union_tables);
-    let slot_fuse_tripped = summary.subscribed_count > 0
-        && reconcile_shared_pipeline(deps, &entries, union_tables, summary.runnable_count > 0);
-    let shared_slot_ready = summary.runnable_count > 0
-        && !slot_fuse_tripped
-        && matches!(
-            deps.catalog.query_slot_confirmed_flush(deps.slot_name),
-            Ok(Some(_))
-        );
+    let health = if summary.subscribed_count > 0 {
+        reconcile_shared_pipeline(deps, &entries, union_tables, summary.runnable_count > 0)
+    } else {
+        PipelineHealth::Idle
+    };
+    let slot_fuse_tripped = health == PipelineHealth::FuseTripped;
+    let slot_ok = matches!(deps.catalog.query_slot_confirmed_flush(deps.slot_name), Ok(Some(_)));
+    let shared_slot_ready = summary.runnable_count > 0 && health == PipelineHealth::Ready && slot_ok;
 
-    let bootstrap_cap = deps.max_bootstrap_workers.max(1);
-    let remaining_after_drops = entries
+    let cap = deps.max_bootstrap_workers.max(1);
+    let remaining = entries
         .iter()
-        .filter(|entry| {
-            reconcile_view_entry(
-                deps,
-                entry,
-                slot_fuse_tripped,
-                shared_slot_ready,
-                bootstrap_cap,
-                backoff,
-                now,
-            )
-        })
+        .filter(|e| reconcile_view_entry(deps, e, slot_fuse_tripped, shared_slot_ready, cap, backoff, now))
         .count();
-
-    reconcile_idle_or_gc(deps, &summary, remaining_after_drops, slot_fuse_tripped);
+    reconcile_idle_or_gc(deps, &summary, remaining, slot_fuse_tripped);
 }
 
 #[cfg(test)]
