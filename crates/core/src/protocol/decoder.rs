@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use crate::ports::{
-    JournalWriter, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME, WalClient, WalClientFactory, WalEvent,
+    JournalWriter, SHARED_PUBLICATION_NAME, WalClient, WalClientFactory, WalEvent,
 };
 use crate::wire::{JournalTxChunk, JournalTxRecord, PgOutputHeader, peek_pgoutput_header};
 
@@ -304,6 +304,7 @@ pub fn run_decoder_session<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
     observer: &O,
+    slot_name: &str,
 ) -> Result<DecoderOutcome, String>
 where
     W: WalClientFactory,
@@ -314,6 +315,7 @@ where
         wal_factory,
         journal,
         observer,
+        slot_name,
         ChunkLimits {
             max_bytes: DECODER_TX_CHUNK_BYTES,
             max_msgs: DECODER_TX_CHUNK_MSGS,
@@ -351,6 +353,7 @@ fn run_decoder_session_with_limits<W, J, O>(
     wal_factory: &W,
     journal: &mut J,
     observer: &O,
+    slot_name: &str,
     limits: ChunkLimits,
 ) -> Result<DecoderOutcome, String>
 where
@@ -359,8 +362,8 @@ where
     O: DecoderObserver,
 {
     let wal = wal_factory.connect()?;
-    if !observer.query_slot_exists(SHARED_SLOT_NAME)? {
-        let snap = wal.create_slot_export_snapshot(SHARED_SLOT_NAME)?;
+    if !observer.query_slot_exists(slot_name)? {
+        let snap = wal.create_slot_export_snapshot(slot_name)?;
         journal.reset_to_origin(snap.consistent_point)?;
         observer.on_safe_lsn(snap.consistent_point);
         observer.log(&format!(
@@ -370,10 +373,10 @@ where
     }
 
     // `Lsn(0)` tells PostgreSQL to start streaming from the slot's `confirmed_flush_lsn`.
-    wal.start_replication(SHARED_SLOT_NAME, Lsn(0), SHARED_PUBLICATION_NAME)?;
+    wal.start_replication(slot_name, Lsn(0), SHARED_PUBLICATION_NAME)?;
     observer.log(&format!(
         "dogpaddle[decoder]: streaming shared slot '{}' (journal flushed_lsn={})",
-        SHARED_SLOT_NAME,
+        slot_name,
         journal.flushed_lsn()
     ));
 
@@ -612,7 +615,7 @@ mod tests {
             slot_exists: Cell::new(true),
         };
 
-        let out = run_decoder_session(&factory, &mut journal, &obs).unwrap();
+        let out = run_decoder_session(&factory, &mut journal, &obs, "dogpaddle_slot_shared").unwrap();
         assert_eq!(out, DecoderOutcome::Shutdown);
         assert_eq!(journal.flushed, Lsn(300));
         assert_eq!(journal.batches.len(), 1);
@@ -656,7 +659,14 @@ mod tests {
             max_msgs: 2,
         };
 
-        let out = run_decoder_session_with_limits(&factory, &mut journal, &obs, limits).unwrap();
+        let out = run_decoder_session_with_limits(
+            &factory,
+            &mut journal,
+            &obs,
+            "dogpaddle_slot_shared",
+            limits,
+        )
+        .unwrap();
         assert_eq!(out, DecoderOutcome::Reconnect);
         // Committed LSN stopped at 250; interrupted tx at 300 must not advance flushed_lsn.
         assert_eq!(journal.flushed, Lsn(250));
@@ -695,7 +705,7 @@ mod tests {
             slot_exists: Cell::new(true),
         };
 
-        let out = run_decoder_session(&factory, &mut journal, &obs).unwrap();
+        let out = run_decoder_session(&factory, &mut journal, &obs, "dogpaddle_slot_shared").unwrap();
         assert_eq!(out, DecoderOutcome::Shutdown);
         assert_eq!(*acks.borrow(), vec![Lsn(100), Lsn(500)]);
     }

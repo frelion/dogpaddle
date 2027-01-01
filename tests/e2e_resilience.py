@@ -86,7 +86,7 @@ def test_spill_and_initial_checkpoint(c: PgCluster) -> tuple[int, int]:
     tier_id, _, _, _, _ = c.view_checkpoint_info("cust_tier_cnt")
     assert sales_id % POOL_SIZE != tier_id % POOL_SIZE, "views should land on distinct shards"
     assert status == "active" and cp_uuid0 and cp_lsn0
-    view_dir = c.storage / f"view_{sales_id}"
+    view_dir = c.db_storage / f"view_{sales_id}"
     assert view_dir.is_dir() and any(view_dir.rglob("*")), f"expected spill/cp files in {view_dir}"
     print(f"  -> PASS (sales_id={sales_id} shard={sales_id % POOL_SIZE}, tier_id={tier_id} shard={tier_id % POOL_SIZE})")
     return sales_id, tier_id
@@ -120,7 +120,7 @@ def test_checkpoint_rotation_and_sigterm_warm_resume(c: PgCluster, sales_shard: 
     c.catchup(["sales_summary", "cust_tier_cnt"])
     _, cp_lsn2 = _ensure_uncheckpointed_gap(c, "sales_summary", [])
     slot_cf = c.sql(
-        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'"
+        f"SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = '{c.slot_name}'"
     )
     assert slot_cf and _lsn_cmp(c, slot_cf, ">=", cp_lsn2)
 
@@ -167,7 +167,7 @@ def test_hard_sigkill_crash_recovery(c: PgCluster) -> None:
 
 def test_missing_checkpoint_dir_self_heal(c: PgCluster, sales_id: int) -> None:
     print("[4/7] Self-healing cold-start fallback when checkpoint dir is deleted...")
-    view_dir = c.storage / f"view_{sales_id}"
+    view_dir = c.db_storage / f"view_{sales_id}"
     shutil.rmtree(view_dir)
     off = c.log_offset()
     os.kill(c.find_latest_pool_pid(sales_id % POOL_SIZE), signal.SIGTERM)
@@ -204,7 +204,7 @@ def test_rolling_journal_trim_and_shard_resync(c: PgCluster, tier_shard: int) ->
         c.catchup("sales_summary")
         c.assert_equal("sales_summary", SALES_SQL, "t5-unpaused-shard")
 
-        trimmed_file = c.storage / "journal" / "trimmed_lsn"
+        trimmed_file = c.journal_dir / "trimmed_lsn"
         c.wait_until(
             lambda: trimmed_file.exists()
             and int.from_bytes(trimmed_file.read_bytes(), "little") > tier_applied_u64,
@@ -278,9 +278,7 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
                 except ProcessLookupError:
                     pass
                 resumed = True
-            slot_cnt = int(
-                c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")
-            )
+            slot_cnt = c.slot_count()
             return status == "error" and slot_cnt == 0 and "max_disk_mb" in last_err and "circuit breaker" in last_err
 
         c.wait_until(fuse_tripped, timeout=20.0, interval=0.1, err_msg="WAL lag circuit breaker did not trip")
@@ -305,17 +303,9 @@ def test_cleanup_and_fast_stop(c: PgCluster, sales_id: int) -> None:
     print("[7/7] Drop cleanup (storage dirs, journal, slot, pub, pools) + fast stop...")
     c.sql("SELECT dogpaddle.drop_streaming_table('sales_summary');")
     c.sql("SELECT dogpaddle.drop_streaming_table('cust_tier_cnt');")
-    c.wait_until(
-        lambda: (
-            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
-        ),
-        err_msg="cleanup timed out after dropping views",
-    )
-    assert not (c.storage / f"view_{sales_id}").exists()
-    assert not (c.storage / "journal").exists()
+    c.wait_all_cleaned()
+    assert not (c.db_storage / f"view_{sales_id}").exists()
+    assert not (c.journal_dir).exists()
     assert c.sql("SELECT to_regclass('public.sales_summary') IS NULL") in ("t", "true")
     c.fast_stop()
     print("  -> PASS (all storage/metadata cleaned + clean fast stop)")
@@ -350,7 +340,7 @@ def test_primary_standby_ha_failover(c: PgCluster, sales_id: int) -> None:
 
         stby.wait_until(
             lambda: int(stby.sql("SELECT count(*) FROM dogpaddle.views WHERE status = 'active'")) == 2
-            and int(stby.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1,
+            and stby.slot_count(c.slot_name) == 1,
             timeout=30.0,
             err_msg="promoted standby did not recreate shared slot and restore active views",
         )
@@ -417,7 +407,7 @@ def test_pause_resume_lifecycle(c: PgCluster) -> None:
             timeout=15.0,
             err_msg="pool workers were not stopped when all views paused",
         )
-        assert int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1
+        assert c.slot_count() == 1
         c.sql("INSERT INTO public.customers VALUES (802, 'gap_tier', 'bio2');")
         c.sql("INSERT INTO public.orders VALUES (802, 802, 'paid', 'music', 44.000000, 'p802');")
         c.sql("INSERT INTO public.excl_pause_tbl VALUES (5, 'b', 7);")
@@ -567,32 +557,30 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         shutil.copy2(src, ext_dir / src.name)
     shutil.copy2(Path(__file__).resolve().parent / "fixtures" / "dogpaddle--0.1.1.sql", ext_dir / "dogpaddle--0.1.1.sql")
 
-    # Hold supervisor stopped while installing 0.1.1 schema and migrating to 0.1.3.
+    # Hold supervisor stopped while installing 0.1.1 schema and migrating to 0.1.4.
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\nextension_control_path = '{ext_root}:$system'\n"
     with PgCluster("dogpaddle-upg-", PORT + 30, conf, init_overrides=BASE_OVERRIDES) as upg:
         upg.sql("DROP EXTENSION IF EXISTS dogpaddle; CREATE EXTENSION dogpaddle VERSION '0.1.1';")
         assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.1"
-        src_sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS total FROM public.upg_src GROUP BY grp"
+        src_sql = "SELECT id, amt FROM public.upg_src WHERE amt > 10.5"
         upg.sql(
-            "CREATE TABLE public.upg_src (id INT PRIMARY KEY, grp TEXT NOT NULL, amt INT NOT NULL);"
-            "INSERT INTO public.upg_src VALUES (1, 'a', 10), (2, 'b', 20);"
-            "CREATE TABLE public.st_upg (grp TEXT NOT NULL, cnt BIGINT, total NUMERIC);"
-            "CREATE UNIQUE INDEX ON public.st_upg (grp);"
+            "CREATE TABLE public.upg_src (id INT PRIMARY KEY, grp TEXT NOT NULL, amt NUMERIC(10, 2) NOT NULL);"
+            "INSERT INTO public.upg_src VALUES (1, 'a', 10.00), (2, 'b', 20.50);"
+            "CREATE TABLE public.st_upg (id INT NOT NULL, amt NUMERIC);"
+            "CREATE UNIQUE INDEX ON public.st_upg (id);"
         )
         legacy_plan = {
             "sources": [{"source_id": 0, "relid": 12345, "schema": "public", "table": "upg_src",
-                "columns": [{"name": "id", "pg_type": "Int4"}, {"name": "grp", "pg_type": "Text"}, {"name": "amt", "pg_type": "Int4"}],
+                "columns": [{"name": "id", "pg_type": "Int4"}, {"name": "amt", "pg_type": "Numeric"}],
                 "pk_col_indices": [0]}],
-            "output_columns": [{"name": "grp", "pg_type": "Text"}, {"name": "cnt", "pg_type": "Int8"}, {"name": "total", "pg_type": "Int8"}],
-            "root": {"Aggregate": {
+            "output_columns": [{"name": "id", "pg_type": "Int4"}, {"name": "amt", "pg_type": "Numeric"}],
+            "root": {"Filter": {
                 "input": {"Scan": {"source_id": 0}},
-                "group_by": [{"Column": 1}],
-                "aggs": [
-                    {"func": "CountStar", "arg": None, "input_type": None, "output_type": "Int8", "distinct": False, "filter": None},
-                    {"func": "Sum", "arg": {"Column": 2}, "input_type": "Int4", "output_type": "Int8", "distinct": False, "filter": None},
-                ],
-                "output_exprs": [{"Column": 0}, {"Column": 1}, {"Column": 2}],
-                "having": None,
+                "predicate": {"Binary": {
+                    "op": "Gt",
+                    "left": {"Column": 1},
+                    "right": {"Literal": {"Numeric": {"sign": 1, "msb_exp": 1, "digits": [1, 0, 5]}}},
+                }},
             }},
         }
         ins_view = lambda vn, pj, st: upg.sql(
@@ -601,16 +589,19 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         )
         ins_view("st_upg", legacy_plan, "initializing")
         upg.sql("INSERT INTO dogpaddle.view_sources (view_id, source_relid) SELECT view_id, 'public.upg_src'::regclass::oid FROM dogpaddle.views;")
-        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.3';")
-        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.3"
+        # Plant an unstamped legacy checkpoint directory to prove upgrade self-heals cleanly.
+        (upg.db_storage / "view_1").mkdir(parents=True, exist_ok=True)
+        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.4';")
+        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.4"
         assert "pg_read_all_stats" in upg.sql("SELECT pg_get_viewdef('dogpaddle.view_status'::regclass)")
         assert upg.sql("SELECT source_schema || '.' || source_table FROM dogpaddle.view_sources") == "public.upg_src"
         upg.sql("ALTER SYSTEM SET dogpaddle.enabled = on;")
         upg.sql("SELECT pg_reload_conf();")
         upg.wait_active("st_upg")
-        upg.sql("INSERT INTO public.upg_src VALUES (3, 'a', 5);")
+        upg.sql("INSERT INTO public.upg_src VALUES (3, 'a', 15.25), (4, 'a', 10.50);")
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-sync")
+        assert (upg.db_storage / "view_1" / "dogpaddle_cp_format").read_text().strip() == "2"
         assert upg.sql("SELECT dogpaddle.pause_streaming_table('st_upg')") == "t"
         assert upg.sql("SELECT dogpaddle.resume_streaming_table('st_upg')") == "t"
         upg.catchup("st_upg")
@@ -624,22 +615,24 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         )
         err_txt = upg.sql("SELECT last_error FROM dogpaddle.views WHERE view_name = 'st_bad_ver'")
         assert "plan_version" in err_txt or "99" in err_txt, err_txt
-        upg.sql("INSERT INTO public.upg_src VALUES (4, 'c', 7);")
+        upg.sql("INSERT INTO public.upg_src VALUES (5, 'c', 22.00);")
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-isolated")
-    print("  -> PASS (0.1.1->0.1.3 upgrade, legacy JSON compat, plan_version=99 fail-closed)")
+    print("  -> PASS (0.1.1->0.1.4 upgrade, legacy NUMERIC JSON + unstamped CP self-heal, plan_version=99 fail-closed)")
 
 
 def test_maintenance_mode_drain_and_db_ops() -> None:
     from harness import psql
 
-    print("[11/11] Maintenance mode (dogpaddle.enabled=off) drains connections for DROP/RENAME/TEMPLATE...")
+    print("[11/11] Maintenance mode drain + same-cluster restore & name swap (per-DB slot isolation)...")
     m_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.m_src GROUP BY k"
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\n"
     with PgCluster("dogpaddle-maint-", PORT + 40, conf, init_overrides=BASE_OVERRIDES) as m:
         dbq = lambda db, sql: psql(m.sock, m.port, sql, dbname=db)
+        db_oid = lambda db: int(dbq(db, "SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()"))
         reload_sys = lambda **kw: ([m.sql(f"ALTER SYSTEM SET {k} = {v};") for k, v in kw.items()], m.sql("SELECT pg_reload_conf();"))
         m.sql("CREATE DATABASE dp_maint;")
+        orig_oid = db_oid("dp_maint")
         dbq("dp_maint", "CREATE EXTENSION dogpaddle;")
         dbq("dp_maint", "CREATE TABLE public.m_src (id INT PRIMARY KEY, k TEXT NOT NULL, v INT NOT NULL); INSERT INTO public.m_src VALUES (1, 'a', 10);")
         dbq("dp_maint", f"SELECT dogpaddle.create_streaming_table('st_m', $q${m_sql}$q$);")
@@ -647,6 +640,15 @@ def test_maintenance_mode_drain_and_db_ops() -> None:
         reload_sys(**{"dogpaddle.database": "'dp_maint'", "dogpaddle.enabled": "on"})
         m.wait_until(lambda: dbq("dp_maint", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
         assert dbq("dp_maint", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
+        assert m.slot_count(f"dogpaddle_slot_{orig_oid}") == 1
+
+        # Dump dp_maint and restore into a brand-new DB while keeping dp_maint + its slot alive.
+        dump_file = m.tmp / "dp_maint.sql"
+        run([str(PG_BIN / "pg_dump"), "-h", m.sock, "-p", str(m.port), "-d", "dp_maint", "-f", str(dump_file)])
+        m.sql("CREATE DATABASE dp_restored;")
+        new_oid = db_oid("dp_restored")
+        assert new_oid != orig_oid
+        run([str(PG_BIN / "psql"), "-h", m.sock, "-p", str(m.port), "-d", "dp_restored", "-v", "ON_ERROR_STOP=1", "-f", str(dump_file)])
 
         reload_sys(**{"dogpaddle.enabled": "off"})
         m.wait_until(
@@ -656,24 +658,30 @@ def test_maintenance_mode_drain_and_db_ops() -> None:
         )
         assert dbq("dp_maint", "SELECT supervisor_pid, decoder_pid, pool_workers_alive FROM dogpaddle.status()") == "0|0|0"
         m.sql("CREATE DATABASE dp_maint_clone TEMPLATE dp_maint;")
-        m.sql("ALTER DATABASE dp_maint RENAME TO dp_maint_renamed;")
+        m.sql("ALTER DATABASE dp_maint RENAME TO dp_maint_bak;")
+        m.sql("ALTER DATABASE dp_restored RENAME TO dp_maint;")
         m.sql("DROP DATABASE dp_maint_clone;")
 
-        reload_sys(**{"dogpaddle.database": "'dp_maint_renamed'", "dogpaddle.enabled": "on"})
-        m.wait_until(lambda: dbq("dp_maint_renamed", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
-        dbq("dp_maint_renamed", "INSERT INTO public.m_src VALUES (2, 'b', 5);")
-        assert dbq("dp_maint_renamed", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
-        assert int(dbq("dp_maint_renamed", "SELECT total FROM public.st_m WHERE k = 'b'")) == 5
+        # Re-enable on swapped-in dp_maint: must create dogpaddle_slot_<new_oid> without colliding with dp_maint_bak's slot.
+        reload_sys(**{"dogpaddle.database": "'dp_maint'", "dogpaddle.enabled": "on"})
+        m.wait_until(lambda: dbq("dp_maint", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
+        assert m.slot_count(f"dogpaddle_slot_{orig_oid}") == 1
+        assert m.slot_count(f"dogpaddle_slot_{new_oid}") == 1
+        dbq("dp_maint", "INSERT INTO public.m_src VALUES (2, 'b', 5);")
+        assert dbq("dp_maint", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
+        assert int(dbq("dp_maint", "SELECT total FROM public.st_m WHERE k = 'b'")) == 5
 
-        assert dbq("dp_maint_renamed", "SELECT dogpaddle.drop_streaming_table('st_m');") == "t"
-        m.wait_until(lambda: int(dbq("dp_maint_renamed", "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 0, timeout=15.0)
+        assert dbq("dp_maint", "SELECT dogpaddle.drop_streaming_table('st_m');") == "t"
+        m.wait_until(lambda: m.slot_count(f"dogpaddle_slot_{new_oid}") == 0, timeout=15.0)
         reload_sys(**{"dogpaddle.enabled": "off"})
         m.wait_until(
-            lambda: int(m.sql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'dp_maint_renamed'")) == 0,
+            lambda: int(m.sql("SELECT count(*) FROM pg_stat_activity WHERE datname IN ('dp_maint', 'dp_maint_bak') AND backend_type LIKE 'dogpaddle%'")) == 0,
             timeout=15.0,
         )
-        m.sql("DROP DATABASE dp_maint_renamed;")
-    print("  -> PASS (enabled=off drained 100%, TEMPLATE/RENAME/DROP succeeded, hot-reattach synced)")
+        m.sql(f"SELECT pg_drop_replication_slot('dogpaddle_slot_{orig_oid}');")
+        m.sql("DROP DATABASE dp_maint;")
+        m.sql("DROP DATABASE dp_maint_bak;")
+    print("  -> PASS (enabled=off drained, TEMPLATE/RENAME/DROP, same-cluster restore & name swap with distinct slots)")
 
 
 def main() -> None:

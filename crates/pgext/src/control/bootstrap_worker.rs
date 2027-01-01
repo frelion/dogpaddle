@@ -94,7 +94,11 @@ pub extern "C-unwind" fn dogpaddle_bootstrap_worker_main(arg: pg_sys::Datum) {
         sql_conninfo: conn_infos.sql_conninfo.clone(),
     };
     let sink = SpiDeltaSink::default();
-    let state_store = FsStateStore::from_config(&conn_infos.data_directory);
+    let state_store = FsStateStore::for_db(
+        &conn_infos.data_directory,
+        conn_infos.db_oid,
+        conn_infos.use_legacy_storage,
+    );
     let observer = PgSessionObserver;
 
     let deps = BootstrapDeps {

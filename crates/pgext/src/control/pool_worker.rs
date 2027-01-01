@@ -38,7 +38,11 @@ pub extern "C-unwind" fn dogpaddle_pool_worker_main(arg: pg_sys::Datum) {
     shmem::register_pool_worker(shard_id, _pid_guard.1);
 
     let engine_factory = DbspEngineFactory;
-    let state_store = FsStateStore::from_config(&conn_infos.data_directory);
+    let state_store = FsStateStore::for_db(
+        &conn_infos.data_directory,
+        conn_infos.db_oid,
+        conn_infos.use_legacy_storage,
+    );
     let journal_factory = FsJournalReaderFactory::new(state_store.journal_dir());
     let catalog = PgCatalogRepo;
     let sink = SpiDeltaSink::default();

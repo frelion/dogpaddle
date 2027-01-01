@@ -3,11 +3,16 @@
 use crate::types::Lsn;
 use crate::wire::{JournalTxChunk, JournalTxRecord};
 
-/// Shared logical replication slot name (one per database).
+/// Legacy shared logical replication slot name (retained for upgraded databases).
 pub const SHARED_SLOT_NAME: &str = "dogpaddle_slot_shared";
 
 /// Shared PostgreSQL publication name (one per database).
 pub const SHARED_PUBLICATION_NAME: &str = "dogpaddle_pub_shared";
+
+/// Per-database shared logical replication slot name isolating restored/renamed DBs.
+pub fn shared_slot_name_for_db(db_oid: u32) -> String {
+    format!("dogpaddle_slot_{db_oid}")
+}
 
 /// Result of reading committed transactions from the local Change Journal.
 #[derive(Debug, Clone, PartialEq, Eq)]

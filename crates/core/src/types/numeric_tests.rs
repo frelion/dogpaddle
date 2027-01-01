@@ -265,3 +265,18 @@ fn numeric_typmod_and_int_casts() {
             .is_err()
     );
 }
+
+#[test]
+fn numeric_legacy_v011_json_without_dscale() {
+    let cases = [
+        (r#"{"sign":1,"msb_exp":1,"digits":[1,0,5]}"#, "10.5"),
+        (r#"{"sign":0,"msb_exp":0,"digits":[]}"#, "0"),
+        (r#"{"sign":1,"msb_exp":1,"digits":[4,2]}"#, "42"),
+        (r#"{"sign":-1,"msb_exp":-3,"digits":[2,5]}"#, "-0.0025"),
+        (r#"{"sign":1,"msb_exp":1,"dscale":3,"digits":[1,0,5]}"#, "10.500"),
+    ];
+    for (raw, expected) in cases {
+        let n: PgNumeric = serde_json::from_str(raw).unwrap();
+        assert_eq!(n.to_pg_string(), expected, "legacy JSON mismatch for {raw}");
+    }
+}

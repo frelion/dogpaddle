@@ -383,11 +383,11 @@ mod tests {
         };
 
         let engine = EngineHandle::spawn(EngineLaunchConfig {
-            plan,
+            plan: plan.clone(),
             workers: 1,
             max_rss_bytes: Some(256 * 1024 * 1024),
             storage: Some(StorageSpec {
-                dir: storage_dir,
+                dir: storage_dir.clone(),
                 min_spill_bytes: 0,
                 init_checkpoint: Some(cp1_uuid),
             }),
@@ -409,6 +409,37 @@ mod tests {
         assert_ne!(cp1_uuid, cp2.uuid);
         engine.gc_checkpoints(cp2.uuid).unwrap();
         engine.shutdown();
+
+        // Missing or mismatched checkpoint format stamp must fail warm restore cleanly.
+        let stamp_path = storage_dir.join(worker::CP_FORMAT_FILE);
+        std::fs::remove_file(&stamp_path).unwrap();
+        assert!(
+            EngineHandle::spawn(EngineLaunchConfig {
+                plan: plan.clone(),
+                workers: 1,
+                max_rss_bytes: Some(256 * 1024 * 1024),
+                storage: Some(StorageSpec {
+                    dir: storage_dir.clone(),
+                    min_spill_bytes: 0,
+                    init_checkpoint: Some(cp2.uuid),
+                }),
+            })
+            .is_err()
+        );
+        std::fs::write(&stamp_path, "999").unwrap();
+        assert!(
+            EngineHandle::spawn(EngineLaunchConfig {
+                plan,
+                workers: 1,
+                max_rss_bytes: Some(256 * 1024 * 1024),
+                storage: Some(StorageSpec {
+                    dir: storage_dir,
+                    min_spill_bytes: 0,
+                    init_checkpoint: Some(cp2.uuid),
+                }),
+            })
+            .is_err()
+        );
 
         assert_eq!(
             pg_target.keys().cloned().collect::<Vec<_>>(),

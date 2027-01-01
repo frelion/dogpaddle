@@ -69,7 +69,12 @@ fn query_sync_state(view_name: &str) -> Result<Option<ViewSyncState>, String> {
     let raw = crate::kernel::spi_tx::with_latest_snapshot(|| {
         Spi::connect(|client| {
             let mut rows = client.select(
-                "SELECT status, applied_lsn::text, last_error
+                "SELECT status,
+                        applied_lsn::text,
+                        CASE WHEN pg_catalog.pg_has_role(session_user, 'pg_read_all_stats', 'MEMBER')
+                             THEN last_error
+                             ELSE NULL
+                        END
                  FROM dogpaddle.views
                  WHERE view_name = $1",
                 Some(1),

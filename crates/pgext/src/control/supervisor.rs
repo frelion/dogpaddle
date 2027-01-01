@@ -335,7 +335,11 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
             let slots = LibpqWalFactory {
                 repl_conninfo: info.repl_conninfo.clone(),
             };
-            let store = FsStateStore::from_config(&info.data_directory);
+            let store = FsStateStore::for_db(
+                &info.data_directory,
+                info.db_oid,
+                info.use_legacy_storage,
+            );
             let journal = FsJournalAdmin::new(store.journal_dir());
             let mut deps = SupervisorDeps {
                 catalog: &catalog,
@@ -345,6 +349,7 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 journal: &journal,
                 state_store: &store,
                 observer: &observer,
+                slot_name: &info.shared_slot_name,
                 max_slot_lag_bytes: configured_max_slot_lag_bytes(),
                 max_journal_bytes: configured_max_journal_bytes(),
                 pool_size: configured_worker_pool_size(),

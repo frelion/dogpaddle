@@ -36,13 +36,38 @@ use super::ValueError;
     Serialize,
     Deserialize,
     serde::Serialize,
-    serde::Deserialize,
 )]
 pub struct PgNumeric {
     pub(super) sign: i8,
     pub(super) msb_exp: i32,
     pub(super) dscale: i32,
     pub(super) digits: Vec<u8>,
+}
+
+impl<'de> serde::Deserialize<'de> for PgNumeric {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct RawPgNumeric {
+            sign: i8,
+            msb_exp: i32,
+            #[serde(default)]
+            dscale: Option<i32>,
+            digits: Vec<u8>,
+        }
+        let raw = <RawPgNumeric as serde::Deserialize>::deserialize(deserializer)?;
+        let canonical_scale = if raw.sign == 0 || raw.digits.is_empty() {
+            0
+        } else {
+            (raw.digits.len() as i32 - 1 - raw.msb_exp).max(0)
+        };
+        let dscale = raw.dscale.unwrap_or(canonical_scale).max(canonical_scale);
+        Ok(Self {
+            sign: raw.sign,
+            msb_exp: raw.msb_exp,
+            dscale,
+            digits: raw.digits,
+        })
+    }
 }
 
 fn cmp_canonical(

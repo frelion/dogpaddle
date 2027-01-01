@@ -7,6 +7,9 @@ use pgrx::prelude::*;
 /// Local PostgreSQL server parameters discovered by a BGW on startup.
 #[derive(Debug, Clone)]
 pub struct LocalConnInfos {
+    pub db_oid: u32,
+    pub shared_slot_name: String,
+    pub use_legacy_storage: bool,
     pub wal_level: String,
     pub data_directory: String,
     pub repl_conninfo: String,
@@ -127,24 +130,39 @@ pub fn maybe_log_standby_snapshot(cooldown_secs: u64) {
 }
 
 pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
-    let (wal_level, data_directory, port, sock_dirs, user) = run_bgw_tx_fallible(|| {
-        let wal_level: String = Spi::get_one("SHOW wal_level")
+    let (db_oid, has_legacy_slot, wal_level, data_directory, port, sock_dirs, user) =
+        run_bgw_tx_fallible(|| {
+            let db_oid: pg_sys::Oid =
+                Spi::get_one("SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()")
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "failed to resolve current database OID".to_string())?;
+            let has_legacy_slot: bool = Spi::get_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_replication_slots
+                    WHERE slot_name = 'dogpaddle_slot_shared'
+                      AND slot_type = 'logical'
+                      AND database = current_database()
+                )",
+            )
             .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let data_directory: String = Spi::get_one("SHOW data_directory")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let port: String = Spi::get_one("SHOW port")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let sock_dirs: String = Spi::get_one("SHOW unix_socket_directories")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let user: String = Spi::get_one("SELECT current_user::text")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        Ok((wal_level, data_directory, port, sock_dirs, user))
-    })?;
+            .unwrap_or(false);
+            let wal_level: String = Spi::get_one("SHOW wal_level")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let data_directory: String = Spi::get_one("SHOW data_directory")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let port: String = Spi::get_one("SHOW port")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let sock_dirs: String = Spi::get_one("SHOW unix_socket_directories")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let user: String = Spi::get_one("SELECT current_user::text")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            Ok((db_oid.to_u32(), has_legacy_slot, wal_level, data_directory, port, sock_dirs, user))
+        })?;
 
     let host = sock_dirs
         .split(',')
@@ -155,8 +173,16 @@ pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
 
     let sql_conninfo = format!("host={host} port={port} dbname={dbname} user={user}");
     let repl_conninfo = format!("{sql_conninfo} replication=database");
+    let shared_slot_name = if has_legacy_slot {
+        dogpaddle_core::ports::SHARED_SLOT_NAME.to_string()
+    } else {
+        dogpaddle_core::ports::shared_slot_name_for_db(db_oid)
+    };
 
     Ok(LocalConnInfos {
+        db_oid,
+        shared_slot_name,
+        use_legacy_storage: has_legacy_slot,
         wal_level,
         data_directory,
         repl_conninfo,

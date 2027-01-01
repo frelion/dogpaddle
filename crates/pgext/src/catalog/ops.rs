@@ -223,7 +223,10 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND applied_lsn IS NOT NULL
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
-                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                          WHERE slot_name IN (
+                              'dogpaddle_slot_shared',
+                              'dogpaddle_slot_' || (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database())
+                          ) AND slot_type = 'logical'
                             AND database = current_database()
                       )
                      THEN 'active'
@@ -235,7 +238,10 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND applied_lsn IS NOT NULL
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
-                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                          WHERE slot_name IN (
+                              'dogpaddle_slot_shared',
+                              'dogpaddle_slot_' || (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database())
+                          ) AND slot_type = 'logical'
                             AND database = current_database()
                       )
                      THEN checkpoint_lsn
@@ -247,7 +253,10 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND applied_lsn IS NOT NULL
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
-                          WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                          WHERE slot_name IN (
+                              'dogpaddle_slot_shared',
+                              'dogpaddle_slot_' || (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database())
+                          ) AND slot_type = 'logical'
                             AND database = current_database()
                       )
                      THEN checkpoint_uuid

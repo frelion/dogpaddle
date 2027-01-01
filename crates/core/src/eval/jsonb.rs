@@ -99,15 +99,24 @@ pub(super) fn eval_jsonb_path(args: Vec<Value>, as_text: bool) -> Result<Value, 
     Ok(format_extracted(Some(cur), as_text))
 }
 
-fn contains_val(a: &JsonbVal, b: &JsonbVal) -> bool {
+fn is_primitive_scalar(v: &JsonbVal) -> bool {
+    matches!(
+        v,
+        JsonbVal::Number(_) | JsonbVal::String(_) | JsonbVal::Bool(_) | JsonbVal::Null
+    )
+}
+
+fn contains_val(a: &JsonbVal, b: &JsonbVal, top_level: bool) -> bool {
     match (a, b) {
         (JsonbVal::Object(ap), JsonbVal::Object(bp)) => bp
             .iter()
-            .all(|(k, bv)| obj_get(ap, k).is_some_and(|av| contains_val(av, bv))),
-        (JsonbVal::Array(ae), JsonbVal::Array(be)) => {
-            be.iter().all(|bv| ae.iter().any(|av| contains_val(av, bv)))
+            .all(|(k, bv)| obj_get(ap, k).is_some_and(|av| contains_val(av, bv, false))),
+        (JsonbVal::Array(ae), JsonbVal::Array(be)) => be
+            .iter()
+            .all(|bv| ae.iter().any(|av| contains_val(av, bv, false))),
+        (JsonbVal::Array(ae), scalar) if top_level && is_primitive_scalar(scalar) => {
+            ae.iter().any(|av| contains_val(av, scalar, false))
         }
-        (JsonbVal::Array(ae), scalar) => ae.iter().any(|av| contains_val(av, scalar)),
         (JsonbVal::Number(an), JsonbVal::Number(bn)) => an.cmp_value(bn) == Ordering::Equal,
         (JsonbVal::String(as_), JsonbVal::String(bs)) => as_ == bs,
         (JsonbVal::Bool(ab), JsonbVal::Bool(bb)) => ab == bb,
@@ -121,7 +130,11 @@ pub(super) fn eval_jsonb_contains(lv: Value, rv: Value, swap: bool) -> Result<Va
         return Err(mismatch("jsonb@>", "both operands must be jsonb".into()));
     };
     let (av, bv) = (a.to_val(), b.to_val());
-    let ok = if swap { contains_val(&bv, &av) } else { contains_val(&av, &bv) };
+    let ok = if swap {
+        contains_val(&bv, &av, true)
+    } else {
+        contains_val(&av, &bv, true)
+    };
     Ok(Value::Bool(ok))
 }
 
@@ -422,6 +435,30 @@ mod tests {
         assert_eq!(eval_to_jsonb(Value::Text("a\"b".into())).unwrap(), jb(r#""a\"b""#));
         assert_eq!(eval_jsonb_cast(PgJsonb::parse("42").unwrap(), PgType::Int4).unwrap(), Value::Int32(42));
         assert!(eval_jsonb_delete(jb("1"), Value::Text("a".into())).is_err());
+    }
+
+    #[test]
+    fn jsonb_nested_containment_matches_pg18() {
+        // Nested containment must match PG 18 `JsonbDeepContains`.
+        let cases = [
+            (r#"[{"a":1}]"#, r#"{"a":1}"#, false, false),
+            (r#"[{"a":1,"b":2}]"#, r#"[{"a":1}]"#, false, true),
+            (r#"{"a":[1,2]}"#, r#"{"a":1}"#, false, false),
+            (r#"{"a":[1,2]}"#, r#"{"a":[1]}"#, false, true),
+            (r#"[[1,2]]"#, "1", false, false),
+            (r#"[[1,2]]"#, "[1]", false, false),
+            (r#"[[1,2]]"#, "[[1]]", false, true),
+            (r#"[1,"x",true,null]"#, "1", false, true),
+            (r#"[1,"x",true,null]"#, r#""x""#, false, true),
+            (r#"[1,"x",true,null]"#, "true", false, true),
+            (r#"[1,"x",true,null]"#, "null", false, true),
+            ("[1.0]", "1.00", false, true),
+            (r#"{"a":1}"#, r#"[{"a":1}]"#, true, false),
+            ("1.00", "[1.0]", true, true),
+        ];
+        for (a, b, flip, exp) in cases {
+            assert_eq!(eval_jsonb_contains(jb(a), jb(b), flip).unwrap(), Value::Bool(exp), "{a} {flip} {b}");
+        }
     }
 
     trait AsJsonb {

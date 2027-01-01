@@ -13,10 +13,17 @@ pub struct FsStateStore {
 }
 
 impl FsStateStore {
-    pub fn from_config(data_directory: &str) -> Self {
-        let base_dir = configured_storage_dir()
+    pub fn for_db(data_directory: &str, db_oid: u32, use_legacy_root: bool) -> Self {
+        let root = configured_storage_dir()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(data_directory).join("dogpaddle_state"));
+        let base_dir = if use_legacy_root
+            && (root.join("journal").exists() || root.join("view_1").exists())
+        {
+            root
+        } else {
+            root.join(format!("db_{db_oid}"))
+        };
         Self { base_dir }
     }
 
@@ -25,8 +32,8 @@ impl FsStateStore {
     }
 }
 
-pub fn journal_dir_for(data_directory: &str) -> PathBuf {
-    FsStateStore::from_config(data_directory).journal_dir()
+pub fn journal_dir_for(data_directory: &str, db_oid: u32, use_legacy_root: bool) -> PathBuf {
+    FsStateStore::for_db(data_directory, db_oid, use_legacy_root).journal_dir()
 }
 
 impl StateStore for FsStateStore {

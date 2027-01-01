@@ -271,6 +271,26 @@ class PgCluster:
     def sql(self, sql: str, **kw) -> str:
         return psql(self.sock, self.port, sql, **kw)
 
+    @property
+    def db_oid(self) -> int:
+        return int(self.sql("SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()"))
+
+    @property
+    def slot_name(self) -> str:
+        return f"dogpaddle_slot_{self.db_oid}"
+
+    @property
+    def db_storage(self) -> Path:
+        return self.storage / f"db_{self.db_oid}"
+
+    @property
+    def journal_dir(self) -> Path:
+        return self.db_storage / "journal"
+
+    def slot_count(self, slot_name: str | None = None) -> int:
+        target = self.slot_name if slot_name is None else slot_name
+        return int(self.sql(f"SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{target}'"))
+
     def wait_ready(self, timeout: float = 25.0) -> None:
         wait_for_pg(self.sock, self.port, timeout=timeout)
 
@@ -427,3 +447,16 @@ class PgCluster:
     def peak_rss_mb(self) -> dict[str, float]:
         """VmHWM (MB) of every postmaster child, keyed by `pid:cmdline`."""
         return self._proc_mem_mb("VmHWM:")
+
+    def wait_all_cleaned(self, timeout: float = 15.0) -> None:
+        """Wait until all views, slots, dogpaddle publications, and pool workers are gone."""
+        self.wait_until(
+            lambda: (
+                int(self.sql("SELECT count(*) FROM dogpaddle.views")) == 0
+                and int(self.sql("SELECT count(*) FROM pg_replication_slots")) == 0
+                and int(self.sql("SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
+                and int(self.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
+            ),
+            timeout=timeout,
+            err_msg="cleanup timed out after dropping views",
+        )

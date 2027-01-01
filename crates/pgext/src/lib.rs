@@ -153,6 +153,8 @@ mod dogpaddle {
     }
 
     struct StatusSqlSnapshot {
+        db_oid: u32,
+        uses_legacy_slot: bool,
         active: i64,
         initializing: i64,
         paused: i64,
@@ -188,17 +190,38 @@ mod dogpaddle {
                 error = row.get::<i64>(4)?.unwrap_or(0);
                 invalid = row.get::<i64>(5)?.unwrap_or(0);
             }
-            let slot_lag = client
+            let db_oid = client
                 .select(
-                    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
-                     FROM pg_replication_slots
-                     WHERE slot_name = 'dogpaddle_slot_shared'
-                       AND database = current_database()",
+                    "SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()",
                     Some(1),
                     &[],
                 )?
                 .next()
-                .and_then(|r| r.get::<i64>(1).ok().flatten());
+                .and_then(|r| r.get::<pg_sys::Oid>(1).ok().flatten())
+                .map_or(0, pg_sys::Oid::to_u32);
+            let slot_row = client
+                .select(
+                    "SELECT slot_name::text,
+                            pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
+                     FROM pg_replication_slots
+                     WHERE slot_name IN (
+                         'dogpaddle_slot_shared',
+                         'dogpaddle_slot_' || (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database())
+                     )
+                       AND database = current_database()
+                     ORDER BY (slot_name = 'dogpaddle_slot_shared') DESC
+                     LIMIT 1",
+                    Some(1),
+                    &[],
+                )?
+                .next();
+            let (uses_legacy_slot, slot_lag) = match slot_row {
+                Some(r) => (
+                    r.get::<String>(1).ok().flatten().as_deref() == Some("dogpaddle_slot_shared"),
+                    r.get::<i64>(2).ok().flatten(),
+                ),
+                None => (false, None),
+            };
             let current_wal = client
                 .select("SELECT pg_current_wal_lsn()::text", Some(1), &[])?
                 .next()
@@ -210,6 +233,8 @@ mod dogpaddle {
                 .and_then(|r| r.get::<String>(1).ok().flatten())
                 .unwrap_or_default();
             Ok(StatusSqlSnapshot {
+                db_oid,
+                uses_legacy_slot,
                 active,
                 initializing,
                 paused,
@@ -263,7 +288,8 @@ mod dogpaddle {
 
         let snap = query_status_sql_snapshot()
             .unwrap_or_else(|e| pgrx::error!("dogpaddle.status failed: {e}"));
-        let journal_dir = crate::control::journal_dir_for(&snap.data_dir);
+        let journal_dir =
+            crate::control::journal_dir_for(&snap.data_dir, snap.db_oid, snap.uses_legacy_slot);
         let journal_bytes =
             crate::journal::journal_dir_bytes(&journal_dir).min(i64::MAX as u64) as i64;
 

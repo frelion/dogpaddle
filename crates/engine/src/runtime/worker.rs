@@ -147,6 +147,7 @@ pub(super) fn worker_main(
     evt_tx: &Sender<EngineEvent>,
     ready_tx: Sender<Result<(), String>>,
 ) {
+    let storage_dir = config.storage.as_ref().map(|s| s.dir.clone());
     let circuit_config = match build_circuit_config(&config) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -235,7 +236,15 @@ pub(super) fn worker_main(
             }
             EngineCommand::Checkpoint => {
                 let evt = match dbsp_handle.checkpoint().run() {
-                    Ok(meta) => EngineEvent::Checkpointed(CheckpointInfo { uuid: meta.uuid }),
+                    Ok(meta) => {
+                        if let Some(dir) = storage_dir.as_deref()
+                            && let Err(err) = write_cp_format_stamp(dir)
+                        {
+                            EngineEvent::Error(err)
+                        } else {
+                            EngineEvent::Checkpointed(CheckpointInfo { uuid: meta.uuid })
+                        }
+                    }
                     Err(err) => EngineEvent::Error(format!("dbsp checkpoint error: {err}")),
                 };
                 if evt_tx.send(evt).is_err() {
@@ -269,6 +278,29 @@ const MIN_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const FBUF_SLAB_BYTES_PER_CLASS: u64 = 512 * 1024;
+const CHECKPOINT_FORMAT_VERSION: u32 = 2;
+pub(super) const CP_FORMAT_FILE: &str = "dogpaddle_cp_format";
+
+fn write_cp_format_stamp(dir: &std::path::Path) -> Result<(), String> {
+    let path = dir.join(CP_FORMAT_FILE);
+    std::fs::write(&path, CHECKPOINT_FORMAT_VERSION.to_string()).map_err(|e| {
+        format!("failed to write checkpoint format stamp {:?}: {e}", path)
+    })
+}
+
+fn verify_cp_format_stamp(dir: &std::path::Path) -> Result<(), String> {
+    let path = dir.join(CP_FORMAT_FILE);
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        "checkpoint format version mismatch (missing stamp); triggering cold resync".to_string()
+    })?;
+    if raw.trim() != CHECKPOINT_FORMAT_VERSION.to_string() {
+        return Err(format!(
+            "checkpoint format version mismatch (got '{}', expected '{CHECKPOINT_FORMAT_VERSION}'); triggering cold resync",
+            raw.trim()
+        ));
+    }
+    Ok(())
+}
 
 fn build_circuit_config(config: &EngineLaunchConfig) -> Result<CircuitConfig, String> {
     let cache_bytes = config
@@ -288,6 +320,11 @@ fn build_circuit_config(config: &EngineLaunchConfig) -> Result<CircuitConfig, St
     if let Some(spec) = &config.storage {
         std::fs::create_dir_all(&spec.dir)
             .map_err(|e| format!("failed to create storage dir {:?}: {e}", spec.dir))?;
+        if spec.init_checkpoint.is_some() {
+            verify_cp_format_stamp(&spec.dir)?;
+        } else {
+            write_cp_format_stamp(&spec.dir)?;
+        }
         let storage_cfg = CircuitStorageConfig::for_config(
             StorageConfig {
                 path: spec.dir.to_string_lossy().into_owned(),

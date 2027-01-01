@@ -131,14 +131,7 @@ def _create_views(c: PgCluster, views: dict[str, str]) -> None:
 def _drop_all_and_stop(c: PgCluster, views: dict[str, str], label: str) -> None:
     for name in views:
         c.sql(f"SELECT dogpaddle.drop_streaming_table('{name}')")
-    c.wait_until(
-        lambda: (
-            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
-        ),
-        timeout=20.0,
-        err_msg=f"{label} cleanup timed out",
-    )
+    c.wait_all_cleaned(timeout=20.0)
     c.fast_stop()
 
 
@@ -191,7 +184,7 @@ def run_jepsen_chaos(
 ) -> None:
     print("[chaos 1/3] Corrupt tail .dpj segment frame + SIGKILL Decoder...")
     _check_all(c, views, "chaos1-pre")
-    segs = sorted((c.storage / "journal").glob("seg_*.dpj"))
+    segs = sorted((c.journal_dir).glob("seg_*.dpj"))
     assert segs, "expected at least one journal segment file"
     off = c.log_offset()
     with segs[-1].open("ab") as f:
@@ -282,7 +275,7 @@ def run_soak_curve(
             vlag = c.sql("SELECT COALESCE(MAX(wal_lag_bytes), 0) FROM dogpaddle.view_status")
             rss = max(c.current_rss_mb().values())
             hwm = max(c.peak_rss_mb().values())
-            jmb = _dir_mb(c.storage / "journal")
+            jmb = _dir_mb(c.journal_dir)
             print(
                 f"  {elapsed:6.1f}s | {txns:4d} | {act:>3}/{err:>3}/{inv:>3} | "
                 f"{(slot_lag or '0'):>10} | {vlag:>14} | {rss:6.1f} | {hwm:6.1f} | {jmb:10.2f}"

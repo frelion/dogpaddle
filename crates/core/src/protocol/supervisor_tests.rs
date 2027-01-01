@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use super::*;
-use crate::ports::{JournalGcReport, ViewScheduleEntry};
+use crate::ports::{JournalGcReport, SHARED_SLOT_NAME, ViewScheduleEntry};
 
 #[derive(Default)]
 struct FakeCatalog {
@@ -217,6 +217,7 @@ fn pool_workers_fixed_size_and_bootstrap_throttled() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -260,6 +261,7 @@ fn bootstrap_waits_for_shared_slot_before_spawning() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -280,6 +282,7 @@ fn bootstrap_waits_for_shared_slot_before_spawning() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -316,6 +319,7 @@ fn drop_last_view_cleans_pool_decoder_slot_pub_and_journal() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 1024,
         pool_size: 2,
@@ -361,6 +365,7 @@ fn wal_lag_fuse_stops_decoder_pools_and_bootstraps() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: Some(1024 * 1024),
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -401,7 +406,8 @@ fn resync_backoff_delays_retries_and_trips_error_after_five_failures() {
             journal: &journal,
             state_store: &store,
             observer: &obs,
-            max_slot_lag_bytes: None,
+            slot_name: SHARED_SLOT_NAME,
+        max_slot_lag_bytes: None,
             max_journal_bytes: 64 * 1024 * 1024,
             pool_size: 2,
             max_bootstrap_workers: 2,
@@ -455,7 +461,8 @@ fn manual_refresh_resets_resync_backoff_immediately() {
             journal: &journal,
             state_store: &store,
             observer: &obs,
-            max_slot_lag_bytes: None,
+            slot_name: SHARED_SLOT_NAME,
+        max_slot_lag_bytes: None,
             max_journal_bytes: 64 * 1024 * 1024,
             pool_size: 2,
             max_bootstrap_workers: 2,
@@ -506,6 +513,7 @@ fn partial_pause_keeps_subscription_and_retains_checkpoint() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -542,6 +550,7 @@ fn partial_pause_keeps_subscription_and_retains_checkpoint() {
         journal: &journal2,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -577,6 +586,7 @@ fn all_paused_stops_pools_keeps_decoder_and_slot_and_runs_gc() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: None,
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,
@@ -623,6 +633,7 @@ fn wal_lag_fuse_invalidates_paused_checkpoint_and_clears_journal() {
         journal: &journal,
         state_store: &store,
         observer: &obs,
+        slot_name: SHARED_SLOT_NAME,
         max_slot_lag_bytes: Some(1024 * 1024),
         max_journal_bytes: 64 * 1024 * 1024,
         pool_size: 2,

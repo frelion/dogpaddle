@@ -246,7 +246,7 @@ def test_full_operator_matrix_on_shared_pool(c: PgCluster) -> None:
     all_views = ["sales_summary", *_create_views(c, views)]
     c.catchup(all_views)
 
-    assert c.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name") == "dogpaddle_slot_shared"
+    assert c.sql("SELECT slot_name FROM pg_replication_slots ORDER BY slot_name") == c.slot_name
     assert c.sql("SELECT pubname FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'") == "dogpaddle_pub_shared"
     assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
     for name, sql in views.items():
@@ -411,7 +411,7 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
         timeout=10.0,
         err_msg="invalidated view was not unmounted from pool worker",
     )
-    assert int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1
+    assert c.slot_count() == 1
     assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bag'") == "active"
 
     c.sql("SELECT dogpaddle.refresh_streaming_table('st_bag');")
@@ -558,6 +558,12 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
         _check_ns("active", "INSERT INTO public.dp_ns_src VALUES (3, 30);", "post-drop-unused-col")
         c.sql("SET ROLE dp_app_user; ALTER TABLE public.dp_ns_src ALTER COLUMN v TYPE TEXT;")
         _check_ns("invalid", label="post-alter-type")
+        full_err = c.sql("SELECT last_error FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")
+        assert full_err and "dp_ns_src" in full_err, full_err
+        err_wfs_ns = c.sql("SET ROLE dp_app_user; SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", expect_error=True)
+        assert "invalid" in err_wfs_ns and full_err not in err_wfs_ns and "dp_ns_src" not in err_wfs_ns, err_wfs_ns
+        err_wfs_su = c.sql("SELECT dogpaddle.wait_for_sync('dp_ns_mv', 1000);", expect_error=True)
+        assert "invalid" in err_wfs_su and "dp_ns_src" in err_wfs_su, err_wfs_su
         c.sql("SELECT dogpaddle.drop_streaming_table('dp_ns_mv');")
         c.wait_until(
             lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'dp_ns_mv'")) == 0,
@@ -599,7 +605,7 @@ def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:
         lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'st_audit'")) == 0,
         err_msg="st_audit was not dropped",
     )
-    assert c.sql("SELECT slot_name FROM pg_replication_slots") == "dogpaddle_slot_shared"
+    assert c.sql("SELECT slot_name FROM pg_replication_slots") == c.slot_name
     assert c.sql("SELECT pubname FROM pg_publication WHERE pubname = 'dogpaddle_pub_shared'") == "dogpaddle_pub_shared"
     assert int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 2
 
@@ -609,17 +615,9 @@ def test_drop_lifecycle_and_fast_stop(c: PgCluster) -> None:
     for v in remaining:
         assert c.sql(f"SELECT dogpaddle.drop_streaming_table('{v}')") == "t"
 
-    c.wait_until(
-        lambda: (
-            int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_replication_slots")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_publication WHERE pubname LIKE 'dogpaddle_%'")) == 0
-            and int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0
-        ),
-        err_msg="not all views/slots/pubs/pools cleaned after dropping last view",
-    )
+    c.wait_all_cleaned()
     assert c.sql("SELECT to_regclass('public.sales_summary') IS NULL") in ("t", "true")
-    assert not (c.storage / "journal").exists(), "journal dir not removed after last drop"
+    assert not c.journal_dir.exists(), "journal dir not removed after last drop"
     c.fast_stop()
     print("  -> PASS (full cleanup + clean fast stop)")
 
@@ -1239,6 +1237,14 @@ def test_jsonb_semantics(c: PgCluster) -> None:
         "jb_ops": (
             "SELECT id, payload @> '{\"tags\": [\"b\"]}'::jsonb AS has_b, "
             "'{\"ok\": true}'::jsonb <@ payload AS ok_in, "
+            "payload @> '{\"nested\": {\"x\": 9}}'::jsonb AS nested_eq, "
+            "payload @> '{\"tags\": \"b\"}'::jsonb AS bad_obj_arr_scalar, "
+            "'[{\"a\": 1}]'::jsonb @> '{\"a\": 1}'::jsonb AS bad_arr_obj, "
+            "'{\"a\": 1}'::jsonb <@ '[{\"a\": 1}]'::jsonb AS bad_arr_obj_rev, "
+            "'[[1, 2]]'::jsonb @> '1'::jsonb AS bad_nested_scalar, "
+            "'[[1, 2]]'::jsonb @> '[1]'::jsonb AS bad_nested_arr, "
+            "'[[1, 2]]'::jsonb @> '[[1]]'::jsonb AS ok_nested_arr, "
+            "'[1, 2]'::jsonb @> '1'::jsonb AS ok_top_scalar, "
             "payload ? 'cnt' AS has_cnt, "
             "payload ?| ARRAY['cnt', 'missing'] AS any_k, "
             "payload ?& ARRAY['amt', 'tags'] AS all_k, "

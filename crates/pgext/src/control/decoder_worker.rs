@@ -93,7 +93,11 @@ pub extern "C-unwind" fn dogpaddle_decoder_main(_arg: pg_sys::Datum) {
     let wal_factory = LibpqWalFactory {
         repl_conninfo: conn_infos.repl_conninfo.clone(),
     };
-    let store = FsStateStore::from_config(&conn_infos.data_directory);
+    let store = FsStateStore::for_db(
+        &conn_infos.data_directory,
+        conn_infos.db_oid,
+        conn_infos.use_legacy_storage,
+    );
     let mut journal =
         match FsJournalWriter::open(store.journal_dir(), configured_journal_segment_bytes()) {
             Ok(j) => j,
@@ -106,7 +110,12 @@ pub extern "C-unwind" fn dogpaddle_decoder_main(_arg: pg_sys::Datum) {
 
     while !BackgroundWorker::sigterm_received() {
         journal.set_segment_bytes(configured_journal_segment_bytes());
-        match run_decoder_session(&wal_factory, &mut journal, &observer) {
+        match run_decoder_session(
+            &wal_factory,
+            &mut journal,
+            &observer,
+            &conn_infos.shared_slot_name,
+        ) {
             Ok(DecoderOutcome::Shutdown) => {
                 pgrx::log!("dogpaddle[decoder]: shutting down cleanly on SIGTERM");
                 return;

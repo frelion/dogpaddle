@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::ports::{
-    JournalAdmin, PublicationAdmin, SHARED_PUBLICATION_NAME, SHARED_SLOT_NAME, SlotAdmin,
-    StateStore, SupervisorCatalog, ViewStatus, WorkerHost,
+    JournalAdmin, PublicationAdmin, SHARED_PUBLICATION_NAME, SlotAdmin, StateStore,
+    SupervisorCatalog, ViewStatus, WorkerHost,
 };
 
 use super::Lsn;
@@ -101,6 +101,7 @@ where
     pub journal: &'a J,
     pub state_store: &'a S,
     pub observer: &'a O,
+    pub slot_name: &'a str,
     pub max_slot_lag_bytes: Option<i64>,
     pub max_journal_bytes: u64,
     pub pool_size: usize,
@@ -174,7 +175,7 @@ where
     }
 
     if let Some(limit_bytes) = deps.max_slot_lag_bytes
-        && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(SHARED_SLOT_NAME)
+        && let Ok(Some(lag_bytes)) = deps.catalog.query_slot_lag_bytes(deps.slot_name)
         && lag_bytes > limit_bytes
     {
         trip_slot_lag_fuse(deps, entries, lag_bytes, limit_bytes);
@@ -208,8 +209,9 @@ fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
     S: StateStore,
     O: SupervisorObserver,
 {
+    let slot_name = deps.slot_name;
     let reason = format!(
-        "WAL replication slot '{SHARED_SLOT_NAME}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_disk_mb ({} MiB); circuit breaker tripped and shared slot dropped",
+        "WAL replication slot '{slot_name}' lag ({lag_bytes} bytes) exceeded dogpaddle.max_disk_mb ({} MiB); circuit breaker tripped and shared slot dropped",
         limit_bytes / (1024 * 1024)
     );
     deps.observer.warn(&format!("dogpaddle: {reason}"));
@@ -226,9 +228,9 @@ fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
             deps.workers.terminate_bootstrap(entry.view_id);
         }
     }
-    if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
+    if let Err(err) = deps.slots.drop_slot_if_exists(slot_name) {
         deps.observer.warn(&format!(
-            "dogpaddle: failed to drop lagging shared slot '{SHARED_SLOT_NAME}': {err}"
+            "dogpaddle: failed to drop lagging shared slot '{slot_name}': {err}"
         ));
     }
     // best-effort: slot drop breaks WAL continuity for paused views too.
@@ -372,14 +374,15 @@ fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
     O: SupervisorObserver,
 {
     if summary.subscribed_count == 0 {
+        let slot_name = deps.slot_name;
         deps.workers.terminate_all_pool_workers();
         if deps.workers.is_decoder_running() {
             deps.workers.terminate_decoder();
         }
-        if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME) {
-            if let Err(err) = deps.slots.drop_slot_if_exists(SHARED_SLOT_NAME) {
+        if let Ok(Some(_)) = deps.catalog.query_slot_confirmed_flush(slot_name) {
+            if let Err(err) = deps.slots.drop_slot_if_exists(slot_name) {
                 deps.observer.warn(&format!(
-                    "dogpaddle: failed to drop idle shared slot '{SHARED_SLOT_NAME}': {err}"
+                    "dogpaddle: failed to drop idle shared slot '{slot_name}': {err}"
                 ));
             }
             if let Err(err) = deps.journal.remove_all() {
@@ -460,7 +463,7 @@ fn reconcile_once_at<C, H, A, P, J, S, O>(
     let shared_slot_ready = summary.runnable_count > 0
         && !slot_fuse_tripped
         && matches!(
-            deps.catalog.query_slot_confirmed_flush(SHARED_SLOT_NAME),
+            deps.catalog.query_slot_confirmed_flush(deps.slot_name),
             Ok(Some(_))
         );
 
