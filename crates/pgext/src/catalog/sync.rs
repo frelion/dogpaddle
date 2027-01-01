@@ -106,8 +106,9 @@ fn query_sync_state(view_name: &str) -> Result<Option<ViewSyncState>, String> {
 fn evaluate_sync_state(
     view_name: &str,
     state: Option<ViewSyncState>,
-    target_lsn: Lsn,
+    target: BarrierTarget,
 ) -> Result<bool, String> {
+    let target_lsn = target.0;
     let Some(ViewSyncState {
         status,
         applied_lsn,
@@ -146,21 +147,31 @@ fn evaluate_sync_state(
     Ok(safe_lsn >= target_lsn && app >= flushed_lsn)
 }
 
-fn stage_synced(stage: &[String], target_lsn: Lsn) -> Result<bool, String> {
+fn stage_synced(stage: &[String], target: BarrierTarget) -> Result<bool, String> {
     let mut all_ready = true;
     for name in stage {
-        if !evaluate_sync_state(name, query_sync_state(name)?, target_lsn)? {
+        if !evaluate_sync_state(name, query_sync_state(name)?, target)? {
             all_ready = false;
         }
     }
     Ok(all_ready)
 }
 
-fn current_wal_lsn() -> Result<Lsn, String> {
-    let target_str = Spi::get_one::<String>("SELECT pg_current_wal_lsn()::text")
-        .map_err(|e| format!("failed to read pg_current_wal_lsn(): {e}"))?
-        .ok_or_else(|| "pg_current_wal_lsn() returned NULL".to_string())?;
-    Lsn::parse(&target_str)
+/// Barrier target: the WAL *insert* position, which is at or past the commit
+/// record of every transaction committed before the call — including
+/// `synchronous_commit = off` commits whose record is not yet written or
+/// flushed (`pg_current_wal_lsn()` is only the write position and can lag
+/// behind them). Only [`BarrierTarget::capture`] constructs it.
+#[derive(Clone, Copy)]
+struct BarrierTarget(Lsn);
+
+impl BarrierTarget {
+    fn capture() -> Result<Self, String> {
+        let target_str = Spi::get_one::<String>("SELECT pg_current_wal_insert_lsn()::text")
+            .map_err(|e| format!("failed to read pg_current_wal_insert_lsn(): {e}"))?
+            .ok_or_else(|| "pg_current_wal_insert_lsn() returned NULL".to_string())?;
+        Lsn::parse(&target_str).map(Self)
+    }
 }
 
 /// Block until `table_name` and all upstream streaming tables have applied every
@@ -175,23 +186,24 @@ pub fn wait_for_sync_view(table_name_raw: &str, timeout_ms: i32) -> Result<bool,
 
     let stages = query_sync_stages(&view_name)?;
     for stage in stages {
-        let target_lsn = current_wal_lsn()?;
-        if stage_synced(&stage, target_lsn)? {
+        let target = BarrierTarget::capture()?;
+        if stage_synced(&stage, target)? {
             continue;
         }
         if clamped_ms == 0 {
             return Ok(false);
         }
-        // Emit a lightweight non-transactional wakeup nudge so walsender advances
-        // keepalive `wal_end >= target_lsn` even when only non-tx WAL records intervened.
-        Spi::run("SELECT pg_logical_emit_message(false, 'dogpaddle_barrier', '')")
+        // Emit a flushed non-transactional wakeup record past `target` so walsender
+        // (which streams only flushed WAL) advances keepalive `wal_end` beyond it even
+        // when only asynchronous commits or non-tx WAL records intervened.
+        Spi::run("SELECT pg_logical_emit_message(false, 'dogpaddle_barrier', '', true)")
             .map_err(|e| format!("failed to emit sync wakeup message: {e}"))?;
 
         let mut synced = false;
         while Instant::now() < deadline {
             pgrx::check_for_interrupts();
             std::thread::sleep(Duration::from_millis(5));
-            if stage_synced(&stage, target_lsn)? {
+            if stage_synced(&stage, target)? {
                 synced = true;
                 break;
             }
