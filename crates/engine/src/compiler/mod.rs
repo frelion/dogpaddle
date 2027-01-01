@@ -100,13 +100,24 @@ fn compile_node(
 
         PlanNode::TopK {
             input,
+            partition_by,
             order_by,
             limit,
             offset,
+            emit_rank,
         } => {
             let stream = compile_node(circuit, input, sources, sources_spec)?;
             let unique = plan_node_is_unique(input, sources_spec);
-            topk::build_topk(circuit, stream, order_by, *limit, *offset, unique)
+            topk::build_topk(
+                circuit,
+                stream,
+                partition_by,
+                order_by,
+                *limit,
+                *offset,
+                *emit_rank,
+                unique,
+            )
         }
 
         PlanNode::UnionAll { inputs } => {

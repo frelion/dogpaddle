@@ -275,16 +275,25 @@ SELECT
     v.resync_count,
     mod(v.view_id, GREATEST(current_setting('dogpaddle.worker_pool_size')::int, 1))::int AS worker_shard,
     v.write_mode,
-    v.query_sql,
-    ARRAY(
-        SELECT quote_ident(s.source_schema) || '.' || quote_ident(s.source_table)
-        FROM dogpaddle.view_sources s
-        WHERE s.view_id = v.view_id
-        ORDER BY s.source_schema, s.source_table
-    ) AS source_tables,
+    CASE
+        WHEN pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')
+        THEN v.query_sql
+    END AS query_sql,
+    CASE
+        WHEN pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')
+        THEN ARRAY(
+            SELECT quote_ident(s.source_schema) || '.' || quote_ident(s.source_table)
+            FROM dogpaddle.view_sources s
+            WHERE s.view_id = v.view_id
+            ORDER BY s.source_schema, s.source_table
+        )
+    END AS source_tables,
     v.last_applied_at,
     v.last_checkpoint_at,
-    v.last_error,
+    CASE
+        WHEN pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')
+        THEN v.last_error
+    END AS last_error,
     v.created_at,
     v.updated_at
 FROM dogpaddle.views v

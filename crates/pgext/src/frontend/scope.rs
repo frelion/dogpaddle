@@ -101,6 +101,9 @@ pub(super) fn collect_vars_expr(expr: &PgExpr, out: &mut HashMap<i32, HashSet<i1
                 collect_vars_expr(d, out);
             }
         }
-        PgExpr::Const { .. } | PgExpr::CaseTest | PgExpr::Unsupported(_) => {}
+        PgExpr::Const { .. }
+        | PgExpr::CaseTest
+        | PgExpr::WindowFunc(_)
+        | PgExpr::Unsupported(_) => {}
     }
 }

@@ -1149,12 +1149,14 @@ fn filter_bool_aggs_and_topk_semantics() {
         ],
         root: PlanNode::TopK {
             input: Box::new(PlanNode::Scan { source_id: 0 }),
+            partition_by: Vec::new(),
             order_by: vec![
                 SortKeySpec { expr: Expr::Column(1), desc: true, nulls_first: false },
                 SortKeySpec { expr: Expr::Column(0), desc: false, nulls_first: false },
             ],
             limit: 2,
             offset: 1,
+            emit_rank: false,
         },
     };
     let (mut dbsp, mut handles) =
@@ -1184,5 +1186,153 @@ fn filter_bool_aggs_and_topk_semantics() {
     apply_deltas(&mut mv, handles.take_output_deltas());
     assert_eq!(mv.get(&Row::new(vec![Value::Text("b".into()), Value::Int32(90)])), Some(&2));
     assert_eq!(mv.len(), 1);
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn partitioned_topk_emit_rank_and_mutations() {
+    use dogpaddle_core::plan::SortKeySpec;
+    use dogpaddle_core::types::PgNumeric;
+
+    let src = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>, pk: Option<Vec<usize>>| {
+        SourceTableSpec {
+            source_id,
+            schema: "public".into(),
+            table: table.into(),
+            columns: cols
+                .into_iter()
+                .map(|(n, t)| ColumnSpec { name: n.into(), pg_type: t })
+                .collect(),
+            pk_col_indices: pk,
+        }
+    };
+
+    let plan = LogicalPlan::new(
+        vec![src(
+            0,
+            "ev",
+            vec![
+                ("id", PgType::Int8),
+                ("grp", PgType::Numeric),
+                ("score", PgType::Int4),
+            ],
+            Some(vec![0]),
+        )],
+        vec![
+            ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+            ColumnSpec { name: "grp".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "score".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "rn".into(), pg_type: PgType::Int8 },
+        ],
+        PlanNode::TopK {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            partition_by: vec![Expr::Column(1)],
+            order_by: vec![
+                SortKeySpec { expr: Expr::Column(2), desc: true, nulls_first: false },
+                SortKeySpec { expr: Expr::Column(0), desc: false, nulls_first: false },
+            ],
+            limit: 2,
+            offset: 1,
+            emit_rank: true,
+        },
+    );
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &plan).unwrap())
+        })
+        .unwrap();
+    let num = |s: &str| Value::Numeric(PgNumeric::parse(s).unwrap());
+    let ins = |id: i64, g: Option<&str>, s: i32| {
+        let gv = g.map(num).unwrap_or(Value::Null);
+        (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(id)]), row: Row::new(vec![Value::Int64(id), gv, Value::Int32(s)]) })
+    };
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            // Numeric 1.0 and 1.00 collapse into the same partition.
+            ins(1, Some("1.0"), 10),
+            ins(2, Some("1.00"), 30),
+            ins(3, Some("1.0"), 20),
+            ins(4, Some("1.00"), 5),
+            // NULL partition
+            ins(10, None, 100),
+            ins(11, None, 90),
+            ins(12, None, 80),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 4);
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(3), num("1.0"), Value::Int32(20), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(1), num("1.0"), Value::Int32(10), Value::Int64(3)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(11), Value::Null, Value::Int32(90), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(12), Value::Null, Value::Int32(80), Value::Int64(3)])), Some(&1));
+
+    // Move id=4 from partition 1.0 to NULL with top score 200; delete id=3 from 1.0.
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapUpdate {
+                pk: Row::new(vec![Value::Int64(4)]),
+                patch: dogpaddle_core::types::RowPatch::new(vec![None, Some(Value::Null), Some(Value::Int32(200))]),
+            }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(3)]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 3);
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(1), num("1.0"), Value::Int32(10), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(10), Value::Null, Value::Int32(100), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(11), Value::Null, Value::Int32(90), Value::Int64(3)])), Some(&1));
+
+    // Empty the entire NULL partition (zero leaked rows).
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(4)]) }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(10)]) }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(11)]) }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(12)]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    assert_eq!(mv.get(&Row::new(vec![Value::Int64(1), num("1.0"), Value::Int32(10), Value::Int64(2)])), Some(&1));
+    dbsp.kill().unwrap();
+
+    // Non-PK bag input with duplicate rows + emit_rank = true.
+    let bag_plan = LogicalPlan::new(
+        vec![src(0, "bag_ev", vec![("g", PgType::Text), ("s", PgType::Int4)], None)],
+        vec![
+            ColumnSpec { name: "g".into(), pg_type: PgType::Text },
+            ColumnSpec { name: "s".into(), pg_type: PgType::Int4 },
+            ColumnSpec { name: "rn".into(), pg_type: PgType::Int8 },
+        ],
+        PlanNode::TopK {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            partition_by: vec![Expr::Column(0)],
+            order_by: vec![SortKeySpec { expr: Expr::Column(1), desc: true, nulls_first: false }],
+            limit: 2,
+            offset: 0,
+            emit_rank: true,
+        },
+    );
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &bag_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("x".into()), Value::Int32(50)]), weight: 2 }),
+            (0, SourceMutation::BagDelta { row: Row::new(vec![Value::Text("x".into()), Value::Int32(40)]), weight: 1 }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.get(&Row::new(vec![Value::Text("x".into()), Value::Int32(50), Value::Int64(1)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![Value::Text("x".into()), Value::Int32(50), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.len(), 2);
     dbsp.kill().unwrap();
 }

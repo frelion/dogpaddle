@@ -7,6 +7,7 @@ mod lower_expr;
 mod lower_helpers;
 mod lower_ops;
 mod lower_topk;
+mod lower_window;
 mod scope;
 mod validate;
 

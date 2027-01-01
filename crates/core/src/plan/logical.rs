@@ -72,8 +72,10 @@ fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
     match node {
         PlanNode::Scan { source_id } => sources.get(*source_id).map(|s| s.columns.len()),
         PlanNode::Filter { input, .. }
-        | PlanNode::Distinct { input }
-        | PlanNode::TopK { input, .. } => node_arity(input, sources),
+        | PlanNode::Distinct { input } => node_arity(input, sources),
+        PlanNode::TopK {
+            input, emit_rank, ..
+        } => Some(node_arity(input, sources)? + usize::from(*emit_rank)),
         PlanNode::Project { exprs, .. }
         | PlanNode::Aggregate {
             output_exprs: exprs,
@@ -166,7 +168,29 @@ fn node_unique_key(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<Vec<u
             let n = node_arity(input, sources)?;
             (n > 0).then(|| (0..n).collect())
         }
-        PlanNode::TopK { input, .. } => node_unique_key(input, sources),
+        PlanNode::TopK {
+            input,
+            partition_by,
+            emit_rank,
+            ..
+        } => {
+            if let Some(k) = node_unique_key(input, sources) {
+                return Some(k);
+            }
+            if *emit_rank {
+                let input_arity = node_arity(input, sources)?;
+                let mut key = Vec::with_capacity(partition_by.len() + 1);
+                for e in partition_by {
+                    let Expr::Column(c) = e else {
+                        return None;
+                    };
+                    key.push(*c);
+                }
+                key.push(input_arity);
+                return Some(key);
+            }
+            None
+        }
         PlanNode::UnionAll { .. } => None,
     }
 }
@@ -246,10 +270,14 @@ pub enum PlanNode {
     },
     TopK {
         input: Box<PlanNode>,
+        #[serde(default)]
+        partition_by: Vec<Expr>,
         order_by: Vec<SortKeySpec>,
         limit: usize,
         #[serde(default)]
         offset: usize,
+        #[serde(default)]
+        emit_rank: bool,
     },
     UnionAll {
         inputs: Vec<PlanNode>,
@@ -267,214 +295,5 @@ pub enum SourceMutation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::plan::{AggFunc, AggSpec};
-    use crate::types::PgType;
-
-    fn col(name: &str, ty: PgType) -> ColumnSpec {
-        ColumnSpec {
-            name: name.to_string(),
-            pg_type: ty,
-        }
-    }
-
-    #[test]
-    fn unique_key_columns_identifies_group_by_and_distinct() {
-        let group_plan = LogicalPlan::new(
-            Vec::new(),
-            vec![col("cnt", PgType::Int8), col("b", PgType::Text), col("a", PgType::Int4)],
-            PlanNode::Aggregate {
-                input: Box::new(PlanNode::Scan { source_id: 0 }),
-                group_by: vec![Expr::Column(0), Expr::Column(1)],
-                aggs: vec![AggSpec {
-                    func: AggFunc::CountStar,
-                    arg: None,
-                    input_type: None,
-                    output_type: PgType::Int8,
-                    distinct: false,
-                    filter: None,
-                }],
-                output_exprs: vec![Expr::Column(2), Expr::Column(1), Expr::Column(0)],
-                having: None,
-            },
-        );
-        assert_eq!(group_plan.unique_key_columns(), Some(vec![2, 1]));
-
-        let global_agg = LogicalPlan::new(
-            Vec::new(),
-            vec![col("cnt", PgType::Int8)],
-            PlanNode::Aggregate {
-                input: Box::new(PlanNode::Scan { source_id: 0 }),
-                group_by: Vec::new(),
-                aggs: vec![AggSpec {
-                    func: AggFunc::CountStar,
-                    arg: None,
-                    input_type: None,
-                    output_type: PgType::Int8,
-                    distinct: false,
-                    filter: None,
-                }],
-                output_exprs: vec![Expr::Column(0)],
-                having: None,
-            },
-        );
-        assert_eq!(global_agg.unique_key_columns(), None);
-
-        let missing_group_key = LogicalPlan::new(
-            Vec::new(),
-            vec![col("a", PgType::Int4), col("cnt", PgType::Int8)],
-            PlanNode::Aggregate {
-                input: Box::new(PlanNode::Scan { source_id: 0 }),
-                group_by: vec![Expr::Column(0), Expr::Column(1)],
-                aggs: Vec::new(),
-                output_exprs: vec![Expr::Column(0), Expr::Column(2)],
-                having: None,
-            },
-        );
-        assert_eq!(missing_group_key.unique_key_columns(), None);
-
-        let distinct_plan = LogicalPlan::new(
-            Vec::new(),
-            vec![col("a", PgType::Int4), col("b", PgType::Text)],
-            PlanNode::Distinct {
-                input: Box::new(PlanNode::Scan { source_id: 0 }),
-            },
-        );
-        assert_eq!(distinct_plan.unique_key_columns(), Some(vec![0, 1]));
-
-        let scan_plan = LogicalPlan::new(
-            Vec::new(),
-            vec![col("a", PgType::Int4)],
-            PlanNode::Scan { source_id: 0 },
-        );
-        assert_eq!(scan_plan.unique_key_columns(), None);
-    }
-
-    fn src(id: usize, ncols: usize, pk: Option<Vec<usize>>) -> SourceTableSpec {
-        SourceTableSpec {
-            source_id: id,
-            schema: "public".into(),
-            table: format!("t{id}"),
-            columns: (0..ncols).map(|i| col(&format!("c{i}"), PgType::Int8)).collect(),
-            pk_col_indices: pk,
-        }
-    }
-
-    #[test]
-    fn unique_key_columns_inductive_scan_filter_project_join_union() {
-        let sources = vec![
-            src(0, 3, Some(vec![0])), // fact(id, k, v)
-            src(1, 2, Some(vec![0])), // dim(k, name)
-            src(2, 2, None),          // bag(a, b)
-        ];
-        let plan_of = |root: PlanNode| LogicalPlan::new(sources.clone(), Vec::new(), root);
-
-        // PK Scan vs non-PK Scan vs Filter
-        assert_eq!(plan_of(PlanNode::Scan { source_id: 0 }).unique_key_columns(), Some(vec![0]));
-        assert_eq!(plan_of(PlanNode::Scan { source_id: 2 }).unique_key_columns(), None);
-        let filt = PlanNode::Filter {
-            input: Box::new(PlanNode::Scan { source_id: 0 }),
-            predicate: Expr::Literal(crate::types::Value::Bool(true)),
-        };
-        assert_eq!(plan_of(filt.clone()).unique_key_columns(), Some(vec![0]));
-
-        // Project preserving PK (reordered) vs dropping PK
-        let proj_keep = PlanNode::Project {
-            input: Box::new(filt.clone()),
-            exprs: vec![Expr::Column(2), Expr::Column(0)],
-        };
-        assert_eq!(plan_of(proj_keep).unique_key_columns(), Some(vec![1]));
-        let proj_drop = PlanNode::Project {
-            input: Box::new(filt),
-            exprs: vec![Expr::Column(1), Expr::Column(2)],
-        };
-        assert_eq!(plan_of(proj_drop).unique_key_columns(), None);
-
-        // N:1 (FK -> PK): left key alone for INNER and LEFT, composite for RIGHT, None for FULL
-        for (kind, expected) in [
-            (JoinKind::Inner, Some(vec![0])),
-            (JoinKind::Left, Some(vec![0])),
-            (JoinKind::Right, Some(vec![0, 3])),
-            (JoinKind::Full, None),
-        ] {
-            let j = PlanNode::Join {
-                kind,
-                left: Box::new(PlanNode::Scan { source_id: 0 }),
-                right: Box::new(PlanNode::Scan { source_id: 1 }),
-                left_keys: vec![Expr::Column(1)],
-                right_keys: vec![Expr::Column(0)],
-                left_arity: 3,
-                right_arity: 2,
-            };
-            assert_eq!(plan_of(j).unique_key_columns(), expected);
-        }
-
-        // 1:N (PK -> FK): right key shifted for INNER and RIGHT, composite for LEFT, None for FULL
-        let one_to_many = |kind| PlanNode::Join {
-            kind,
-            left: Box::new(PlanNode::Scan { source_id: 1 }),
-            right: Box::new(PlanNode::Scan { source_id: 0 }),
-            left_keys: vec![Expr::Column(0)],
-            right_keys: vec![Expr::Column(1)],
-            left_arity: 2,
-            right_arity: 3,
-        };
-        assert_eq!(plan_of(one_to_many(JoinKind::Inner)).unique_key_columns(), Some(vec![2]));
-        assert_eq!(plan_of(one_to_many(JoinKind::Left)).unique_key_columns(), Some(vec![0, 2]));
-        assert_eq!(plan_of(one_to_many(JoinKind::Right)).unique_key_columns(), Some(vec![2]));
-        assert_eq!(plan_of(one_to_many(JoinKind::Full)).unique_key_columns(), None);
-
-        // M:N join -> composite key
-        let mn = PlanNode::Join {
-            kind: JoinKind::Inner,
-            left: Box::new(PlanNode::Scan { source_id: 0 }),
-            right: Box::new(PlanNode::Scan { source_id: 1 }),
-            left_keys: vec![Expr::Column(2)],
-            right_keys: vec![Expr::Column(1)],
-            left_arity: 3,
-            right_arity: 2,
-        };
-        assert_eq!(plan_of(mn).unique_key_columns(), Some(vec![0, 3]));
-
-        // Join with non-PK source -> None
-        let bag_join = PlanNode::Join {
-            kind: JoinKind::Inner,
-            left: Box::new(PlanNode::Scan { source_id: 0 }),
-            right: Box::new(PlanNode::Scan { source_id: 2 }),
-            left_keys: vec![Expr::Column(1)],
-            right_keys: vec![Expr::Column(0)],
-            left_arity: 3,
-            right_arity: 2,
-        };
-        assert_eq!(plan_of(bag_join).unique_key_columns(), None);
-
-        // UnionAll -> None
-        let union = PlanNode::UnionAll {
-            inputs: vec![PlanNode::Scan { source_id: 0 }, PlanNode::Scan { source_id: 0 }],
-        };
-        assert_eq!(plan_of(union).unique_key_columns(), None);
-    }
-
-    #[test]
-    fn plan_version_compat_and_fail_closed() {
-        let plan = LogicalPlan::new(
-            vec![src(0, 1, Some(vec![0]))],
-            vec![col("c0", PgType::Int8)],
-            PlanNode::Scan { source_id: 0 },
-        );
-        let serialized = serde_json::to_string(&plan).unwrap();
-        assert!(serialized.contains("\"plan_version\":1"), "{serialized}");
-        assert_eq!(LogicalPlan::from_json(&serialized).unwrap(), plan);
-
-        let legacy = serialized.replace("\"plan_version\":1,", "");
-        assert!(!legacy.contains("plan_version"));
-        assert_eq!(LogicalPlan::from_json(&legacy).unwrap().plan_version, 1);
-
-        for bad in [0u32, 99u32] {
-            let bad_json = serialized.replace("\"plan_version\":1", &format!("\"plan_version\":{bad}"));
-            let err = LogicalPlan::from_json(&bad_json).unwrap_err();
-            assert!(err.contains(&bad.to_string()), "expected version in error: {err}");
-        }
-    }
-}
+#[path = "logical_tests.rs"]
+mod tests;

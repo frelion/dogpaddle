@@ -15,6 +15,9 @@ use super::catalog_meta::{load_relation_meta, load_table_columns, pg_oid_to_type
 use super::lower_expr::{lower_expr, lower_post_agg_expr};
 use super::lower_helpers::{build_output_col, flatten_and, try_extract_equi_pair};
 use super::lower_topk::{parse_topk_bounds, setop_order_by, wrap_topk};
+use super::lower_window::{
+    collect_window_junk, extract_rank_bounds, inspect_windowed_subquery, wrap_window_topk,
+};
 use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
 use super::validate::{validate_query_flags, validate_source_relation};
 
@@ -103,23 +106,7 @@ impl LowerCtx {
             PgQueryBody::SetOp { op, output_columns } => {
                 self.lower_setop_query(q.has_distinct, op, output_columns, &q.sort_clause, topk_bounds)
             }
-            PgQueryBody::Select {
-                from_list,
-                where_qual,
-                target_list,
-                group_clause,
-                having_qual,
-            } => self.lower_simple_select(
-                q.has_aggs,
-                q.has_distinct,
-                from_list,
-                where_qual.as_ref(),
-                target_list,
-                group_clause,
-                having_qual.as_ref(),
-                &q.sort_clause,
-                topk_bounds,
-            ),
+            PgQueryBody::Select { .. } => self.lower_simple_select(q, topk_bounds),
         }
     }
 
@@ -234,17 +221,16 @@ impl LowerCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lower_simple_select(
+    fn lower_select_core(
         &mut self,
         has_aggs: bool,
-        has_distinct: bool,
         from_list: &[PgFromNode],
         where_qual: Option<&PgExpr>,
         target_list: &[PgTargetEntry],
+        visible_tles: &[&PgTargetEntry],
+        junk_tles: &[&PgTargetEntry],
         group_clause: &[u32],
         having_qual: Option<&PgExpr>,
-        sort_clause: &[PgSortItem],
-        topk_bounds: Option<(usize, usize)>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         if from_list.is_empty() {
             return Err("SELECT without FROM tables is not supported".to_string());
@@ -268,23 +254,41 @@ impl LowerCtx {
             collect_vars_expr(&tle.expr, &mut needed);
         }
 
-        let (mut plan, scope) = self.lower_from(&from_list[0], &needed)?;
-        if let Some(wq) = where_qual {
-            plan = PlanNode::Filter {
-                input: Box::new(plan),
-                predicate: lower_expr(wq, &scope, None)?,
-            };
-        }
-
-        let (junk_tles, sort_refs) = if topk_bounds.is_some() {
-            super::lower_topk::select_sort_entries(sort_clause, target_list)?
+        let (mut plan, scope) = if let PgFromNode::Subquery { rtindex, query } = &from_list[0]
+            && query.has_window_funcs
+        {
+            let spec = inspect_windowed_subquery(query)?;
+            let (limit, offset, residuals) =
+                extract_rank_bounds(where_qual, *rtindex, spec.rank_attnum)?;
+            let parts = collect_window_junk(&spec)?;
+            let (pre_plan, _) = self.lower_select_core(
+                spec.has_aggs, spec.from_list, spec.where_qual, spec.target_list,
+                &spec.non_rank_visible, &parts.extra_junk, spec.group_clause, spec.having_qual,
+            )?;
+            let mut sub_plan = wrap_window_topk(pre_plan, &spec, parts, limit, offset);
+            let scope = RowScope::single_subquery(*rtindex, spec.visible_len);
+            for rq in residuals {
+                sub_plan = PlanNode::Filter {
+                    input: Box::new(sub_plan),
+                    predicate: lower_expr(rq, &scope, None)?,
+                };
+            }
+            (sub_plan, scope)
         } else {
-            (Vec::new(), Vec::new())
+            let (mut plan, scope) = self.lower_from(&from_list[0], &needed)?;
+            if let Some(wq) = where_qual {
+                plan = PlanNode::Filter {
+                    input: Box::new(plan),
+                    predicate: lower_expr(wq, &scope, None)?,
+                };
+            }
+            (plan, scope)
         };
 
         let is_agg = has_aggs || !group_clause.is_empty() || having_qual.is_some();
         let mut output_columns = Vec::new();
         let mut seen_names = HashSet::new();
+        let iter = visible_tles.iter().copied().chain(junk_tles.iter().copied());
 
         if is_agg {
             let mut group_by = Vec::new();
@@ -293,21 +297,13 @@ impl LowerCtx {
                 let tle = target_list
                     .iter()
                     .find(|t| t.ressortgroupref == sgref)
-                    .ok_or_else(|| {
-                        format!("missing TargetEntry for GROUP BY ressortgroupref={sgref}")
-                    })?;
-                let idx = group_by.len();
+                    .ok_or_else(|| format!("missing TargetEntry for GROUP BY ressortgroupref={sgref}"))?;
+                sgref_to_idx.insert(sgref, group_by.len());
                 group_by.push(lower_expr(&tle.expr, &scope, None)?);
-                sgref_to_idx.insert(sgref, idx);
             }
-
             let mut aggs = Vec::new();
             let mut output_exprs = Vec::new();
-            for tle in target_list
-                .iter()
-                .filter(|t| !t.resjunk)
-                .chain(junk_tles.iter().copied())
-            {
+            for tle in iter {
                 if !tle.resjunk {
                     output_columns.push(build_output_col(tle, &mut seen_names)?);
                 }
@@ -323,62 +319,58 @@ impl LowerCtx {
             let having = having_qual
                 .map(|hq| lower_post_agg_expr(hq, &scope, &group_by, &mut aggs))
                 .transpose()?;
-            plan = PlanNode::Aggregate {
-                input: Box::new(plan),
-                group_by,
-                aggs,
-                output_exprs,
-                having,
-            };
+            plan = PlanNode::Aggregate { input: Box::new(plan), group_by, aggs, output_exprs, having };
         } else {
             let mut exprs = Vec::new();
-            for tle in target_list
-                .iter()
-                .filter(|t| !t.resjunk)
-                .chain(junk_tles.iter().copied())
-            {
+            for tle in iter {
                 if !tle.resjunk {
                     output_columns.push(build_output_col(tle, &mut seen_names)?);
                 }
                 exprs.push(lower_expr(&tle.expr, &scope, None)?);
             }
-            plan = PlanNode::Project {
-                input: Box::new(plan),
-                exprs,
-            };
+            plan = PlanNode::Project { input: Box::new(plan), exprs };
         }
+        Ok((plan, output_columns))
+    }
 
+    fn lower_simple_select(
+        &mut self,
+        q: &PgQuery,
+        topk_bounds: Option<(usize, usize)>,
+    ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
+        let PgQueryBody::Select {
+            from_list, where_qual, target_list, group_clause, having_qual,
+        } = &q.body
+        else {
+            unreachable!("lower_simple_select called on non-Select body");
+        };
+        let (junk_tles, sort_refs) = if topk_bounds.is_some() {
+            super::lower_topk::select_sort_entries(&q.sort_clause, target_list)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let visible_tles: Vec<&PgTargetEntry> = target_list.iter().filter(|t| !t.resjunk).collect();
+        let (mut plan, output_columns) = self.lower_select_core(
+            q.has_aggs, from_list, where_qual.as_ref(), target_list,
+            &visible_tles, &junk_tles, group_clause, having_qual.as_ref(),
+        )?;
         if output_columns.is_empty() {
             return Err("SELECT must project at least one output column".to_string());
         }
-        if has_distinct {
+        if q.has_distinct {
             if !junk_tles.is_empty() {
                 return Err(
-                    "SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported"
-                        .to_string(),
+                    "SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported".to_string(),
                 );
             }
-            plan = PlanNode::Distinct {
-                input: Box::new(plan),
-            };
+            plan = PlanNode::Distinct { input: Box::new(plan) };
         }
         if let Some((limit, offset)) = topk_bounds {
             let order_by = sort_refs
                 .into_iter()
-                .map(|(idx, desc, nulls_first)| SortKeySpec {
-                    expr: Expr::Column(idx),
-                    desc,
-                    nulls_first,
-                })
+                .map(|(idx, desc, nulls_first)| SortKeySpec { expr: Expr::Column(idx), desc, nulls_first })
                 .collect();
-            plan = wrap_topk(
-                plan,
-                order_by,
-                limit,
-                offset,
-                output_columns.len(),
-                !junk_tles.is_empty(),
-            );
+            plan = wrap_topk(plan, order_by, limit, offset, output_columns.len(), !junk_tles.is_empty());
         }
         Ok((plan, output_columns))
     }

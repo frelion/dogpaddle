@@ -68,28 +68,54 @@ class _PsqlSession:
             lines.append(stripped)
 
 
+def _measure_oltp(
+    c: PgCluster,
+    label: str,
+    txns: int,
+    insert_fn,
+    update_fn,
+    delete_fn,
+    base_p50: float | None = None,
+    catchup_views: list[str] | None = None,
+    base_wal: int | None = None,
+) -> tuple[float, int]:
+    lsn_before = c.sql("SELECT pg_current_wal_lsn()::text") if base_wal is not None or catchup_views is not None else None
+    times: list[float] = []
+    with _PsqlSession(c) as sess:
+        for fn in (insert_fn, update_fn, delete_fn):
+            for i in range(1, txns + 1):
+                t0 = time.monotonic()
+                sess.query(fn(i))
+                times.append((time.monotonic() - t0) * 1000.0)
+    catchup_ms = 0.0
+    if catchup_views:
+        t_c = time.monotonic()
+        c.catchup(catchup_views, timeout=60.0)
+        catchup_ms = (time.monotonic() - t_c) * 1000.0
+    wal_bytes = 0
+    if lsn_before is not None:
+        lsn_after = c.sql("SELECT pg_current_wal_lsn()::text")
+        wal_bytes = int(c.sql(f"SELECT pg_wal_lsn_diff('{lsn_after}', '{lsn_before}')::bigint"))
+    times.sort()
+    total_s = sum(times) / 1000.0
+    tps = len(times) / total_s if total_s > 0 else 0.0
+    p50 = times[len(times) // 2]
+    p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
+    p99 = times[min(len(times) - 1, int(len(times) * 0.99))]
+    delta = "" if base_p50 is None else f" (p50 {p50 - base_p50:+.3f}ms, {(p50 / base_p50 - 1) * 100:+.1f}%)"
+    wal_info = ""
+    if lsn_before is not None:
+        per_tx = wal_bytes / (3 * txns)
+        ratio = f" ({wal_bytes / base_wal:.2f}x)" if base_wal else ""
+        tail = f" | catchup={catchup_ms:.1f}ms" if catchup_views else ""
+        wal_info = f" | wal={per_tx:.0f}B/tx{ratio}{tail}"
+    print(f"  -> {label}: {tps:.0f} TPS | p50={p50:.3f}ms p95={p95:.3f}ms p99={p99:.3f}ms{delta}{wal_info}")
+    return p50, wal_bytes
+
+
 def bench_oltp_write_overhead(c: PgCluster) -> None:
     print("[bench 0] OLTP write-latency baseline (300 single-row INSERT/UPDATE/DELETE txns)")
     txns = 300
-
-    def measure(label: str, insert_fn, update_fn, delete_fn, base_p50: float | None = None) -> float:
-        times: list[float] = []
-        with _PsqlSession(c) as sess:
-            for fn in (insert_fn, update_fn, delete_fn):
-                for i in range(1, txns + 1):
-                    t0 = time.monotonic()
-                    sess.query(fn(i))
-                    times.append((time.monotonic() - t0) * 1000.0)
-        times.sort()
-        total_s = sum(times) / 1000.0
-        tps = len(times) / total_s if total_s > 0 else 0.0
-        p50 = times[len(times) // 2]
-        p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
-        p99 = times[min(len(times) - 1, int(len(times) * 0.99))]
-        delta = "" if base_p50 is None else f" (p50 {p50 - base_p50:+.3f}ms, {(p50 / base_p50 - 1) * 100:+.1f}%)"
-        print(f"  -> {label}: {tps:.0f} TPS | p50={p50:.3f}ms p95={p95:.3f}ms p99={p99:.3f}ms{delta}")
-        return p50
-
     c.sql(
         "CREATE TABLE public.oltp_pk (id BIGINT PRIMARY KEY, grp INT NOT NULL, val BIGINT NOT NULL);"
         "CREATE TABLE public.oltp_bag (k INT NOT NULL, g INT NOT NULL, val INT NOT NULL, pad TEXT NOT NULL);"
@@ -103,12 +129,12 @@ def bench_oltp_write_overhead(c: PgCluster) -> None:
     bag_upd = lambda i: f"UPDATE public.oltp_bag SET val = val + 1 WHERE k = {i}"
     bag_del = lambda i: f"DELETE FROM public.oltp_bag WHERE k = {i}"
 
-    base_p50 = measure("0 views (bare PG)", pk_ins, pk_upd, pk_del)
+    base_p50, _ = _measure_oltp(c, "0 views (bare PG)", txns, pk_ins, pk_upd, pk_del)
 
     pk_q = "SELECT grp, COUNT(*) AS n, SUM(val) AS s FROM public.oltp_pk GROUP BY grp"
     c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_v0', $q${pk_q}$q$)")
     c.wait_active("oltp_v0")
-    measure("1 active view (PK)", pk_ins, pk_upd, pk_del, base_p50)
+    _measure_oltp(c, "1 active view (PK)", txns, pk_ins, pk_upd, pk_del, base_p50)
     c.catchup("oltp_v0")
     c.assert_equal("public.oltp_v0", pk_q, "oltp-1-pk")
 
@@ -116,7 +142,7 @@ def bench_oltp_write_overhead(c: PgCluster) -> None:
         c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_v{k}', $q${pk_q}$q$)")
     for k in range(1, 10):
         c.wait_active(f"oltp_v{k}")
-    measure("10 active views (hot PK)", pk_ins, pk_upd, pk_del, base_p50)
+    _measure_oltp(c, "10 active views (hot PK)", txns, pk_ins, pk_upd, pk_del, base_p50)
     c.catchup([f"oltp_v{k}" for k in range(10)])
     for k in range(10):
         c.assert_equal(f"public.oltp_v{k}", pk_q, f"oltp-10-pk-{k}")
@@ -131,7 +157,7 @@ def bench_oltp_write_overhead(c: PgCluster) -> None:
     bag_q = "SELECT g, COUNT(*) AS n, SUM(val) AS s FROM public.oltp_bag GROUP BY g"
     c.sql(f"SELECT dogpaddle.create_streaming_table('oltp_bag_v', $q${bag_q}$q$)")
     c.wait_active("oltp_bag_v")
-    measure("1 active view (RI FULL 2KB)", bag_ins, bag_upd, bag_del, base_p50)
+    _measure_oltp(c, "1 active view (RI FULL 2KB)", txns, bag_ins, bag_upd, bag_del, base_p50)
     c.catchup("oltp_bag_v")
     c.assert_equal("public.oltp_bag_v", bag_q, "oltp-bag-2kb")
 
@@ -141,6 +167,52 @@ def bench_oltp_write_overhead(c: PgCluster) -> None:
         err_msg="oltp_bag_v did not drop",
     )
     c.sql("DROP TABLE public.oltp_pk, public.oltp_bag;")
+
+
+def bench_dag_wal_and_oltp(c: PgCluster) -> None:
+    print("[bench 0b] Multi-layer DAG WAL amplification & OLTP isolation (200 I/U/D txns = 600 txns)")
+    txns = 200
+    c.sql("CREATE TABLE public.dag_src (id BIGINT PRIMARY KEY, grp INT NOT NULL, val BIGINT NOT NULL);")
+    ins = lambda i: f"INSERT INTO public.dag_src VALUES ({i}, {i % 10}, {i})"
+    upd = lambda i: f"UPDATE public.dag_src SET val = val + 1 WHERE id = {i}"
+    dlt = lambda i: f"DELETE FROM public.dag_src WHERE id = {i}"
+
+    # Seed 10 persistent rows (id >= 10000) so post-I/U/D assert_equal checks non-empty aggregates.
+    c.sql("INSERT INTO public.dag_src SELECT g, g % 10, g * 3 FROM generate_series(10001, 10010) g;")
+
+    def create_wait(pairs: list[tuple[str, str]]) -> None:
+        for name, sql in pairs:
+            c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${sql}$q$);")
+        for name, _ in pairs:
+            c.wait_active(name)
+
+    def drop_all(names: tuple[str, ...]) -> None:
+        for v in names:
+            c.sql(f"SELECT dogpaddle.drop_streaming_table('{v}')")
+        c.wait_until(lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views")) == 0, err_msg=f"{names} did not drop")
+
+    # 1. Bare PG baseline (pass catchup_views=[] to trigger WAL measurement without waiting).
+    base_p50, base_wal = _measure_oltp(c, "0 views (bare PG)", txns, ins, upd, dlt, catchup_views=[])
+
+    # 2. Single-layer PK view -> 3. 3-layer chain (src -> L1 -> L2 -> L3).
+    create_wait([("dag_l1", "SELECT id, grp, val * 2 AS v2 FROM public.dag_src")])
+    _measure_oltp(c, "1-layer (src->L1)", txns, ins, upd, dlt, base_p50, ["dag_l1"], base_wal)
+    create_wait([("dag_l2", "SELECT id, grp, v2 + 1 AS v3 FROM public.dag_l1 WHERE grp >= 0")])
+    create_wait([("dag_l3", "SELECT grp, COUNT(*) AS cnt, SUM(v3) AS total FROM public.dag_l2 GROUP BY grp")])
+    _measure_oltp(c, "3-layer chain (L1->L2->L3)", txns, ins, upd, dlt, base_p50, ["dag_l1", "dag_l2", "dag_l3"], base_wal)
+    c.assert_equal("public.dag_l3", "SELECT grp, COUNT(*) AS cnt, SUM(val * 2 + 1) AS total FROM public.dag_src GROUP BY grp", "dag-chain-l3")
+    drop_all(("dag_l3", "dag_l2", "dag_l1"))
+
+    # 4. 1->2->1 Diamond DAG (src -> A, B -> C).
+    create_wait([
+        ("dag_a", "SELECT grp, COUNT(*) AS n_a FROM public.dag_src GROUP BY grp"),
+        ("dag_b", "SELECT grp, SUM(val) AS s_b FROM public.dag_src GROUP BY grp"),
+    ])
+    create_wait([("dag_diamond", "SELECT a.grp, a.n_a, b.s_b FROM public.dag_a a JOIN public.dag_b b ON a.grp = b.grp")])
+    _measure_oltp(c, "diamond DAG (src->A,B->C)", txns, ins, upd, dlt, base_p50, ["dag_a", "dag_b", "dag_diamond"], base_wal)
+    c.assert_equal("public.dag_diamond", "SELECT grp, COUNT(*) AS n_a, SUM(val) AS s_b FROM public.dag_src GROUP BY grp", "dag-diamond")
+    drop_all(("dag_diamond", "dag_a", "dag_b"))
+    c.sql("DROP TABLE public.dag_src;")
 
 
 def bench_bootstrap_and_fanout(c: PgCluster) -> None:
@@ -359,6 +431,7 @@ def main() -> None:
     )
     with PgCluster("dogpaddle-bench-", PORT, conf) as c:
         bench_oltp_write_overhead(c)
+        bench_dag_wal_and_oltp(c)
         bench_bootstrap_and_fanout(c)
         bench_incremental_vs_refresh(c)
         bench_upsert_coalescing(c)

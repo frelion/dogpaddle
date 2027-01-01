@@ -14,9 +14,9 @@
 1. 源表必须是普通永久表（relkind='r', relpersistence='p'），且有 PRIMARY KEY 或 REPLICA IDENTITY FULL。
 2. 用 SELECT dogpaddle.create_streaming_table('schema.name', $$SELECT ...$$); 创建流式表；它是异步冷启动的。
 3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR）。
-4. 禁止在定义 SQL 中写：ORDER BY、LIMIT/OFFSET、DISTINCT ON、窗口函数(OVER)、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、FILTER (WHERE)、FLOAT4/FLOAT8 的 SUM/AVG、TEXT 的 MIN/MAX、非 C collation 的文本比较或 LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。需要排序/分页请在查询流式表时写。
+4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）与分组 Top-K（子查询/CTE 内 ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...) + 外层 WHERE 常量上界 <=/< /=/BETWEEN，建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、无上界 ROW_NUMBER() 或其他窗口函数、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、FLOAT4/FLOAT8 的 SUM/AVG、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
 5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
-6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）和 dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error）。
+6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）和 dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）。
 7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
 ```
 
@@ -116,7 +116,7 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步（`DELETE + INSERT`，不连带触发下游重同步），同时**重置重同步退避计数**；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
 | 函数 | `dogpaddle.drop_streaming_table(table_name text) -> boolean` | 异步删除流式表、目标表、状态目录、目录记录（若被其他流表依赖则报错拦截；最后一张视图一并清理共享槽/Publication/日志） | 已回收 |
 | 函数 | `dogpaddle.status() -> setof record` | 返回 1 行 **17 列**全局健康、内存/磁盘预算与滞后快照 | 已回收 |
-| 视图 | `dogpaddle.view_status` | 返回每个流式表 **28 列**生命周期、进度、吞吐、延迟与血缘信息 | 可 `SELECT` |
+| 视图 | `dogpaddle.view_status` | 返回每个流式表 **28 列**生命周期、进度、吞吐、延迟与血缘信息（非 `pg_read_all_stats` 角色对敏感列自动脱敏为 `NULL`） | 可 `SELECT`（敏感列需 `pg_read_all_stats`） |
 
 > 目标表本身按普通 PostgreSQL 表授权（如 `GRANT SELECT ON public.sales_by_region TO app_reader;`），内置触发器禁止任何直写 DML / `TRUNCATE`（内部绕过开关 `dogpaddle.internal_apply` 为隐藏超级用户 GUC，普通账号无法篡改）。
 
@@ -144,11 +144,13 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ### `dogpaddle.view_status`（28 列）
 
-- **标识与状态**：`view_id`, `view_name`, `target_schema`, `target_table`, `status`, `phase`, `last_error`, `created_at`, `updated_at`
+- **标识与状态**：`view_id`, `view_name`, `target_schema`, `target_table`, `status`, `phase`, `last_error`*, `created_at`, `updated_at`
 - **冷启动进度**：`progress_pct`（`0..100`；`active` 为 `100`，`checkpointing` 为 `99`）, `bootstrap_rows_done`, `bootstrap_rows_est`（基于 `pg_class.reltuples` O(1) 估算）
 - **位点与滞后**：`applied_lsn`, `checkpoint_lsn`, `wal_lag_bytes`, `lag_seconds`, `uncheckpointed_bytes`, `checkpoint_age_sec`
 - **吞吐与稳定性**：`tx_applied_total`, `deltas_applied_total`, `last_apply_ms`, `resync_count`, `last_applied_at`, `last_checkpoint_at`
-- **内核属性与血缘**：`worker_shard`（`view_id % worker_pool_size`）, `write_mode`（`keyed_upsert` 或 `bag_unnest`）, `query_sql`, `source_tables`
+- **内核属性与血缘**：`worker_shard`（`view_id % worker_pool_size`）, `write_mode`（`keyed_upsert` 或 `bag_unnest`）, `query_sql`*, `source_tables`*
+
+> \* **敏感元数据脱敏（对齐 PG `pg_stat_activity` 惯例）**：`query_sql`、`source_tables` 与 `last_error` 仅对超级用户或具备 `pg_read_all_stats` 角色的会话可见（`pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`），普通 `PUBLIC` 角色查询这三列一律返回 `NULL`；监控账号如需查看完整 SQL/血缘/报错详情，请执行 `GRANT pg_read_all_stats TO monitor_user;`。
 
 ---
 
@@ -172,7 +174,25 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ### 3.3 支持的 SQL 语法与算子
 
-- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`、一等 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`，支持 `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST`）。
+- **查询结构**：`SELECT`、非递归 `WITH` CTE、`FROM` 派生子查询、`WHERE`、`GROUP BY`、`HAVING`、全局聚合、`SELECT DISTINCT`、`UNION` / `UNION ALL`、全局 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`，支持 `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST`）以及**分组 Top-K（Partitioned Top-K）**。
+- **分组 Top-K（`ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)`）**：
+  - 写法：在 `FROM` 派生子查询或非递归 `WITH` CTE 中计算单个 `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` 列，并在外层 `WHERE` 对该排名列施加**常量上界**过滤：
+    ```sql
+    WITH ranked AS (
+        SELECT region, id, amount,
+               ROW_NUMBER() OVER (
+                   PARTITION BY region
+                   ORDER BY amount DESC, id ASC   -- 建议末尾加主键作确定性 tie-breaker
+               ) AS rn
+        FROM public.orders
+    )
+    SELECT region, id, amount, rn
+    FROM ranked
+    WHERE rn <= 5;
+    ```
+  - 支持的排名边界谓词：上界 `rn <= K`、`rn < K`、`rn = K`、`rn BETWEEN A AND B`（支持与可选下界 `rn >= A` / `rn > A` 以及其他普通 `AND` 条件组合，也支持常量写在左侧如 `5 >= rn`）。
+  - 约束：单个子查询内最多一个无参无 `FILTER` 的 `ROW_NUMBER()`、`ORDER BY` 不能为空（文本列限 `C`/`POSIX` Collation）、禁止自定义窗口帧（`ROWS`/`RANGE`/`GROUPS`）以及在 `ROW_NUMBER()` 子查询内部使用 `DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`（可放到外层查询）。
+  - **Tie-breaker 建议**：当排序键存在并列值时，`ROW_NUMBER()` 在 SQL 标准中对并列行的先后顺序未定义；**强烈建议在 `ORDER BY` 末尾追加唯一键（如主键 `id ASC`）**，确保增量维护与原生全量重算 100% 逐行一致。
 - **连接**：多表 `INNER JOIN`、`LEFT OUTER JOIN`、`RIGHT OUTER JOIN`、`FULL OUTER JOIN`。
 - **聚合函数**（支持 `DISTINCT` 参数与 `FILTER (WHERE ...)` 短路过滤）：
   - `COUNT(*)`、`COUNT(x)`
@@ -191,8 +211,8 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | 不支持 | 替代写法 |
 | --- | --- |
 | 无 `LIMIT` 的 `ORDER BY` / 无 `ORDER BY` 的 `LIMIT` / `FETCH ... WITH TIES` | Top-K 请同时写 `ORDER BY ... LIMIT K [OFFSET M]`；纯排序请在查询结果表时再加 `ORDER BY` |
-| `SELECT DISTINCT ON (...)` | 改用 `SELECT DISTINCT` 或 `GROUP BY` |
-| 窗口函数（`OVER (...)`） | 改用 `GROUP BY` 汇总或在查询端计算 |
+| `SELECT DISTINCT ON (...)` | 改用分组 Top-K（`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) ... WHERE rn = 1`）或 `GROUP BY` |
+| 无常量上界的 `ROW_NUMBER()` 或其他窗口函数（`RANK`/`DENSE_RANK`/`SUM OVER` 等） | 分组 Top-K 请在外层 `WHERE` 对 `ROW_NUMBER()` 加常量上界（`<=`/`<`/`=`/`BETWEEN`）；其他窗口函数改用 `GROUP BY` 或在查询端计算 |
 | 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询） | 改写为 `JOIN` 或非递归 `WITH` CTE / `FROM` 派生子查询 |
 | `WITH RECURSIVE`、数据修改 CTE | 拆到普通表或业务逻辑中 |
 | `GROUPING SETS` / `ROLLUP` / `CUBE` | 拆成多条 `GROUP BY` 用 `UNION ALL` 合并 |
@@ -229,6 +249,17 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | 1 活跃视图（PK 表） | `200` | `4.719 ms` | `7.454 ms` | `8.944 ms` | `+1.711 ms (+56.9%)` |
 | 10 活跃视图（同热点 PK 表） | `151` | `6.550 ms` | `8.391 ms` | `9.588 ms` | `+3.542 ms (+117.8%)` |
 | 1 活跃视图（非 PK `REPLICA IDENTITY FULL`, 2KB） | `204` | `4.505 ms` | `7.731 ms` | `10.684 ms` | `+1.497 ms (+49.8%)` |
+
+**多层流表 DAG WAL 放大与 OLTP 隔离实测**（`[bench 0b]` · PG 18.7 `--release` · 200 笔 `INSERT` + 200 笔 `UPDATE` + 200 笔 `DELETE` = 600 笔同步提交事务，`worker_pool_size=2`）：
+
+| 拓扑 | TPS | P50 | P95 | P99 | 相对裸 PG P50 增量 | WAL（B/tx） | WAL 放大倍数 | 追平耗时（catchup） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 视图（裸 PG `wal_level=logical`） | `279` | `3.517 ms` | `4.480 ms` | `5.283 ms` | — | `175 B/tx` | `1.00x` | — |
+| 1 层流表（`src -> L1`） | `167` | `5.523 ms` | `8.993 ms` | `10.516 ms` | `+2.006 ms (+57.0%)` | `801 B/tx` | `4.59x` | `80.5 ms` |
+| 3 层链式（`L1 -> L2 -> L3`） | `132` | `7.443 ms` | `9.731 ms` | `11.261 ms` | `+3.925 ms (+111.6%)` | `2671 B/tx` | `15.29x` | `112.2 ms` |
+| 菱形 DAG（`src -> A, B -> C`） | `137` | `7.054 ms` | `9.297 ms` | `15.726 ms` | `+3.537 ms (+100.6%)` | `2672 B/tx` | `15.29x` | `112.3 ms` |
+
+> 说明：多层 DAG 通过 WAL 异步接力，每一级目标表写回与 `applied_lsn` 更新都会产生额外 WAL（含被依赖上游开启的 `REPLICA IDENTITY FULL`），规划多层级联时应按上述放大系数为 `pg_wal` 与 `dogpaddle.max_disk_mb` 预留足够 IOPS 与磁盘空间。
 
 ---
 
@@ -301,7 +332,7 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 3. **`NUMERIC` 完整 PG 18 语义**：已保留 `dscale`、`select_div_scale`、`NUMERIC(p, s)` 标度转换（含负标度）与 `::INT2/4/8` 四舍五入（远离零）语义，并在 `GROUP BY`/`JOIN`/`DISTINCT`/比较中保持 `1.0 = 1.00` 等价性。
 4. **源表 `TRUNCATE` 会自动重同步**：无需手工介入，但会导致该视图短暂进入 `resyncing`。
 5. **最小权限与 RLS 边界**：
-   - `PUBLIC` 仅可查询 `dogpaddle.view_status` 与调用 `dogpaddle.wait_for_sync()`（目标表按普通表单独 `GRANT SELECT`）；
+   - `PUBLIC` 仅可查询 `dogpaddle.view_status` 与调用 `dogpaddle.wait_for_sync()`（目标表按普通表单独 `GRANT SELECT`）；其中 `dogpaddle.view_status` 的 `query_sql`、`source_tables`、`last_error` 三列对非 `pg_read_all_stats` 角色自动脱敏为 `NULL`；
    - `create`/`drop`/`refresh`/`pause`/`resume`/`status()`、`dogpaddle.views`/`view_sources`/`views_view_id_seq` 及内部触发器函数均已对 `PUBLIC` 回收；
    - `dogpaddle.internal_apply` 为隐藏超级用户 GUC（`GucContext::Suset`），即使普通角色被误授目标表写权限也无法绕过防直写/防 `TRUNCATE` 触发器；
    - **RLS 提示**：后台 Worker 以数据库初始化超级用户（具备 `BYPASSRLS`）连接复制并写回目标表，若需行级隔离请在目标表上单独配置 RLS 或按库/schema 隔离，切勿依赖源表 RLS 限制流式表内容。

@@ -206,6 +206,10 @@ pub(super) fn lower_expr(
         PgExpr::Agg(_) => {
             Err("aggregate functions are not allowed in WHERE or JOIN ON clauses".to_string())
         }
+        PgExpr::WindowFunc(w) => Err(format!(
+            "window function '{}()' is only supported as a direct SELECT column of a subquery/CTE bounded by an outer WHERE rank filter (e.g. WHERE rn <= K)",
+            w.name
+        )),
         PgExpr::Unsupported(tag) => Err(format!("unsupported SQL expression node: {tag}")),
     }
 }
@@ -382,6 +386,10 @@ pub(super) fn lower_post_agg_expr(
                 elem_exprs,
             )
         }
+        PgExpr::WindowFunc(w) => Err(format!(
+            "window function '{}()' is only supported as a direct SELECT column of a subquery/CTE bounded by an outer WHERE rank filter (e.g. WHERE rn <= K)",
+            w.name
+        )),
         other => Err(format!(
             "unsupported expression node {other:?} in aggregate SELECT list"
         )),

@@ -13,11 +13,33 @@ pub struct PgSortItem {
     pub collation_is_c: bool,
 }
 
+/// Window clause extracted from PostgreSQL `Query::windowClause`.
+#[derive(Debug, Clone)]
+pub struct PgWindowClause {
+    pub winref: u32,
+    pub partition_refs: Vec<u32>,
+    pub order_clause: Vec<PgSortItem>,
+    pub has_custom_frame: bool,
+}
+
+/// Window function call metadata extracted from `pg_sys::WindowFunc`.
+#[derive(Debug, Clone)]
+pub struct PgWindowFuncInfo {
+    pub name: String,
+    pub winref: u32,
+    pub result_type_oid: u32,
+    pub has_args: bool,
+    pub has_filter: bool,
+    pub is_star: bool,
+    pub is_agg: bool,
+}
+
 /// Analyzed PostgreSQL `Query` snapshot extracted from `pg_sys::Query`.
 #[derive(Debug, Clone)]
 pub struct PgQuery {
     pub is_select: bool,
     pub has_window_funcs: bool,
+    pub window_clauses: Vec<PgWindowClause>,
     pub has_target_srfs: bool,
     pub has_sub_links: bool,
     pub has_distinct_on: bool,
@@ -226,6 +248,7 @@ pub enum PgExpr {
     },
     Func(PgFuncInfo),
     Agg(PgAggInfo),
+    WindowFunc(PgWindowFuncInfo),
     ScalarArrayOp {
         op_name: String,
         volatile: u8,

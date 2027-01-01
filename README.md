@@ -49,7 +49,7 @@ SELECT * FROM public.sales_summary;
 -- 监控与维护
 SELECT * FROM dogpaddle.status();                                 -- 全局 17 列快照（paused_views / error_views / invalid_views）
 SELECT view_name, status, phase, progress_pct, lag_seconds, last_error
-FROM dogpaddle.view_status;                                       -- 单视图 28 列详情
+FROM dogpaddle.view_status;                                       -- 单视图 28 列详情（非 pg_read_all_stats 角色对 query_sql/source_tables/last_error 自动脱敏为 NULL）
 SELECT dogpaddle.pause_streaming_table('public.sales_summary');   -- 暂停维护（保留目标表，恢复时热续传或自动冷启动）
 SELECT dogpaddle.resume_streaming_table('public.sales_summary');  -- 恢复维护
 SELECT dogpaddle.refresh_streaming_table('public.sales_summary'); -- 手动重同步并重置退避
@@ -60,9 +60,9 @@ SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删�
 
 ## SQL 速查（AI 必读）
 
-- **支持**：`INNER/LEFT/RIGHT/FULL OUTER JOIN`、非递归 `WITH` CTE、`FROM` 子查询、`WHERE`（`IN`/`BETWEEN`/`LIKE`）、`GROUP BY`/`HAVING`/全局聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_OR`/`BOOL_AND`/`EVERY`、`DISTINCT` 聚合与 `FILTER (WHERE ...)`）、`DISTINCT`、`UNION`/`UNION ALL`、Top-K（`ORDER BY ... LIMIT K [OFFSET M]`）、不可变标量函数（`LOWER`/`UPPER`/文本 `MIN`/`MAX`/`GREATEST`/`LEAST` 限 `C` Collation、`LENGTH`/`CHAR_LENGTH`、`SUBSTR`/`SUBSTRING`、`BTRIM`/`LTRIM`/`RTRIM`/`TRIM`、`ROUND`/`ABS`/`NULLIF`/`CONCAT_WS`、`DATE_TRUNC`/`EXTRACT`）。
+- **支持**：`INNER/LEFT/RIGHT/FULL OUTER JOIN`、非递归 `WITH` CTE、`FROM` 子查询、`WHERE`（`IN`/`BETWEEN`/`LIKE`）、`GROUP BY`/`HAVING`/全局聚合（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_OR`/`BOOL_AND`/`EVERY`、`DISTINCT` 聚合与 `FILTER (WHERE ...)`）、`DISTINCT`、`UNION`/`UNION ALL`、全局 Top-K（`ORDER BY ... LIMIT K [OFFSET M]`）、**分组 Top-K**（子查询/CTE 内 `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` + 外层 `WHERE` 常量上界 `<=`/`<`/`=`/`BETWEEN`）、不可变标量函数（`LOWER`/`UPPER`/文本 `MIN`/`MAX`/`GREATEST`/`LEAST` 限 `C` Collation、`LENGTH`/`CHAR_LENGTH`、`SUBSTR`/`SUBSTRING`、`BTRIM`/`LTRIM`/`RTRIM`/`TRIM`、`ROUND`/`ABS`/`NULLIF`/`CONCAT_WS`、`DATE_TRUNC`/`EXTRACT`）。
 - **类型**：`BOOL`/`INT2`/`INT4`/`INT8`/`NUMERIC`/`TEXT`/`BYTEA`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`。
-- **明确拒绝（Fail-Closed）**：无 `LIMIT` 的 `ORDER BY`、无 `ORDER BY` 的 `LIMIT`、`FETCH ... WITH TIES`、`DISTINCT ON`、窗口函数 `OVER`、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、浮点 `SUM`/`AVG`、非 `C` Collation 文本排序/最值/大小写转换、易变函数（`NOW()`/`RANDOM()`）、分区/外部/`UNLOGGED`/`TEMP` 表与视图。
+- **明确拒绝（Fail-Closed）**：无 `LIMIT` 的 `ORDER BY`、无 `ORDER BY` 的 `LIMIT`、`FETCH ... WITH TIES`、`DISTINCT ON`、无上界 `ROW_NUMBER()` 或其他窗口函数（`RANK`/`DENSE_RANK`/`SUM OVER` 等）、子查询（`EXISTS`/`IN SELECT`）、`WITH RECURSIVE`、`GROUPING SETS`/`ROLLUP`/`CUBE`、浮点 `SUM`/`AVG`、非 `C` Collation 文本排序/最值/大小写转换、易变函数（`NOW()`/`RANDOM()`）、分区/外部/`UNLOGGED`/`TEMP` 表与视图。
 
 > 完整白名单与改写示例见 [`docs/USAGE.md`](docs/USAGE.md#3-sql-写作契约fail-closed-白名单)。
 
@@ -104,8 +104,8 @@ flowchart LR
 ```
 
 - **三层正交架构**：`crates/core`（零 PG/DBSP 纯内核）← `crates/engine`（DBSP 编译与隔离运行时）← `crates/pgext`（唯一依赖 `pgrx`/`libpq` 的 PG 18 适配层）。
-- **生产韧性**：**多层流表级联**（`Streaming Table -> Streaming Table`，链式/扇出/菱形 DAG，按需自动开启/回收 `REPLICA IDENTITY FULL`、多跳拓扑 `wait_for_sync`、`DROP` 防误删与 DDL 级联失效）、无 OID 可移植目录（`pg_dump`/`pg_restore` 自动清旧 LSN 自愈）、`pause`/`resume`（提交后唤醒与原子写回守卫）、共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换自愈、隐藏超级用户 `dogpaddle.internal_apply` 防越权、90%/120% RSS 自保与重同步指数退避。
-- **实测基准**（4 vCPU · PG 18.7 `--release`）：100 万行冷启动 `11.6–14.6s`，持续高压写入 `~38–39k rows/s`（`Decoder` 占 `1.7%` CPU）；单会话同步写 OLTP 基线（300× `INSERT/UPDATE/DELETE`）：裸 PG `321 TPS / p50 3.01ms` → 1 活跃 PK 视图 `200 TPS / p50 4.72ms (+1.71ms)` → 10 热点 PK 视图 `151 TPS / p50 6.55ms (+3.54ms)`。
+- **生产韧性**：**多层流表级联**（`Streaming Table -> Streaming Table`，链式/扇出/菱形 DAG，按需自动开启/回收 `REPLICA IDENTITY FULL`、多跳拓扑 `wait_for_sync`、`DROP` 防误删与 DDL 级联失效）、无 OID 可移植目录（`pg_dump`/`pg_restore` 自动清旧 LSN 自愈）、`pause`/`resume`（提交后唤醒与原子写回守卫）、共享槽解耦 `pg_wal`、两阶段 Checkpoint + 静默重放热恢复、主备切换自愈、隐藏超级用户 `dogpaddle.internal_apply` 防越权、`dogpaddle.view_status` 按 `pg_read_all_stats` 脱敏（非成员隐匿 `query_sql`/`source_tables`/`last_error`）、90%/120% RSS 自保与重同步指数退避。
+- **实测基准**（4 vCPU · PG 18.7 `--release`）：100 万行冷启动 `11.6–14.6s`，持续高压写入 `~38–39k rows/s`（`Decoder` 占 `1.7%` CPU）；单会话同步写 OLTP 基线（300× `INSERT/UPDATE/DELETE`）：裸 PG `321 TPS / p50 3.01ms` → 1 活跃 PK 视图 `200 TPS / p50 4.72ms (+1.71ms)` → 10 热点 PK 视图 `151 TPS / p50 6.55ms (+3.54ms)`；多层 DAG WAL 放大与 OLTP 隔离（200× I/U/D = 600 txns）：裸 PG `279 TPS / p50 3.517ms / 175 B/tx` → 1 层 `167 TPS / p50 5.523ms / 801 B/tx (4.59x) / catchup 80.5ms` → 3 层链 `132 TPS / p50 7.443ms / 2671 B/tx (15.29x) / catchup 112.2ms` → 菱形 DAG `137 TPS / p50 7.054ms / 2672 B/tx (15.29x) / catchup 112.3ms`（详见 [`docs/USAGE.md`](docs/USAGE.md#4-配置参数与容量规划)）。
 
 ---
 

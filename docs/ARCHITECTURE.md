@@ -78,7 +78,7 @@ flowchart LR
 - **Supervisor 重同步指数退避止损**：对持续失败的 `initializing` / `resyncing` 视图按 `1s → 2s → 4s → 8s → 16s → 30s` 指数退避；连续失败 **5 次** 自动置 `status='error'` 防止死循环扫表雪崩，恢复 `active` 或手动 `refresh_streaming_table()` 立即清零重置。
 - **运行态观测与同步屏障（零新表、零额外写事务）**：
   - `dogpaddle.status()` 输出全局 17 列快照（Supervisor/Decoder PID、存活 Pool Worker 数、进程 RSS 总量 vs 内存预算、本地日志字节 vs 磁盘预算、`catalog_epoch`、`journal_flushed_lsn`、含 `paused_views` 在内的各状态视图数与共享槽滞后）；
-  - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；
+  - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；对非 `pg_read_all_stats` 成员自动将 `query_sql`、`source_tables` 与 `last_error` 脱敏为 `NULL`（对齐 PG `pg_stat_activity` 惯例）；
   - `dogpaddle.wait_for_sync(table_name, timeout_ms)` 提供读己之写屏障：按 `applied_lsn >= target_lsn` 或（先读 `DECODER_SAFE_LSN` 后读 `JOURNAL_FLUSHED_LSN` 且已追平）判定同步完成；遇 `error`/`invalid`/`dropping`/`paused` 立即报错；未追平时发射轻量非事务唤醒消息并以 `GetLatestSnapshot()` 每 5ms 轮询（响应取消中断）。
 - **无 OID 可移植目录、`plan_version` 与扩展平滑升级**：`dogpaddle.view_sources` 与 `LogicalPlan` 仅持久化 `(schema, table)` 逻辑表名，`pgoutput` 运行时通过 `RelationCache` 按表名动态绑定 OID；`LogicalPlan` 携带 `plan_version`（缺失字段的旧记录兼容为 `1`，未知版本按单视图 fail-closed 置 `error`）；扩展提供 `dogpaddle--*--*.sql` 迁移脚本支持 `ALTER EXTENSION dogpaddle UPDATE` 原地升级；`dogpaddle.views` / `views_view_id_seq` / `view_sources` 通过 `pg_extension_config_dump` 纳入逻辑备份，并由 `BEFORE INSERT` 触发器在恢复时自动清空跨集群旧 LSN/CP（`active` 自动转为 `resyncing`，`paused` 保留暂停态）。
 - **多层流表级联（WAL-Cascading DAG）**：直接复用 `dogpaddle.view_sources` 表达 `Streaming Table -> Streaming Table` 依赖（零新表、零 `core`/`engine` 改动、完全保留单视图故障隔离与多核并行）。被下游引用时按需自动开启 `REPLICA IDENTITY FULL`，最后一个下游删除后自动恢复 `DEFAULT`；上游刷新采用 `DELETE + INSERT`（非 `TRUNCATE`），不会引发下游级联重同步风暴；`dogpaddle.wait_for_sync()` 按祖先拓扑分层逐跳等待收敛（任意上游 `paused`/`error`/`invalid` 立即报错）；`DROP` 默认拦截被依赖上游，破坏性 DDL 与运行时 `invalid` 自动沿 DAG 递归级联。
@@ -104,16 +104,16 @@ flowchart TB
 | 层级 | 目录 / 模块 | 单一职责 | `unsafe` 边界 |
 | --- | --- | --- | --- |
 | **`pgext`** | `kernel/` | GUC、`PgAtomic` 共享内存与 `SetLatch` 唤醒、SPI 事务封装、Latch、`libpq` 复制连接、`pg_sys::Query` 安全抽取 | **集中于此**（加 `_PG_init` 全局读与 4 个 BGW 入口属性） |
-| **`pgext`** | `frontend/` | 零 `unsafe` SQL 白名单校验、作用域分析（含非递归 CTE / `FROM` 子查询、`IN`/`LIKE`/不可变函数）与 `LogicalPlan` 降级 | 无 |
-| **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources` / `view_status`、语句级防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
+| **`pgext`** | `frontend/` | 零 `unsafe` SQL 白名单校验、作用域分析（含非递归 CTE / `FROM` 子查询、`IN`/`LIKE`/不可变函数、带常量上界的 `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` 分组 Top-K）与 `LogicalPlan` 降级 | 无 |
+| **`pgext`** | `catalog/` | `dogpaddle.views` / `view_sources` / `view_status`（`pg_read_all_stats` 敏感列脱敏）、语句级防直写触发器、Event Trigger DDL 熔断、`PublicationAdmin` 与仓储 | 无 |
 | **`pgext`** | `journal/` | 本地分段日志磁盘适配器（CRC32 尾帧修复、帧头预读流式 `TxChunk`、`trimmed_lsn`、FIFO 滚动 GC） | 无 |
 | **`pgext`** | `sink/` | 跨事务 `OwnedPreparedStatement` SPI 计划缓存写回（原生类型数组绑定、零分配单键 `KeyRef`、4,000 行批量 `UNNEST`/keyed `UPSERT`、`apply_deltas_stream_tx`） | 无 |
 | **`pgext`** | `control/` | `FsStateStore` 与 Supervisor / Decoder / Pool / Bootstrap 四个 BGW 组合根 | 无 |
 | **`engine`** | `types.rs` | `#[repr(transparent)]` 零拷贝 `DBData` 桥接（无重复类型定义） | 无 |
-| **`engine`** | `compiler/` | 按算子拆分（`source` / `join` 含 `INNER`/`LEFT`/`RIGHT`/`FULL` / `aggregate` 含 `HAVING` / `setop`）及随机差分单测 | 无 |
+| **`engine`** | `compiler/` | 按算子拆分（`source` / `join` 含 `INNER`/`LEFT`/`RIGHT`/`FULL` / `aggregate` 含 `HAVING` / `topk` 含全局与分组 Top-K / `setop`）及随机差分单测 | 无 |
 | **`engine`** | `runtime/` | 独立线程、`catch_unwind` panic 隔离、16k 分块流式输出排空（`EVT_CHANNEL_CAPACITY=2` 背压）、大事务后 `malloc_trim(0)`、受限 `BufferCache`/`FBufSlabs` 磁盘溢写与两阶段 Checkpoint | **仅 `signal.rs`**（`pthread_sigmask`, `malloc_trim`） |
 | **`core`** | `types/` | `PgNumeric`、`datetime`（UTC 规范化 `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` 及 `date_trunc`/`extract`）、`PgType`（含 `UUID`，OID/DDL/解析唯一真相源）、`Value`、`Row`、`RowPatch` | 生产代码 **0 处** |
-| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING` 与 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct` 归纳唯一键推导）、`Expr`/`ScalarFunc`、DP `LIKE`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
+| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING`、支持 `partition_by` 与 `emit_rank` 的分组 `PlanNode::TopK` 以及 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct`/`TopK` 归纳唯一键推导）、`Expr`/`ScalarFunc`、DP `LIKE`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
 | **`core`** | `wire/` | 零拷贝 `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
 | **`core`** | `ports/` | 依赖倒置 Trait（`ComputeEngine`, `WalClient`, `Journal*`, `PublicationAdmin`, `DeltaSink`, `Catalog*`, `StateStore`, `WorkerHost`, `SlotAdmin`） | 无 |
 | **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker/`, `supervisor.rs`） | 无 |

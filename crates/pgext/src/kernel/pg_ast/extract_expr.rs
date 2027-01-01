@@ -8,7 +8,9 @@ use super::extract_helpers::{
     collation_is_c, datum_to_text, expr_type_oid, extract_scalar_array_op, get_func_name_str,
     get_op_name,
 };
-use super::types::{PgAggInfo, PgBoolOp, PgBoolTest, PgExpr, PgFuncInfo, PgNullTest, PgOpInfo};
+use super::types::{
+    PgAggInfo, PgBoolOp, PgBoolTest, PgExpr, PgFuncInfo, PgNullTest, PgOpInfo, PgWindowFuncInfo,
+};
 
 fn resolve_var_node(
     var: &pg_sys::Var,
@@ -280,6 +282,19 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
                 input_collation_is_c: collation_is_c(agg.inputcollid),
                 result_type_oid: agg.aggtype.to_u32(),
                 args,
+            }))
+        }
+        pg_sys::NodeTag::T_WindowFunc => {
+            // SAFETY: tag verified as `T_WindowFunc`.
+            let wf = unsafe { &*(node as *const pg_sys::WindowFunc) };
+            Ok(PgExpr::WindowFunc(PgWindowFuncInfo {
+                name: get_func_name_str(wf.winfnoid),
+                winref: wf.winref,
+                result_type_oid: wf.wintype.to_u32(),
+                has_args: !wf.args.is_null(),
+                has_filter: !wf.aggfilter.is_null(),
+                is_star: wf.winstar,
+                is_agg: wf.winagg,
             }))
         }
         pg_sys::NodeTag::T_ScalarArrayOpExpr => extract_scalar_array_op(node, rtable),

@@ -11,11 +11,18 @@ use super::catalog_meta::{RelationMeta, pg_oid_to_type};
 
 /// Reject unsupported PostgreSQL query clauses fail-closed.
 pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
+    validate_query_flags_common(q, false)
+}
+
+pub(super) fn validate_query_flags_common(q: &PgQuery, allow_window: bool) -> Result<(), String> {
     if !q.is_select {
         return Err("only SELECT queries are supported for streaming tables".to_string());
     }
-    if q.has_window_funcs {
-        return Err("window functions (OVER) are not supported".to_string());
+    if q.has_window_funcs && !allow_window {
+        return Err(
+            "unbounded window functions (OVER) are not supported; wrap ROW_NUMBER() OVER (...) in a subquery/CTE with an outer WHERE rank upper bound (e.g. WHERE rn <= K)"
+                .to_string(),
+        );
     }
     if q.has_target_srfs {
         return Err("set-returning functions in SELECT list are not supported".to_string());

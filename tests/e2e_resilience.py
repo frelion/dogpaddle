@@ -603,6 +603,7 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         upg.sql("INSERT INTO dogpaddle.view_sources (view_id, source_relid) SELECT view_id, 'public.upg_src'::regclass::oid FROM dogpaddle.views;")
         upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.3';")
         assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.3"
+        assert "pg_read_all_stats" in upg.sql("SELECT pg_get_viewdef('dogpaddle.view_status'::regclass)")
         assert upg.sql("SELECT source_schema || '.' || source_table FROM dogpaddle.view_sources") == "public.upg_src"
         upg.sql("ALTER SYSTEM SET dogpaddle.enabled = on;")
         upg.sql("SELECT pg_reload_conf();")

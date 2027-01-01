@@ -8,7 +8,7 @@ use dbsp::dynamic::OrdRepr;
 use dbsp::operator::{Fold, IncrementalConstantGenerator};
 use dbsp::{Circuit, OrdIndexedZSet, OrdZSet, RootCircuit, Stream, ZWeight};
 use dogpaddle_core::eval::eval_expr;
-use dogpaddle_core::plan::SortKeySpec;
+use dogpaddle_core::plan::{Expr, SortKeySpec};
 use dogpaddle_core::types::{ArchivedValue, Value, cmp_archived_value};
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
@@ -261,10 +261,16 @@ impl Semigroup<TopKWindowAcc> for TopKWindowSemigroup {
     }
 }
 
-fn slice_window(items: &[(TopKItem, i64)], offset: usize, limit: usize) -> Vec<DbspRow> {
+fn slice_window(
+    items: &[(TopKItem, i64)],
+    offset: usize,
+    limit: usize,
+    emit_rank: bool,
+) -> Vec<DbspRow> {
     let mut out = Vec::with_capacity(limit.min(items.len().saturating_mul(2)));
     let mut skip = offset;
     let mut rem = limit;
+    let mut next_rank = (offset as i64) + 1;
     for (item, cnt) in items {
         if rem == 0 {
             break;
@@ -278,19 +284,29 @@ fn slice_window(items: &[(TopKItem, i64)], offset: usize, limit: usize) -> Vec<D
         skip = 0;
         let emit = avail.min(rem);
         for _ in 0..emit {
-            out.push(item.row.clone());
+            if emit_rank {
+                let mut cols = item.row.0.0.clone();
+                cols.push(Value::Int64(next_rank));
+                next_rank += 1;
+                out.push(DbspRow::new(cols));
+            } else {
+                out.push(item.row.clone());
+            }
         }
         rem -= emit;
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_topk(
     circuit: &mut RootCircuit,
     stream: Stream<RootCircuit, OrdZSet<DbspRow>>,
+    partition_by: &[Expr],
     order_by: &[SortKeySpec],
     limit: usize,
     offset: usize,
+    emit_rank: bool,
     input_is_unique: bool,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     if limit == 0 {
@@ -299,22 +315,30 @@ pub(super) fn build_topk(
     let cap = offset
         .checked_add(limit)
         .ok_or_else(|| "LIMIT + OFFSET overflow".to_string())?;
+    let part_exprs = partition_by.to_vec();
     let specs = order_by.to_vec();
-    let indexed: Stream<RootCircuit, OrdIndexedZSet<(), TopKItem>> = stream.map_index(move |row| {
-        let mut keys = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let v = eval_expr(&spec.expr, &row.0)
-                .unwrap_or_else(|e| panic!("ORDER BY eval error: {e}"));
-            keys.push(SortValue {
-                value: v.canonicalize_key(),
-                desc: spec.desc,
-                nulls_first: spec.nulls_first,
-            });
-        }
-        ((), TopKItem { keys, row: row.clone() })
-    });
+    let indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, TopKItem>> =
+        stream.map_index(move |row| {
+            let mut pkeys = Vec::with_capacity(part_exprs.len());
+            for pe in &part_exprs {
+                let pv = eval_expr(pe, &row.0)
+                    .unwrap_or_else(|e| panic!("PARTITION BY eval error: {e}"));
+                pkeys.push(pv.canonicalize_key());
+            }
+            let mut keys = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                let v = eval_expr(&spec.expr, &row.0)
+                    .unwrap_or_else(|e| panic!("ORDER BY eval error: {e}"));
+                keys.push(SortValue {
+                    value: v.canonicalize_key(),
+                    desc: spec.desc,
+                    nulls_first: spec.nulls_first,
+                });
+            }
+            (DbspRow::new(pkeys), TopKItem { keys, row: row.clone() })
+        });
 
-    if input_is_unique {
+    if input_is_unique && !emit_rank {
         let top_end = indexed.topk_asc(cap);
         let sliced = if offset == 0 {
             top_end
@@ -336,7 +360,7 @@ pub(super) fn build_topk(
     );
     Ok(top_cand
         .aggregate(fold)
-        .flat_map(move |(_k, acc)| slice_window(&acc.items, offset, limit)))
+        .flat_map(move |(_k, acc)| slice_window(&acc.items, offset, limit, emit_rank)))
 }
 
 #[cfg(test)]

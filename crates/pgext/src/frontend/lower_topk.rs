@@ -46,7 +46,7 @@ fn parse_const_nonneg_usize(mut expr: &PgExpr, label: &str) -> Result<usize, Str
     usize::try_from(v).map_err(|_| format!("{label} value {v} overflows usize"))
 }
 
-fn validate_sort_item(item: &PgSortItem) -> Result<(), String> {
+pub(super) fn validate_sort_item(item: &PgSortItem) -> Result<(), String> {
     if item.op_volatile != PROVOLATILE_IMMUTABLE {
         return Err(format!(
             "ORDER BY operator '{}' is not IMMUTABLE",
@@ -115,9 +115,11 @@ pub(super) fn wrap_topk(
 ) -> PlanNode {
     let topk = PlanNode::TopK {
         input: Box::new(input),
+        partition_by: Vec::new(),
         order_by,
         limit,
         offset,
+        emit_rank: false,
     };
     if !has_junk_cols {
         return topk;

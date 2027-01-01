@@ -10,8 +10,36 @@ use super::extract_expr::extract_expr;
 use super::extract_helpers::{expr_collation_is_c, expr_type_oid, get_op_name};
 use super::types::{
     PgFromNode, PgJoinKind, PgOutputColumn, PgQuery, PgQueryBody, PgSetOp, PgSortItem,
-    PgTargetEntry,
+    PgTargetEntry, PgWindowClause,
 };
+
+fn extract_window_clauses(
+    win_list: *mut pg_sys::List,
+    target_list: *mut pg_sys::List,
+) -> Result<Vec<PgWindowClause>, String> {
+    let mut out = Vec::with_capacity(list_len(win_list));
+    for wc_ptr in list_iter_ptr::<pg_sys::WindowClause>(win_list) {
+        // SAFETY: `wc_ptr` is a `WindowClause` element of `q.windowClause`.
+        let wc = unsafe { &*wc_ptr };
+        let mut partition_refs = Vec::with_capacity(list_len(wc.partitionClause));
+        for sgc_ptr in list_iter_ptr::<pg_sys::SortGroupClause>(wc.partitionClause) {
+            // SAFETY: `sgc_ptr` is a `SortGroupClause` element of `wc.partitionClause`.
+            let sgc = unsafe { &*sgc_ptr };
+            partition_refs.push(sgc.tleSortGroupRef);
+        }
+        let order_clause = extract_sort_clause(wc.orderClause, target_list)?;
+        let has_custom_frame = (wc.frameOptions & (pg_sys::FRAMEOPTION_NONDEFAULT as i32)) != 0
+            || !wc.startOffset.is_null()
+            || !wc.endOffset.is_null();
+        out.push(PgWindowClause {
+            winref: wc.winref,
+            partition_refs,
+            order_clause,
+            has_custom_frame,
+        });
+    }
+    Ok(out)
+}
 
 fn extract_sort_clause(
     sort_list: *mut pg_sys::List,
@@ -176,6 +204,7 @@ fn extract_query_body(
         }
     };
 
+    let window_clauses = extract_window_clauses(q.windowClause, q.targetList)?;
     let sort_clause = extract_sort_clause(q.sortClause, q.targetList)?;
     let limit_count = if q.limitCount.is_null() {
         None
@@ -191,6 +220,7 @@ fn extract_query_body(
     Ok(PgQuery {
         is_select: q.commandType == pg_sys::CmdType::CMD_SELECT,
         has_window_funcs: q.hasWindowFuncs || !q.windowClause.is_null(),
+        window_clauses,
         has_target_srfs: q.hasTargetSRFs,
         has_sub_links: q.hasSubLinks,
         has_distinct_on: q.hasDistinctOn,

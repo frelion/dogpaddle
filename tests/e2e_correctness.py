@@ -488,6 +488,21 @@ def test_guards_ddl_fuse_refresh_and_observability(c: PgCluster) -> None:
             "WHERE view_name = 'sales_summary';"
         ).splitlines()[-1]
         assert vs_phase == "streaming:100", vs_phase
+        # Superuser sees non-null metadata (including last_error on invalid st_join3).
+        vs_chk = lambda expr, where: c.sql(
+            f"SELECT {expr} FROM dogpaddle.view_status WHERE {where}"
+        )
+        as_app = lambda expr, where: c.sql(
+            f"SET ROLE dp_app_user; SELECT {expr} FROM dogpaddle.view_status WHERE {where};"
+        ).splitlines()[-1]
+        in_two = "view_name IN ('sales_summary', 'st_join3')"
+        assert vs_chk("bool_and(query_sql IS NOT NULL AND source_tables IS NOT NULL)", in_two) in ("t", "true")
+        assert vs_chk("last_error IS NOT NULL", "view_name = 'st_join3'") in ("t", "true")
+        assert as_app("bool_and(query_sql IS NULL AND source_tables IS NULL AND last_error IS NULL)", in_two) in ("t", "true")
+        c.sql("GRANT pg_read_all_stats TO dp_app_user;")
+        assert as_app("bool_and(query_sql IS NOT NULL AND source_tables IS NOT NULL)", in_two) in ("t", "true")
+        assert as_app("last_error IS NOT NULL", "view_name = 'st_join3'") in ("t", "true")
+        c.sql("REVOKE pg_read_all_stats FROM dp_app_user;")
         synced_ns = c.sql(
             "SET ROLE dp_app_user; SELECT dogpaddle.wait_for_sync('sales_summary', 5000);"
         ).splitlines()[-1]
@@ -1075,6 +1090,104 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     print("  -> PASS (3-layer chain, fan-out, diamond, refresh/pause/DROP guard, RI auto-toggle, DDL cascade)")
 
 
+def test_partitioned_topk(c: PgCluster) -> None:
+    print("[P1-1] Partitioned Top-K (ROW_NUMBER() OVER ...) semantics & fail-closed guards...")
+    c.sql(
+        """
+        CREATE TABLE public.ptopk_events (
+            id BIGINT PRIMARY KEY,
+            grp TEXT,
+            num_grp NUMERIC(10, 2),
+            score INT NOT NULL,
+            label TEXT COLLATE "C" NOT NULL
+        );
+        INSERT INTO public.ptopk_events VALUES
+            (1, 'a', 1.0,  10, 'z'),
+            (2, 'a', 1.00, 30, 'm'),
+            (3, 'a', 1.0,  20, 'b'),
+            (4, 'b', 2.0,  50, 'c'),
+            (5, 'b', 2.00, 50, 'a'),
+            (6, 'b', 2.0,  40, 'd'),
+            (7, NULL, NULL, 100, 'x'),
+            (8, NULL, NULL, 90, 'y'),
+            (9, NULL, NULL, 80, 'w');
+        CREATE TABLE public.ptopk_bag (grp TEXT, score INT NOT NULL);
+        ALTER TABLE public.ptopk_bag REPLICA IDENTITY FULL;
+        INSERT INTO public.ptopk_bag VALUES ('p', 100), ('p', 100), ('p', 80), ('q', 50);
+        """
+    )
+
+    # Fail-closed rejections.
+    wrap = lambda expr, tail="WHERE rn <= 2": (
+        f"SELECT * FROM (SELECT id, {expr} AS rn FROM public.ptopk_events) s {tail}"
+    )
+    bad_queries = [
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM public.ptopk_events",
+        wrap("ROW_NUMBER() OVER (ORDER BY id)", ""),
+        wrap("ROW_NUMBER() OVER (ORDER BY id)", "WHERE rn >= 2"),
+        wrap("score, ROW_NUMBER() OVER (ORDER BY id)", "WHERE rn <= 2 OR score > 100"),
+        wrap("RANK() OVER (PARTITION BY grp ORDER BY score DESC)"),
+        wrap("DENSE_RANK() OVER (PARTITION BY grp ORDER BY score DESC)"),
+        wrap("LAG(score, 1) OVER (PARTITION BY grp ORDER BY id)"),
+        wrap("SUM(score) OVER (PARTITION BY grp ORDER BY id)"),
+        wrap("ROW_NUMBER() OVER (PARTITION BY grp)"),
+        wrap("ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"),
+        wrap("ROW_NUMBER() OVER (PARTITION BY grp ORDER BY grp COLLATE \"en_US.utf8\")"),
+        wrap("ROW_NUMBER() OVER (ORDER BY id) + 1"),
+    ]
+    for bad_q in bad_queries:
+        c.sql(f"SELECT dogpaddle.create_streaming_table('st_pt_bad', $q${bad_q}$q$)", expect_error=True)
+
+    rn_q = lambda outer, inner, cond, src="public.ptopk_events", tail="": (
+        f"SELECT {outer} FROM (SELECT {inner} FROM {src}{tail}) s WHERE {cond}"
+    )
+    rn_ev = "ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC, id ASC) AS rn"
+    queries = {
+        "pt_subq": rn_q("id, grp, score, rn", f"id, grp, score, {rn_ev}", "rn <= 2"),
+        "pt_cte": (
+            f"WITH ranked AS (SELECT id, grp, score, {rn_ev} FROM public.ptopk_events) "
+            "SELECT id, grp, score FROM ranked WHERE rn = 1"
+        ),
+        "pt_mid": rn_q(
+            "rn, id, grp, score",
+            "ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC, label ASC, id ASC) AS rn, id, grp, score",
+            "rn BETWEEN 2 AND 3 AND score > 0",
+        ),
+        "pt_agg": rn_q(
+            "num_grp, grp, total, rn",
+            "num_grp, grp, SUM(score) AS total, ROW_NUMBER() OVER (PARTITION BY num_grp ORDER BY SUM(score) DESC, grp ASC) AS rn",
+            "rn <= 2",
+            tail=" GROUP BY num_grp, grp",
+        ),
+        "pt_glob": rn_q("id, score, rn", "id, score, ROW_NUMBER() OVER (ORDER BY score DESC, id ASC) AS rn", "rn <= 3"),
+        "pt_bag": rn_q("grp, score, rn", "grp, score, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC) AS rn", "rn <= 2", "public.ptopk_bag"),
+    }
+    for name, q in queries.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$)")
+    for name in queries:
+        c.wait_active(name)
+    for name, q in queries.items():
+        c.assert_equal(f"public.{name}", q, f"ptopk-init-{name}")
+
+    # Live DML: cross-partition move, rank change, deletion promoting lower ranks, emptying NULL partition.
+    c.sql(
+        """
+        INSERT INTO public.ptopk_events VALUES (10, 'a', 1.00, 99, 'aa'), (11, 'c', 1.0, 25, 'cc');
+        UPDATE public.ptopk_events SET grp = 'b', num_grp = 2.00, score = 77 WHERE id = 1;
+        DELETE FROM public.ptopk_events WHERE id IN (7, 8, 9, 4);
+        INSERT INTO public.ptopk_bag VALUES ('p', 120), ('q', 60);
+        DELETE FROM public.ptopk_bag WHERE grp = 'p' AND score = 100;
+        """
+    )
+    c.catchup(list(queries))
+    for name, q in queries.items():
+        c.assert_equal(f"public.{name}", q, f"ptopk-dml-{name}")
+
+    _drop_views(c, list(queries), "ptopk cleanup")
+    c.sql("DROP TABLE public.ptopk_events, public.ptopk_bag;")
+    print("  -> PASS (subquery/CTE, BETWEEN/offset, residual filter, GROUP BY, NUMERIC/NULL/C-text, global, bag, fail-closed)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -1088,6 +1201,7 @@ def main() -> None:
         test_numeric_full_pg18_semantics(c)
         test_phase_c_financial_sql_and_topk(c)
         test_cascading_streaming_tables(c)
+        test_partitioned_topk(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 
