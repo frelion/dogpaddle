@@ -5,11 +5,57 @@ use std::collections::{HashMap, HashSet};
 use dogpaddle_core::plan::{ColumnSpec, Expr};
 use dogpaddle_core::types::PgType;
 
-use crate::kernel::pg_ast::{PgBoolOp, PgExpr, PgOpInfo, PgTargetEntry};
+use crate::kernel::pg_ast::{PgBoolOp, PgExpr, PgFromNode, PgOpInfo, PgTargetEntry};
 
 use super::catalog_meta::pg_oid_to_type;
 use super::lower_expr::lower_expr;
-use super::scope::{RowScope, collect_vars_expr};
+use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
+
+pub(super) fn find_ref_tle<'a>(
+    target_list: &'a [PgTargetEntry],
+    sgref: u32,
+    label: &str,
+) -> Result<&'a PgTargetEntry, String> {
+    target_list
+        .iter()
+        .find(|t| t.ressortgroupref == sgref)
+        .ok_or_else(|| format!("missing TargetEntry for {label} ressortgroupref={sgref}"))
+}
+
+pub(super) fn collect_select_needed(
+    from: &PgFromNode,
+    where_qual: Option<&PgExpr>,
+    having_qual: Option<&PgExpr>,
+    target_list: &[PgTargetEntry],
+) -> HashMap<i32, HashSet<i16>> {
+    let mut needed: HashMap<i32, HashSet<i16>> = HashMap::new();
+    collect_vars_from(from, &mut needed);
+    if let Some(wq) = where_qual {
+        collect_vars_expr(wq, &mut needed);
+    }
+    if let Some(hq) = having_qual {
+        collect_vars_expr(hq, &mut needed);
+    }
+    for tle in target_list {
+        collect_vars_expr(&tle.expr, &mut needed);
+    }
+    needed
+}
+
+pub(super) fn lower_group_by_clause(
+    group_clause: &[u32],
+    target_list: &[PgTargetEntry],
+    scope: &RowScope,
+) -> Result<(Vec<Expr>, HashMap<u32, usize>), String> {
+    let mut group_by = Vec::with_capacity(group_clause.len());
+    let mut sgref_to_idx = HashMap::with_capacity(group_clause.len());
+    for &sgref in group_clause {
+        let tle = find_ref_tle(target_list, sgref, "GROUP BY")?;
+        sgref_to_idx.insert(sgref, group_by.len());
+        group_by.push(lower_expr(&tle.expr, scope, None)?);
+    }
+    Ok((group_by, sgref_to_idx))
+}
 
 pub(super) fn build_output_col(tle: &PgTargetEntry, seen: &mut HashSet<String>) -> Result<ColumnSpec, String> {
     let name = tle

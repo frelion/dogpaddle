@@ -22,7 +22,14 @@ pub struct PgWindowClause {
     pub frame_options: i32,
     pub start_offset: Option<PgExpr>,
     pub end_offset: Option<PgExpr>,
-    pub has_custom_frame: bool,
+}
+
+impl PgWindowClause {
+    pub fn has_custom_frame(&self) -> bool {
+        (self.frame_options & super::FRAMEOPTION_NONDEFAULT) != 0
+            || self.start_offset.is_some()
+            || self.end_offset.is_some()
+    }
 }
 
 /// Window function call metadata extracted from `pg_sys::WindowFunc`.

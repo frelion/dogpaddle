@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dogpaddle_core::plan::{
-    ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SortKeySpec, SourceTableSpec,
+    ColumnSpec, Expr, JoinKind, LogicalPlan, PlanNode, SourceTableSpec,
 };
 
 use crate::kernel::pg_ast::{
@@ -13,12 +13,15 @@ use crate::kernel::pg_ast::{
 
 use super::catalog_meta::{load_relation_meta, load_table_columns, pg_oid_to_type};
 use super::lower_expr::{lower_expr, lower_post_agg_expr};
-use super::lower_helpers::{build_output_col, flatten_and, try_extract_equi_pair};
-use super::lower_topk::{parse_topk_bounds, setop_order_by, wrap_topk};
+use super::lower_helpers::{
+    build_output_col, collect_select_needed, flatten_and, lower_group_by_clause,
+    try_extract_equi_pair,
+};
+use super::lower_topk::{apply_distinct_and_topk, parse_topk_bounds, setop_order_by, wrap_topk};
 use super::lower_window::{
     collect_window_junk, extract_rank_bounds, inspect_windowed_subquery, wrap_window_topk,
 };
-use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
+use super::scope::RowScope;
 use super::validate::{validate_query_flags, validate_source_relation};
 
 #[derive(Default)]
@@ -248,18 +251,7 @@ impl LowerCtx {
             );
         }
 
-        let mut needed: HashMap<i32, HashSet<i16>> = HashMap::new();
-        collect_vars_from(&from_list[0], &mut needed);
-        if let Some(wq) = where_qual {
-            collect_vars_expr(wq, &mut needed);
-        }
-        if let Some(hq) = having_qual {
-            collect_vars_expr(hq, &mut needed);
-        }
-        for tle in target_list {
-            collect_vars_expr(&tle.expr, &mut needed);
-        }
-
+        let needed = collect_select_needed(&from_list[0], where_qual, having_qual, target_list);
         let (mut plan, scope) =
             self.lower_from_with_where(&from_list[0], where_qual, &needed)?;
 
@@ -269,16 +261,7 @@ impl LowerCtx {
         let iter = visible_tles.iter().copied().chain(junk_tles.iter().copied());
 
         if is_agg {
-            let mut group_by = Vec::new();
-            let mut sgref_to_idx = HashMap::new();
-            for &sgref in group_clause {
-                let tle = target_list
-                    .iter()
-                    .find(|t| t.ressortgroupref == sgref)
-                    .ok_or_else(|| format!("missing TargetEntry for GROUP BY ressortgroupref={sgref}"))?;
-                sgref_to_idx.insert(sgref, group_by.len());
-                group_by.push(lower_expr(&tle.expr, &scope, None)?);
-            }
+            let (group_by, sgref_to_idx) = lower_group_by_clause(group_clause, target_list, &scope)?;
             let mut aggs = Vec::new();
             let mut output_exprs = Vec::new();
             for tle in iter {
@@ -368,28 +351,21 @@ impl LowerCtx {
             (Vec::new(), Vec::new())
         };
         let visible_tles: Vec<&PgTargetEntry> = target_list.iter().filter(|t| !t.resjunk).collect();
-        let (mut plan, output_columns) = self.lower_select_core(
+        let (plan, output_columns) = self.lower_select_core(
             q.has_aggs, from_list, where_qual.as_ref(), target_list,
             &visible_tles, &junk_tles, group_clause, having_qual.as_ref(),
         )?;
         if output_columns.is_empty() {
             return Err("SELECT must project at least one output column".to_string());
         }
-        if q.has_distinct {
-            if !junk_tles.is_empty() {
-                return Err(
-                    "SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported".to_string(),
-                );
-            }
-            plan = PlanNode::Distinct { input: Box::new(plan) };
-        }
-        if let Some((limit, offset)) = topk_bounds {
-            let order_by = sort_refs
-                .into_iter()
-                .map(|(idx, desc, nulls_first)| SortKeySpec { expr: Expr::Column(idx), desc, nulls_first })
-                .collect();
-            plan = wrap_topk(plan, order_by, limit, offset, output_columns.len(), !junk_tles.is_empty());
-        }
+        let plan = apply_distinct_and_topk(
+            plan,
+            q.has_distinct,
+            topk_bounds,
+            sort_refs,
+            output_columns.len(),
+            !junk_tles.is_empty(),
+        )?;
         Ok((plan, output_columns))
     }
 

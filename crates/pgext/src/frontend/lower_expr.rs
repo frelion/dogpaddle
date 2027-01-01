@@ -134,7 +134,7 @@ fn lower_expr_inner(
 ) -> Result<Expr, String> {
     match expr {
         PgExpr::Var { rtindex, attnum, type_oid } => {
-            let _ = pg_oid_to_type(*type_oid)?;
+            pg_oid_to_type(*type_oid)?;
             let idx = scope.cols.get(&(*rtindex, *attnum)).copied().ok_or_else(|| {
                 format!("internal planner error: Var({rtindex}, {attnum}) not found in scope")
             })?;
@@ -183,7 +183,7 @@ fn lower_expr_inner(
             lower_bool_test(*kind, lower_expr_inner(arg, scope, case_arg, win_cols.as_deref_mut())?)
         }
         PgExpr::Case { result_type_oid, arg, when_then, def_result } => {
-            let _ = pg_oid_to_type(*result_type_oid)?;
+            pg_oid_to_type(*result_type_oid)?;
             let arg_expr = arg
                 .as_deref()
                 .map(|a| lower_expr_inner(a, scope, case_arg, win_cols.as_deref_mut()))
@@ -202,7 +202,7 @@ fn lower_expr_inner(
             Ok(Expr::Case { when_then: branches, else_expr })
         }
         PgExpr::Coalesce { result_type_oid, args } => {
-            let _ = pg_oid_to_type(*result_type_oid)?;
+            pg_oid_to_type(*result_type_oid)?;
             Ok(Expr::Coalesce(lower_vec(args, |a| {
                 lower_expr_inner(a, scope, case_arg, win_cols.as_deref_mut())
             })?))
@@ -319,7 +319,7 @@ fn lower_post_agg_inner(
             lower_bool_test(*kind, lower_post_agg_inner(arg, scope, group_by, aggs, win_cols.as_deref_mut())?)
         }
         PgExpr::Coalesce { result_type_oid, args } => {
-            let _ = pg_oid_to_type(*result_type_oid)?;
+            pg_oid_to_type(*result_type_oid)?;
             Ok(Expr::Coalesce(lower_vec(args, |a| {
                 lower_post_agg_inner(a, scope, group_by, aggs, win_cols.as_deref_mut())
             })?))
@@ -329,7 +329,7 @@ fn lower_post_agg_inner(
             lower_minmax(*is_greatest, *result_type_oid, *input_collation_is_c, lowered)
         }
         PgExpr::Case { result_type_oid, arg, when_then, def_result } => {
-            let _ = pg_oid_to_type(*result_type_oid)?;
+            pg_oid_to_type(*result_type_oid)?;
             if arg.is_some() {
                 return Err("simple CASE over aggregates is not supported; use searched CASE WHEN".to_string());
             }

@@ -8,9 +8,9 @@ use crate::kernel::pg_ast::{
 };
 
 use super::catalog_meta::pg_oid_to_type;
-use super::lower_helpers::flatten_and;
-use super::lower_topk::validate_sort_item;
-use super::validate::validate_query_flags_common;
+use super::lower_helpers::{find_ref_tle, flatten_and};
+use super::lower_topk::{unwrap_int_casts, validate_sort_item};
+use super::validate::validate_query_flags;
 
 pub(super) struct WindowedSubquerySpec<'a> {
     pub has_aggs: bool,
@@ -81,7 +81,7 @@ fn validate_row_number_func(wf: &PgWindowFuncInfo) -> Result<(), String> {
 }
 
 pub(super) fn inspect_windowed_subquery(q: &PgQuery) -> Result<WindowedSubquerySpec<'_>, String> {
-    validate_query_flags_common(q, true)?;
+    validate_query_flags(q)?;
     if q.has_distinct || q.limit_count.is_some() || q.limit_offset.is_some() || !q.sort_clause.is_empty() {
         return Err(
             "DISTINCT / ORDER BY / LIMIT / OFFSET inside a ROW_NUMBER() subquery is not supported; put them on the outer query"
@@ -140,7 +140,7 @@ pub(super) fn inspect_windowed_subquery(q: &PgQuery) -> Result<WindowedSubqueryS
         .iter()
         .find(|w| w.winref == wf.winref)
         .ok_or_else(|| format!("missing WindowClause for winref={}", wf.winref))?;
-    if wc.has_custom_frame {
+    if wc.has_custom_frame() {
         return Err("custom window frame clauses (ROWS/RANGE/GROUPS) are not supported with ROW_NUMBER()".to_string());
     }
     if wc.order_clause.is_empty() {
@@ -150,14 +150,11 @@ pub(super) fn inspect_windowed_subquery(q: &PgQuery) -> Result<WindowedSubqueryS
         validate_sort_item(item)?;
     }
     for &sgref in &wc.partition_refs {
-        let tle = target_list
-            .iter()
-            .find(|t| t.ressortgroupref == sgref)
-            .ok_or_else(|| format!("missing TargetEntry for PARTITION BY ressortgroupref={sgref}"))?;
+        let tle = find_ref_tle(target_list, sgref, "PARTITION BY")?;
         if matches!(tle.expr, PgExpr::WindowFunc(_)) {
             return Err("PARTITION BY cannot reference ROW_NUMBER()".to_string());
         }
-        let _ = pg_oid_to_type(tle.expr_type_oid)?;
+        pg_oid_to_type(tle.expr_type_oid)?;
     }
     Ok(WindowedSubquerySpec {
         has_aggs: q.has_aggs,
@@ -173,22 +170,6 @@ pub(super) fn inspect_windowed_subquery(q: &PgQuery) -> Result<WindowedSubqueryS
         partition_refs: &wc.partition_refs,
         order_clause: &wc.order_clause,
     })
-}
-
-fn unwrap_int_casts(mut expr: &PgExpr) -> &PgExpr {
-    loop {
-        match expr {
-            PgExpr::Relabel { arg, .. } => expr = arg,
-            PgExpr::Func(f)
-                if f.is_cast
-                    && f.args.len() == 1
-                    && matches!(f.result_type_oid, 20 | 21 | 23) =>
-            {
-                expr = &f.args[0];
-            }
-            _ => return expr,
-        }
-    }
 }
 
 fn is_rank_var(expr: &PgExpr, sub_rtindex: i32, rank_attnum: i16) -> bool {
@@ -312,10 +293,7 @@ fn resolve_ref_idx<'a>(
     if let Some(jpos) = extra_junk.iter().position(|t| t.ressortgroupref == sgref) {
         return Ok(non_rank_visible.len() + jpos);
     }
-    let tle = all_tles
-        .iter()
-        .find(|t| t.ressortgroupref == sgref)
-        .ok_or_else(|| format!("missing TargetEntry for {label} ressortgroupref={sgref}"))?;
+    let tle = find_ref_tle(all_tles, sgref, label)?;
     let idx = non_rank_visible.len() + extra_junk.len();
     extra_junk.push(tle);
     Ok(idx)

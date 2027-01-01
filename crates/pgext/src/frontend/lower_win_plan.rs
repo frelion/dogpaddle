@@ -2,7 +2,7 @@
 //! `ROW_NUMBER`, `RANK`, `DENSE_RANK`, and running / sliding / full-partition
 //! window aggregates under exact PG 18 `ROWS` and `RANGE` frame semantics).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use dogpaddle_core::plan::{
     AggSpec, ColumnSpec, Expr, PlanNode, SortKeySpec, WindowFrame, WindowFrameBound,
@@ -24,10 +24,12 @@ use super::lower::LowerCtx;
 use super::lower_expr::{
     lower_expr, lower_expr_with_windows, lower_post_agg_expr, lower_post_agg_with_windows,
 };
-use super::lower_helpers::build_output_col;
-use super::lower_topk::{parse_const_nonneg_usize, select_sort_entries, validate_sort_item, wrap_topk};
+use super::lower_helpers::{
+    build_output_col, collect_select_needed, find_ref_tle, lower_group_by_clause,
+};
+use super::lower_topk::{apply_distinct_and_topk, parse_const_nonneg_usize, select_sort_entries, validate_sort_item};
 use super::lower_window::contains_window_func;
-use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
+use super::scope::RowScope;
 use super::validate::validate_agg_core;
 
 fn for_each_expr_child<'a>(
@@ -276,15 +278,12 @@ struct LoweredWindowStage {
     funcs: Vec<WindowFuncSpec>,
 }
 
-fn find_ref_tle<'a>(
+fn find_non_win_ref_tle<'a>(
     target_list: &'a [PgTargetEntry],
     sgref: u32,
     label: &str,
 ) -> Result<&'a PgTargetEntry, String> {
-    let tle = target_list
-        .iter()
-        .find(|t| t.ressortgroupref == sgref)
-        .ok_or_else(|| format!("missing TargetEntry for {label} ressortgroupref={sgref}"))?;
+    let tle = find_ref_tle(target_list, sgref, label)?;
     if contains_window_func(&tle.expr) {
         return Err(format!("{label} cannot reference a window function"));
     }
@@ -307,14 +306,14 @@ fn lower_window_stage(
     }
     let mut partition_by = Vec::with_capacity(wc.partition_refs.len());
     for &sgref in &wc.partition_refs {
-        let tle = find_ref_tle(target_list, sgref, "PARTITION BY")?;
+        let tle = find_non_win_ref_tle(target_list, sgref, "PARTITION BY")?;
         pg_oid_to_type(tle.expr_type_oid)?;
         partition_by.push(lower_sub(&tle.expr)?);
     }
     let mut order_by = Vec::with_capacity(wc.order_clause.len());
     for item in &wc.order_clause {
         validate_sort_item(item)?;
-        let tle = find_ref_tle(target_list, item.ressortgroupref, "window ORDER BY")?;
+        let tle = find_non_win_ref_tle(target_list, item.ressortgroupref, "window ORDER BY")?;
         order_by.push(SortKeySpec { expr: lower_sub(&tle.expr)?, desc: item.desc, nulls_first: item.nulls_first });
     }
     let mut funcs = Vec::with_capacity(wf_indices.len());
@@ -362,12 +361,7 @@ pub(super) fn lower_windowed_select(
         return Err("SELECT must project at least one output column".to_string());
     }
 
-    let mut needed: HashMap<i32, HashSet<i16>> = HashMap::new();
-    collect_vars_from(&from_list[0], &mut needed);
-    where_qual.iter().for_each(|wq| collect_vars_expr(wq, &mut needed));
-    having_qual.iter().for_each(|hq| collect_vars_expr(hq, &mut needed));
-    target_list.iter().for_each(|tle| collect_vars_expr(&tle.expr, &mut needed));
-
+    let needed = collect_select_needed(&from_list[0], where_qual.as_ref(), having_qual.as_ref(), target_list);
     let (mut plan, scope) = ctx.lower_from_with_where(&from_list[0], where_qual.as_ref(), &needed)?;
 
     let mut output_columns = Vec::with_capacity(visible_tles.len());
@@ -382,22 +376,16 @@ pub(super) fn lower_windowed_select(
     }
 
     let is_agg = q.has_aggs || !group_clause.is_empty() || having_qual.is_some();
-    let mut group_by = Vec::new();
     let mut aggs = Vec::new();
-    let having = if is_agg {
-        for &sgref in group_clause {
-            let tle = target_list
-                .iter()
-                .find(|t| t.ressortgroupref == sgref)
-                .ok_or_else(|| format!("missing TargetEntry for GROUP BY ressortgroupref={sgref}"))?;
-            group_by.push(lower_expr(&tle.expr, &scope, None)?);
-        }
-        having_qual
+    let (group_by, having) = if is_agg {
+        let (gb, _) = lower_group_by_clause(group_clause, target_list, &scope)?;
+        let hv = having_qual
             .as_ref()
-            .map(|hq| lower_post_agg_expr(hq, &scope, &group_by, &mut aggs))
-            .transpose()?
+            .map(|hq| lower_post_agg_expr(hq, &scope, &gb, &mut aggs))
+            .transpose()?;
+        (gb, hv)
     } else {
-        None
+        (Vec::new(), None)
     };
 
     let mut occ_slots = vec![(0usize, 0usize); occs.len()];
@@ -476,19 +464,13 @@ pub(super) fn lower_windowed_select(
         return Err("internal planner error: unexpected aggregate discovered after window planning".to_string());
     }
     plan = PlanNode::Project { input: Box::new(plan), exprs: proj_exprs };
-
-    if q.has_distinct {
-        if !junk_tles.is_empty() {
-            return Err("SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported".to_string());
-        }
-        plan = PlanNode::Distinct { input: Box::new(plan) };
-    }
-    if let Some((limit, offset)) = topk_bounds {
-        let order_by = sort_refs
-            .into_iter()
-            .map(|(idx, desc, nulls_first)| SortKeySpec { expr: Expr::Column(idx), desc, nulls_first })
-            .collect();
-        plan = wrap_topk(plan, order_by, limit, offset, output_columns.len(), !junk_tles.is_empty());
-    }
+    let plan = apply_distinct_and_topk(
+        plan,
+        q.has_distinct,
+        topk_bounds,
+        sort_refs,
+        output_columns.len(),
+        !junk_tles.is_empty(),
+    )?;
     Ok((plan, output_columns))
 }

@@ -39,9 +39,6 @@ fn extract_window_clauses(
         } else {
             Some(extract_expr(wc.endOffset, rtable)?)
         };
-        let has_custom_frame = (wc.frameOptions & (pg_sys::FRAMEOPTION_NONDEFAULT as i32)) != 0
-            || start_offset.is_some()
-            || end_offset.is_some();
         out.push(PgWindowClause {
             winref: wc.winref,
             partition_refs,
@@ -49,7 +46,6 @@ fn extract_window_clauses(
             frame_options: wc.frameOptions,
             start_offset,
             end_offset,
-            has_custom_frame,
         });
     }
     Ok(out)

@@ -300,7 +300,7 @@ pub fn decode_pgoutput<'a>(bytes: &'a [u8]) -> Result<PgOutputMessage<'a>, PgOut
             let lsn = r.read_u64("message.lsn")?;
             let prefix = r.read_cstring("message.prefix")?;
             let content_len = r.read_u32("message.content_len")? as usize;
-            let _ = r.read_bytes(content_len, "message.content")?;
+            r.read_bytes(content_len, "message.content")?;
             PgOutputMessage::Message { flags, lsn, prefix }
         }
         other => return Err(PgOutputError::UnsupportedMessageTag(other)),

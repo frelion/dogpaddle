@@ -10,7 +10,7 @@ use crate::kernel::pg_ast::{
 use super::catalog_meta::pg_oid_to_type;
 use super::lower_ops::require_c_collation;
 
-pub(super) fn parse_const_nonneg_usize(mut expr: &PgExpr, label: &str) -> Result<usize, String> {
+pub(super) fn unwrap_int_casts(mut expr: &PgExpr) -> &PgExpr {
     loop {
         match expr {
             PgExpr::Relabel { arg, .. } => expr = arg,
@@ -21,9 +21,13 @@ pub(super) fn parse_const_nonneg_usize(mut expr: &PgExpr, label: &str) -> Result
             {
                 expr = &f.args[0];
             }
-            _ => break,
+            _ => return expr,
         }
     }
+}
+
+pub(super) fn parse_const_nonneg_usize(expr: &PgExpr, label: &str) -> Result<usize, String> {
+    let expr = unwrap_int_casts(expr);
     let PgExpr::Const { type_oid, text } = expr else {
         return Err(format!("dynamic {label} expression is not supported in Top-K"));
     };
@@ -128,6 +132,39 @@ pub(super) fn wrap_topk(
         input: Box::new(topk),
         exprs: (0..visible_len).map(Expr::Column).collect(),
     }
+}
+
+pub(super) fn apply_distinct_and_topk(
+    mut plan: PlanNode,
+    has_distinct: bool,
+    topk_bounds: Option<(usize, usize)>,
+    sort_refs: Vec<(usize, bool, bool)>,
+    output_len: usize,
+    has_junk: bool,
+) -> Result<PlanNode, String> {
+    if has_distinct {
+        if has_junk {
+            return Err(
+                "SELECT DISTINCT with ORDER BY expression not in SELECT list is not supported"
+                    .to_string(),
+            );
+        }
+        plan = PlanNode::Distinct {
+            input: Box::new(plan),
+        };
+    }
+    if let Some((limit, offset)) = topk_bounds {
+        let order_by = sort_refs
+            .into_iter()
+            .map(|(idx, desc, nulls_first)| SortKeySpec {
+                expr: Expr::Column(idx),
+                desc,
+                nulls_first,
+            })
+            .collect();
+        plan = wrap_topk(plan, order_by, limit, offset, output_len, has_junk);
+    }
+    Ok(plan)
 }
 
 pub(super) fn setop_order_by(

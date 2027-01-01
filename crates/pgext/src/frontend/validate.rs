@@ -11,10 +11,6 @@ use super::catalog_meta::{RelationMeta, pg_oid_to_type};
 
 /// Reject unsupported PostgreSQL query clauses fail-closed.
 pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
-    validate_query_flags_common(q, false)
-}
-
-pub(super) fn validate_query_flags_common(q: &PgQuery, _allow_window: bool) -> Result<(), String> {
     if !q.is_select {
         return Err("only SELECT queries are supported for streaming tables".to_string());
     }
@@ -100,7 +96,7 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
     if op.returns_set {
         return Err(format!("set-returning operator '{}' is not supported", op.name));
     }
-    let _ = pg_oid_to_type(op.result_type_oid)?;
+    pg_oid_to_type(op.result_type_oid)?;
 
     if matches!(op.name.as_str(), "<" | "<=" | ">" | ">=") {
         let is_text_input = matches!(op.left_input_type_oid, 25 | 1042 | 1043);
