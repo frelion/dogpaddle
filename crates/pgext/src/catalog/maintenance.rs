@@ -103,17 +103,26 @@ pub fn recompile_legacy_numeric_plans() -> Result<i64, String> {
     Ok(recompiled_cnt)
 }
 
-/// Drop inactive logical replication slots named `dogpaddle_slot_%` belonging to
-/// other databases (typically orphaned after same-cluster restore + database swap).
+/// Drop provably orphaned persistent `pgoutput` DogPaddle replication slots
+/// (`dogpaddle.cluster_slots WHERE is_orphan`), enforcing managed-database context
+/// and atomic re-verification at drop time.
 pub fn drop_orphan_slots() -> Result<Vec<String>, String> {
-    let slots: Vec<String> = Spi::connect(|client| {
+    let candidates: Vec<String> = Spi::connect(|client| {
+        let managed = crate::kernel::config::configured_database();
+        let cur_db = client
+            .select("SELECT current_database()::text", Some(1), &[])?
+            .next()
+            .and_then(|r| r.get::<String>(1).ok().flatten())
+            .unwrap_or_default();
+        if cur_db != managed {
+            return Ok(Err(format!(
+                "drop_orphan_slots() must be executed in configured dogpaddle.database '{managed}' (connected to '{cur_db}')"
+            )));
+        }
         let rows = client.select(
-            "SELECT slot_name::text
-             FROM pg_catalog.pg_replication_slots
-             WHERE slot_type = 'logical'
-               AND slot_name LIKE 'dogpaddle_slot_%'
-               AND NOT active
-               AND database IS DISTINCT FROM current_database()
+            "SELECT slot_name
+             FROM dogpaddle.cluster_slots
+             WHERE is_orphan
              ORDER BY slot_name",
             None,
             &[],
@@ -124,22 +133,26 @@ pub fn drop_orphan_slots() -> Result<Vec<String>, String> {
                 out.push(name);
             }
         }
-        Ok::<_, spi::Error>(out)
+        Ok::<_, spi::Error>(Ok(out))
     })
-    .map_err(|e| format!("failed to list orphan replication slots: {e}"))?;
+    .map_err(|e| format!("failed to list orphan replication slots: {e}"))??;
 
-    let mut dropped = Vec::with_capacity(slots.len());
-    for name in slots {
-        Spi::connect_mut(|client| {
-            client.select(
-                "SELECT pg_catalog.pg_drop_replication_slot($1)",
+    let mut dropped = Vec::with_capacity(candidates.len());
+    for name in candidates {
+        let did_drop = Spi::connect_mut(|client| {
+            let mut rows = client.select(
+                "SELECT cs.slot_name, pg_catalog.pg_drop_replication_slot(cs.slot_name)
+                 FROM dogpaddle.cluster_slots cs
+                 WHERE cs.slot_name = $1 AND cs.is_orphan",
                 Some(1),
                 &[DatumWithOid::from(name.as_str())],
             )?;
-            Ok::<_, spi::Error>(())
+            Ok::<_, spi::Error>(rows.next().is_some())
         })
         .map_err(|e| format!("failed to drop orphan replication slot '{name}': {e}"))?;
-        dropped.push(name);
+        if did_drop {
+            dropped.push(name);
+        }
     }
     Ok(dropped)
 }

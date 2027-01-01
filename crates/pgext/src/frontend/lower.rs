@@ -53,30 +53,31 @@ impl LowerCtx {
             let meta = load_relation_meta(relid)?;
             validate_source_relation(&meta)?;
 
-            let (selected, pk_col_indices) = if !meta.pk_attnums.is_empty() {
-                let mut want: Vec<i16> = meta
-                    .pk_attnums
-                    .iter()
-                    .copied()
-                    .chain(needed.iter().copied())
-                    .collect();
-                want.sort_unstable();
-                want.dedup();
-                let loaded = load_table_columns(relid, Some(&want))?;
-                let pk_indices = meta
-                    .pk_attnums
-                    .iter()
-                    .map(|pk_att| {
-                        loaded
-                            .iter()
-                            .position(|(att, _, _)| att == pk_att)
-                            .expect("PK attnum must be loaded")
-                    })
-                    .collect();
-                (loaded, Some(pk_indices))
-            } else {
-                (load_table_columns(relid, None)?, None)
-            };
+            let (selected, pk_col_indices) =
+                if !meta.pk_attnums.is_empty() && !meta.pk_is_deferrable {
+                    let mut want: Vec<i16> = meta
+                        .pk_attnums
+                        .iter()
+                        .copied()
+                        .chain(needed.iter().copied())
+                        .collect();
+                    want.sort_unstable();
+                    want.dedup();
+                    let loaded = load_table_columns(relid, Some(&want))?;
+                    let pk_indices = meta
+                        .pk_attnums
+                        .iter()
+                        .map(|pk_att| {
+                            loaded
+                                .iter()
+                                .position(|(att, _, _)| att == pk_att)
+                                .expect("PK attnum must be loaded")
+                        })
+                        .collect();
+                    (loaded, Some(pk_indices))
+                } else {
+                    (load_table_columns(relid, None)?, None)
+                };
 
             let source_id = sources.len();
             let mut attnum_map = HashMap::with_capacity(selected.len());

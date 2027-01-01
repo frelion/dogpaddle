@@ -77,6 +77,12 @@ pub(super) fn validate_source_relation(meta: &RelationMeta) -> Result<(), String
             meta.schema, meta.table
         ));
     }
+    if !meta.pk_attnums.is_empty() && meta.pk_is_deferrable && meta.relreplident != "f" {
+        return Err(format!(
+            "source table {}.{} has a DEFERRABLE PRIMARY KEY without REPLICA IDENTITY FULL (current='{}'); make the PRIMARY KEY NOT DEFERRABLE or run `ALTER TABLE {}.{} REPLICA IDENTITY FULL`",
+            meta.schema, meta.table, meta.relreplident, meta.schema, meta.table
+        ));
+    }
     if let Some(st) = &meta.streaming_view_status {
         if matches!(st.as_str(), "dropping" | "invalid") {
             return Err(format!(

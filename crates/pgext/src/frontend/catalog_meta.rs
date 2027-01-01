@@ -13,6 +13,7 @@ pub(crate) struct RelationMeta {
     pub relreplident: String,
     pub has_inh_children: bool,
     pub pk_attnums: Vec<i16>,
+    pub pk_is_deferrable: bool,
     pub streaming_view_status: Option<String>,
 }
 
@@ -58,10 +59,14 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
     .map_err(|e| format!("failed to inspect source relation oid={relid}: {e}"))?
     .ok_or_else(|| format!("source relation oid={relid} does not exist"))?;
 
-    let pk_attnums: Vec<i16> = Spi::connect(|client| {
+    let (pk_attnums, pk_is_deferrable): (Vec<i16>, bool) = Spi::connect(|client| {
         let rows = client.select(
-            "SELECT a.attnum::int2
+            "SELECT a.attnum::int2, COALESCE(con.condeferrable, false)
              FROM pg_catalog.pg_index i
+             LEFT JOIN pg_catalog.pg_constraint con
+               ON con.conrelid = i.indrelid
+              AND con.conindid = i.indexrelid
+              AND con.contype = 'p'
              JOIN pg_catalog.pg_attribute a
                ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
              WHERE i.indrelid = $1::oid AND i.indisprimary
@@ -69,11 +74,13 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
             None,
             &[DatumWithOid::from(oid)],
         )?;
-        let mut out = Vec::new();
+        let mut attnums = Vec::new();
+        let mut deferrable = false;
         for row in rows {
-            out.push(row.get::<i16>(1)?.unwrap());
+            attnums.push(row.get::<i16>(1)?.unwrap());
+            deferrable |= row.get::<bool>(2)?.unwrap_or(false);
         }
-        Ok::<_, spi::Error>(out)
+        Ok::<_, spi::Error>((attnums, deferrable))
     })
     .map_err(|e| format!("failed to inspect primary key of {schema}.{table}: {e}"))?;
 
@@ -112,6 +119,7 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
         relreplident,
         has_inh_children,
         pk_attnums,
+        pk_is_deferrable,
         streaming_view_status,
     })
 }

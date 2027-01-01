@@ -1,15 +1,88 @@
 //! Shared PostgreSQL Publication management (`PublicationAdmin` port).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dogpaddle_core::ports::PublicationAdmin;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use crate::kernel::spi_tx::run_bgw_tx_fallible;
+use crate::kernel::{quote_ident, quote_qualified};
 
 use super::repo::PgCatalogRepo;
-use crate::kernel::{quote_ident, quote_qualified};
+
+#[derive(Debug, Clone, Copy)]
+struct PubHeader {
+    all_tables: bool,
+    all_ops: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PubTableFlags {
+    no_row_filter: bool,
+    no_col_list: bool,
+}
+
+impl PubTableFlags {
+    const fn is_unfiltered(self) -> bool {
+        self.no_row_filter && self.no_col_list
+    }
+}
+
+fn query_pub_header(
+    client: &spi::SpiClient<'_>,
+    pub_name: &str,
+) -> Result<Option<PubHeader>, spi::Error> {
+    let mut rows = client.select(
+        "SELECT puballtables,
+                (pubinsert AND pubupdate AND pubdelete AND pubtruncate) AS all_ops
+         FROM pg_catalog.pg_publication
+         WHERE pubname = $1",
+        Some(1),
+        &[DatumWithOid::from(pub_name)],
+    )?;
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    Ok(Some(PubHeader {
+        all_tables: row.get::<bool>(1)?.unwrap_or(false),
+        all_ops: row.get::<bool>(2)?.unwrap_or(false),
+    }))
+}
+
+fn query_pub_table_flags(
+    client: &spi::SpiClient<'_>,
+    pub_name: &str,
+) -> Result<BTreeMap<(String, String), PubTableFlags>, spi::Error> {
+    let rows = client.select(
+        "SELECT pt.schemaname::text,
+                pt.tablename::text,
+                (pt.rowfilter IS NULL AND pr.prqual IS NULL) AS no_row_filter,
+                (pr.prattrs IS NULL) AS no_col_list
+         FROM pg_catalog.pg_publication p
+         JOIN pg_catalog.pg_publication_tables pt ON pt.pubname = p.pubname
+         JOIN pg_catalog.pg_namespace n ON n.nspname = pt.schemaname
+         JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
+         LEFT JOIN pg_catalog.pg_publication_rel pr
+           ON pr.prpubid = p.oid AND pr.prrelid = c.oid
+         WHERE p.pubname = $1",
+        None,
+        &[DatumWithOid::from(pub_name)],
+    )?;
+    let mut map = BTreeMap::new();
+    for row in rows {
+        if let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) {
+            map.insert(
+                (s, t),
+                PubTableFlags {
+                    no_row_filter: row.get::<bool>(3)?.unwrap_or(false),
+                    no_col_list: row.get::<bool>(4)?.unwrap_or(false),
+                },
+            );
+        }
+    }
+    Ok(map)
+}
 
 pub(super) fn ensure_streaming_sources_replica_identity_full(
     client: &mut spi::SpiClient<'_>,
@@ -39,7 +112,10 @@ pub(super) fn ensure_streaming_sources_replica_identity_full(
             .next()
             .is_some();
         if needs_full {
-            let sql = format!("ALTER TABLE {} REPLICA IDENTITY FULL", quote_qualified(schema, table));
+            let sql = format!(
+                "ALTER TABLE {} REPLICA IDENTITY FULL",
+                quote_qualified(schema, table)
+            );
             client.update(&sql, None, &[])?;
         }
     }
@@ -78,9 +154,32 @@ fn reset_unreferenced_streaming_replica_identity(
         }
     }
     for (s, t) in to_reset {
-        let sql = format!("ALTER TABLE {} REPLICA IDENTITY DEFAULT", quote_qualified(&s, &t));
+        let sql = format!(
+            "ALTER TABLE {} REPLICA IDENTITY DEFAULT",
+            quote_qualified(&s, &t)
+        );
         client.update(&sql, None, &[])?;
     }
+    Ok(())
+}
+
+fn create_fresh_publication(
+    client: &mut spi::SpiClient<'_>,
+    pub_q: &str,
+    desired: &BTreeSet<(String, String)>,
+) -> Result<(), spi::Error> {
+    let desired_vec: Vec<(String, String)> = desired.iter().cloned().collect();
+    ensure_streaming_sources_replica_identity_full(client, &desired_vec)?;
+    let sql = if desired.is_empty() {
+        format!("CREATE PUBLICATION {pub_q}")
+    } else {
+        let list: Vec<String> = desired
+            .iter()
+            .map(|(s, t)| quote_qualified(s, t))
+            .collect();
+        format!("CREATE PUBLICATION {pub_q} FOR TABLE {}", list.join(", "))
+    };
+    client.update(&sql, None, &[])?;
     Ok(())
 }
 
@@ -94,83 +193,85 @@ impl PublicationAdmin for PgCatalogRepo {
         let desired: BTreeSet<(String, String)> = tables.iter().cloned().collect();
 
         run_bgw_tx_fallible(|| {
-            let exists = Spi::connect(|client| {
-                let mut rows = client.select(
-                    "SELECT 1 FROM pg_publication WHERE pubname = $1",
-                    Some(1),
-                    &[DatumWithOid::from(pub_name)],
-                )?;
-                Ok::<_, spi::Error>(rows.next().is_some())
+            let (hdr_opt, current) = Spi::connect(|client| {
+                let hdr = query_pub_header(client, pub_name)?;
+                let map = if hdr.is_some() {
+                    query_pub_table_flags(client, pub_name)?
+                } else {
+                    BTreeMap::new()
+                };
+                Ok::<_, spi::Error>((hdr, map))
             })
             .map_err(|e| e.to_string())?;
 
-            if !exists {
-                let desired_vec: Vec<(String, String)> = desired.iter().cloned().collect();
-                let sql = if desired.is_empty() {
-                    format!("CREATE PUBLICATION {pub_q}")
-                } else {
-                    let list: Vec<String> = desired
-                        .iter()
-                        .map(|(s, t)| quote_qualified(s, t))
-                        .collect();
-                    format!("CREATE PUBLICATION {pub_q} FOR TABLE {}", list.join(", "))
-                };
+            let Some(hdr) = hdr_opt else {
+                return Spi::connect_mut(|client| create_fresh_publication(client, &pub_q, &desired))
+                    .map_err(|e| e.to_string());
+            };
+            if hdr.all_tables {
                 return Spi::connect_mut(|client| {
-                    ensure_streaming_sources_replica_identity_full(client, &desired_vec)?;
-                    client.update(&sql, None, &[])?;
-                    Ok::<_, spi::Error>(())
+                    client.update(&format!("DROP PUBLICATION {pub_q}"), None, &[])?;
+                    create_fresh_publication(client, &pub_q, &desired)
                 })
                 .map_err(|e| e.to_string());
             }
 
-            let current: BTreeSet<(String, String)> = Spi::connect(|client| {
-                let rows = client.select(
-                    "SELECT schemaname::text, tablename::text
-                     FROM pg_publication_tables
-                     WHERE pubname = $1",
-                    None,
-                    &[DatumWithOid::from(pub_name)],
-                )?;
-                let mut set = BTreeSet::new();
-                for row in rows {
-                    if let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) {
-                        set.insert((s, t));
-                    }
+            let mut to_drop_pairs = Vec::new();
+            let mut truly_removed = Vec::new();
+            for (pair, flags) in &current {
+                if !desired.contains(pair) {
+                    to_drop_pairs.push(pair.clone());
+                    truly_removed.push(pair.clone());
+                } else if !flags.is_unfiltered() {
+                    // Strip row filters or column lists by dropping and re-adding cleanly.
+                    to_drop_pairs.push(pair.clone());
                 }
-                Ok::<_, spi::Error>(set)
-            })
-            .map_err(|e| e.to_string())?;
-
-            let to_add_pairs: Vec<(String, String)> =
-                desired.difference(&current).cloned().collect();
-            let to_drop_pairs: Vec<(String, String)> =
-                current.difference(&desired).cloned().collect();
-            let to_add: Vec<String> = to_add_pairs
+            }
+            let to_add_pairs: Vec<(String, String)> = desired
                 .iter()
-                .map(|(s, t)| quote_qualified(s, t))
-                .collect();
-            let to_drop: Vec<String> = to_drop_pairs
-                .iter()
-                .map(|(s, t)| quote_qualified(s, t))
+                .filter(|pair| current.get(*pair).is_none_or(|f| !f.is_unfiltered()))
+                .cloned()
                 .collect();
 
-            if to_add.is_empty() && to_drop.is_empty() {
+            if hdr.all_ops && to_drop_pairs.is_empty() && to_add_pairs.is_empty() {
                 return Ok(());
             }
 
             Spi::connect_mut(|client| {
-                if !to_add.is_empty() {
-                    ensure_streaming_sources_replica_identity_full(client, &to_add_pairs)?;
-                    let sql = format!("ALTER PUBLICATION {pub_q} ADD TABLE {}", to_add.join(", "));
-                    client.update(&sql, None, &[])?;
+                if !hdr.all_ops {
+                    client.update(
+                        &format!(
+                            "ALTER PUBLICATION {pub_q} SET (publish = 'insert, update, delete, truncate')"
+                        ),
+                        None,
+                        &[],
+                    )?;
                 }
-                if !to_drop.is_empty() {
-                    let sql = format!(
-                        "ALTER PUBLICATION {pub_q} DROP TABLE {}",
-                        to_drop.join(", ")
-                    );
-                    client.update(&sql, None, &[])?;
-                    reset_unreferenced_streaming_replica_identity(client, Some(&to_drop_pairs))?;
+                if !to_drop_pairs.is_empty() {
+                    let drop_list: Vec<String> = to_drop_pairs
+                        .iter()
+                        .map(|(s, t)| quote_qualified(s, t))
+                        .collect();
+                    client.update(
+                        &format!("ALTER PUBLICATION {pub_q} DROP TABLE {}", drop_list.join(", ")),
+                        None,
+                        &[],
+                    )?;
+                    if !truly_removed.is_empty() {
+                        reset_unreferenced_streaming_replica_identity(client, Some(&truly_removed))?;
+                    }
+                }
+                if !to_add_pairs.is_empty() {
+                    ensure_streaming_sources_replica_identity_full(client, &to_add_pairs)?;
+                    let add_list: Vec<String> = to_add_pairs
+                        .iter()
+                        .map(|(s, t)| quote_qualified(s, t))
+                        .collect();
+                    client.update(
+                        &format!("ALTER PUBLICATION {pub_q} ADD TABLE {}", add_list.join(", ")),
+                        None,
+                        &[],
+                    )?;
                 }
                 Ok::<_, spi::Error>(())
             })
@@ -187,28 +288,39 @@ impl PublicationAdmin for PgCatalogRepo {
             return Ok(());
         }
         run_bgw_tx_fallible(|| {
-            let published: BTreeSet<(String, String)> = Spi::connect(|client| {
-                let rows = client.select(
-                    "SELECT schemaname::text, tablename::text
-                     FROM pg_catalog.pg_publication_tables
-                     WHERE pubname = $1",
-                    None,
-                    &[DatumWithOid::from(pub_name)],
-                )?;
-                let mut set = BTreeSet::new();
-                for row in rows {
-                    if let (Some(s), Some(t)) = (row.get::<String>(1)?, row.get::<String>(2)?) {
-                        set.insert((s, t));
-                    }
-                }
-                Ok::<_, spi::Error>(set)
+            let (hdr_opt, published) = Spi::connect(|client| {
+                let hdr = query_pub_header(client, pub_name)?;
+                let map = if hdr.is_some() {
+                    query_pub_table_flags(client, pub_name)?
+                } else {
+                    BTreeMap::new()
+                };
+                Ok::<_, spi::Error>((hdr, map))
             })
             .map_err(|e| e.to_string())?;
 
+            let Some(hdr) = hdr_opt else {
+                return Err(format!("shared publication '{pub_name}' does not exist"));
+            };
+            if !hdr.all_ops {
+                return Err(format!(
+                    "shared publication '{pub_name}' must enable insert, update, delete, and truncate"
+                ));
+            }
             for (schema, table) in tables {
-                if !published.contains(&(schema.clone(), table.clone())) {
+                let Some(flags) = published.get(&(schema.clone(), table.clone())) else {
                     return Err(format!(
                         "source table '{schema}.{table}' is not yet published in '{pub_name}'"
+                    ));
+                };
+                if !flags.no_row_filter {
+                    return Err(format!(
+                        "source table '{schema}.{table}' in '{pub_name}' has a publication row filter"
+                    ));
+                }
+                if !flags.no_col_list {
+                    return Err(format!(
+                        "source table '{schema}.{table}' in '{pub_name}' has a publication column list"
                     ));
                 }
             }

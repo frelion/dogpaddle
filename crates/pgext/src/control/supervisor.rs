@@ -379,29 +379,40 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
 }
 
 fn warn_orphan_cluster_slots(max_slot_lag_bytes: Option<i64>) {
-    let threshold = max_slot_lag_bytes.map(|b| (b / 2).max(1)).unwrap_or(512 * 1024 * 1024);
+    let threshold = max_slot_lag_bytes
+        .map(|b| (b / 2).max(1))
+        .unwrap_or(512 * 1024 * 1024);
     let Ok(orphans) = crate::kernel::spi_tx::run_bgw_tx_fallible(|| {
         Spi::connect(|client| {
+            let has_view = client
+                .select(
+                    "SELECT to_regclass('dogpaddle.cluster_slots') IS NOT NULL",
+                    Some(1),
+                    &[],
+                )?
+                .next()
+                .and_then(|r| r.get::<bool>(1).ok().flatten())
+                .unwrap_or(false);
+            if !has_view {
+                return Ok::<_, spi::Error>(Vec::new());
+            }
             let rows = client.select(
-                "SELECT slot_name::text, COALESCE(database::text, '?'),
-                        pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn)::bigint
-                 FROM pg_catalog.pg_replication_slots
-                 WHERE slot_type = 'logical'
-                   AND slot_name LIKE 'dogpaddle_slot_%'
-                   AND database IS DISTINCT FROM current_database()
-                   AND NOT active
-                   AND pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) > $1",
+                "SELECT slot_name, COALESCE(database, '<dropped>'), retained_wal_bytes, lifecycle_state
+                 FROM dogpaddle.cluster_slots
+                 WHERE is_orphan
+                   AND retained_wal_bytes > $1",
                 None,
                 &[DatumWithOid::from(threshold)],
             )?;
             let mut out = Vec::new();
             for row in rows {
-                if let (Some(slot), Some(db), Some(bytes)) = (
+                if let (Some(slot), Some(db), Some(bytes), Some(state)) = (
                     row.get::<String>(1)?,
                     row.get::<String>(2)?,
                     row.get::<i64>(3)?,
+                    row.get::<String>(4)?,
                 ) {
-                    out.push((slot, db, bytes));
+                    out.push((slot, db, bytes, state));
                 }
             }
             Ok::<_, spi::Error>(out)
@@ -410,9 +421,9 @@ fn warn_orphan_cluster_slots(max_slot_lag_bytes: Option<i64>) {
     }) else {
         return;
     };
-    for (slot, db, bytes) in orphans {
+    for (slot, db, bytes, state) in orphans {
         pgrx::warning!(
-            "dogpaddle: inactive orphan replication slot '{slot}' for database '{db}' is retaining {bytes} bytes of WAL; inspect dogpaddle.cluster_slots or call dogpaddle.drop_orphan_slots()"
+            "dogpaddle: orphan replication slot '{slot}' ({state}, database='{db}') is retaining {bytes} bytes of WAL; inspect dogpaddle.cluster_slots or call dogpaddle.drop_orphan_slots()"
         );
     }
 }

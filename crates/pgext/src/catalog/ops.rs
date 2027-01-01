@@ -321,7 +321,10 @@ fn is_single_source_compatible(
     let Some(pk_idxs) = &src.pk_col_indices else {
         return meta.relreplident == "f";
     };
-    if !matches!(meta.relreplident.as_str(), "d" | "f") || meta.pk_attnums.len() != pk_idxs.len() {
+    if meta.pk_is_deferrable
+        || !matches!(meta.relreplident.as_str(), "d" | "f")
+        || meta.pk_attnums.len() != pk_idxs.len()
+    {
         return false;
     }
     meta.pk_attnums.iter().zip(pk_idxs.iter()).all(|(&att, &idx)| {
