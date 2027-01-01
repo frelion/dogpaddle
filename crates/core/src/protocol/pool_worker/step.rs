@@ -1,6 +1,6 @@
 //! Per-view journal polling, pgoutput decoding, streaming apply, and checkpoint rotation.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::plan::SourceMutation;
 use crate::ports::{
@@ -8,7 +8,8 @@ use crate::ports::{
 };
 use crate::wire::{DecodedPlanDml, RelationCache, decode_pgoutput, decode_plan_dml};
 
-use super::super::{Lsn, LsnWatermark};
+use super::super::Lsn;
+use super::checkpoint::{persist_checkpoint_and_gc, should_checkpoint};
 use super::{MountedView, SessionConfig, SessionObserver, StepResult};
 
 const EMPTY_BATCH_FLUSH_INTERVAL: u32 = 16;
@@ -57,7 +58,7 @@ where
     sink.apply_deltas_tx(&mv.view, &[], lsn)?;
     mv.watermark.advance_applied(lsn);
     mv.skipped_empty_batches = 0;
-    mv.last_applied_flush_at = Instant::now();
+    mv.last_applied_flush_at = mv.now;
     Ok(())
 }
 
@@ -86,7 +87,7 @@ fn record_empty_batch<E: ComputeEngine, R: JournalReader, D: DeltaSink>(
     mv.pending_empty_lsn = Some(batch_end);
     mv.skipped_empty_batches += 1;
     if mv.skipped_empty_batches >= EMPTY_BATCH_FLUSH_INTERVAL
-        || mv.last_applied_flush_at.elapsed() >= EMPTY_BATCH_FLUSH_MAX_AGE
+        || mv.now.saturating_duration_since(mv.last_applied_flush_at) >= EMPTY_BATCH_FLUSH_MAX_AGE
     {
         flush_pending_empty_lsn(mv, sink)?;
     }
@@ -111,10 +112,12 @@ where
     mv.cursor_lsn = batch_end;
     mv.pending_empty_lsn = None;
     mv.skipped_empty_batches = 0;
-    mv.last_applied_flush_at = Instant::now();
+    mv.last_applied_flush_at = mv.now;
     mv.tx_since_checkpoint += live_mut_txs;
-    if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.last_checkpoint_at, cfg) {
-        persist_checkpoint_and_gc(mv, catalog, observer)?;
+    if should_checkpoint(mv.watermark, mv.tx_since_checkpoint, mv.now.saturating_duration_since(mv.last_checkpoint_at), cfg)
+        && let Some(permit) = mv.checkpoint_permit()
+    {
+        persist_checkpoint_and_gc(mv, permit, catalog, observer)?;
     }
     Ok(())
 }
@@ -246,7 +249,7 @@ fn try_coalesce_burst<E: ComputeEngine, R: JournalReader, O: SessionObserver>(
         && !txs.is_empty()
         && txs.len() < burst_cap
         && txs.last().is_some_and(|t| t.commit_lsn > mv.watermark.applied())
-        && mv.last_applied_flush_at.elapsed() <= Duration::from_millis(250);
+        && mv.now.saturating_duration_since(mv.last_applied_flush_at) <= Duration::from_millis(250);
     if !should_coalesce {
         return Ok(None);
     }
@@ -287,6 +290,7 @@ where
     D: DeltaSink,
     O: SessionObserver,
 {
+    mv.now = observer.now();
     if let Some((relations, commit_lsn, chunk)) = mv.pending_chunk.take() {
         return handle_tx_chunk(mv, relations, commit_lsn, chunk);
     }
@@ -297,11 +301,11 @@ where
         }
         JournalRead::Empty => {
             flush_pending_empty_lsn(mv, sink)?;
-            if mv.watermark.has_uncheckpointed()
-                && cfg.checkpoint_interval_sec > 0
-                && mv.last_checkpoint_at.elapsed() >= Duration::from_secs(cfg.checkpoint_interval_sec)
+            if cfg.checkpoint_interval_sec > 0
+                && mv.now.saturating_duration_since(mv.last_checkpoint_at) >= Duration::from_secs(cfg.checkpoint_interval_sec)
+                && let Some(permit) = mv.checkpoint_permit()
             {
-                persist_checkpoint_and_gc(mv, catalog, observer)?;
+                persist_checkpoint_and_gc(mv, permit, catalog, observer)?;
             }
             return Ok(StepResult::Idle);
         }
@@ -376,54 +380,4 @@ where
         finish_live_apply(mv, batch_end, live_mut_txs, catalog, observer, cfg)?;
     }
     Ok(StepResult::Progressed)
-}
-
-fn should_checkpoint(
-    watermark: LsnWatermark,
-    tx_since_checkpoint: u64,
-    last_checkpoint_at: Instant,
-    cfg: SessionConfig,
-) -> bool {
-    (cfg.checkpoint_interval_tx > 0 && tx_since_checkpoint >= cfg.checkpoint_interval_tx)
-        || (cfg.checkpoint_interval_sec > 0
-            && watermark.has_uncheckpointed()
-            && last_checkpoint_at.elapsed() >= Duration::from_secs(cfg.checkpoint_interval_sec))
-}
-
-/// Crash-atomic two-phase checkpoint rotation:
-/// 1. Write new checkpoint to disk (old checkpoint remains intact).
-/// 2. Durably commit `(checkpoint_lsn, checkpoint_uuid)` in catalog.
-/// 3. GC superseded checkpoints.
-pub(super) fn persist_checkpoint_and_gc<E, R, K, O>(
-    mv: &mut MountedView<E, R>,
-    catalog: &K,
-    observer: &O,
-) -> Result<(), String>
-where
-    E: ComputeEngine,
-    R: JournalReader,
-    K: ViewCatalog,
-    O: SessionObserver,
-{
-    let cp = mv.engine.checkpoint()?;
-    let cp_lsn = mv.watermark.applied();
-    catalog.update_checkpoint(mv.view.view_id, cp_lsn, cp.uuid)?;
-
-    mv.mounted_cp_uuid = cp.uuid;
-    mv.watermark.advance_checkpoint();
-    mv.tx_since_checkpoint = 0;
-    mv.last_checkpoint_at = Instant::now();
-
-    if let Err(err) = mv.engine.gc_checkpoints(cp.uuid) {
-        observer.warn(&format!(
-            "dogpaddle[view={}]: non-fatal checkpoint GC warning: {err}",
-            mv.view.view_name
-        ));
-    }
-
-    observer.log(&format!(
-        "dogpaddle[view={}]: checkpointed {} at checkpoint_lsn={cp_lsn}",
-        mv.view.view_name, cp.uuid
-    ));
-    Ok(())
 }

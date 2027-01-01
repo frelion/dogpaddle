@@ -44,6 +44,10 @@ pub trait SessionObserver {
         0
     }
     fn on_bootstrap_progress(&self, _view_id: i64, _phase: &str, _rows_done: u64) {}
+    /// Monotonic clock for every scheduling / checkpoint / flush timer (injectable for simulation).
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     fn process_rss_bytes(&self) -> Option<u64> {
         None
     }
@@ -88,6 +92,8 @@ pub(super) struct MountedView<E: ComputeEngine, R: JournalReader> {
     pub(super) pending_empty_lsn: Option<Lsn>,
     pub(super) skipped_empty_batches: u32,
     pub(super) last_applied_flush_at: Instant,
+    /// Logical time of the current scheduling step (from [`SessionObserver::now`]).
+    pub(super) now: Instant,
     /// Active committed multi-chunk tx currently staged into DBSP: `(commit_lsn, pushed_any)`.
     pub(super) staged_chunk_tx: Option<(Lsn, bool)>,
     /// First `TxChunk` observed during burst coalescing, deferred until the current small batch commits.
@@ -136,6 +142,7 @@ pub(super) fn next_adaptive_batch(current: usize, elapsed_us: u64, max_batch: us
     }
 }
 
+mod checkpoint;
 mod memory;
 mod step;
 use step::step_mounted_view;
@@ -161,8 +168,9 @@ where
     O: SessionObserver,
 {
     let mut mounted: BTreeMap<i64, MountedView<C::Engine, J::Reader>> = BTreeMap::new();
-    let mut last_reconcile = Instant::now() - Duration::from_secs(10);
-    let mut last_mem_check = Instant::now();
+    let start = deps.observer.now();
+    let mut last_reconcile = start.checked_sub(Duration::from_secs(10)).unwrap_or(start);
+    let mut last_mem_check = start;
     let mut last_epoch: Option<u64> = None;
     let fallback_reconcile_interval = Duration::from_secs(2);
     const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -179,16 +187,16 @@ where
 
         let current_epoch = deps.observer.catalog_epoch();
         if last_epoch != Some(current_epoch)
-            || last_reconcile.elapsed() >= fallback_reconcile_interval
+            || deps.observer.now().saturating_duration_since(last_reconcile) >= fallback_reconcile_interval
         {
             reconcile_shard(shard_id, pool_size, deps, cfg, &mut mounted);
             last_epoch = Some(current_epoch);
-            last_reconcile = Instant::now();
+            last_reconcile = deps.observer.now();
         }
 
-        if last_mem_check.elapsed() >= MEMORY_CHECK_INTERVAL {
+        if deps.observer.now().saturating_duration_since(last_mem_check) >= MEMORY_CHECK_INTERVAL {
             memory::enforce_memory_budget(deps, cfg, &mut mounted);
-            last_mem_check = Instant::now();
+            last_mem_check = deps.observer.now();
         }
 
         if dispatch_one_fair_step(deps, cfg, &mut mounted) {
@@ -247,9 +255,9 @@ where
         if !shared_shard {
             mv.adaptive_batch_txs = cfg.max_batch_txs.max(1);
         }
-        let t0 = Instant::now();
+        let t0 = deps.observer.now();
         let outcome = step_mounted_view(mv, deps.catalog, deps.sink, deps.observer, cfg);
-        let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+        let elapsed_us = deps.observer.now().saturating_duration_since(t0).as_micros().max(1) as u64;
         let unmount = match outcome {
             Ok(StepResult::Progressed) => {
                 mv.vruntime_us = mv.vruntime_us.saturating_add(elapsed_us);
@@ -437,12 +445,13 @@ where
         watermark.has_uncheckpointed()
     ));
 
-    let last_checkpoint_at = Instant::now()
+    let now = deps.observer.now();
+    let last_checkpoint_at = now
         .checked_sub(initial_checkpoint_time_offset(
             view.view_id,
             cfg.checkpoint_interval_sec,
         ))
-        .unwrap_or_else(Instant::now);
+        .unwrap_or(now);
     Ok(MountedView {
         view: view.clone(),
         engine,
@@ -455,7 +464,8 @@ where
         last_checkpoint_at,
         pending_empty_lsn: None,
         skipped_empty_batches: 0,
-        last_applied_flush_at: Instant::now(),
+        last_applied_flush_at: now,
+        now,
         staged_chunk_tx: None,
         pending_chunk: None,
         vruntime_us: base_vruntime,

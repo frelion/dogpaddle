@@ -994,6 +994,7 @@ fn make_mounted_view(
         pending_empty_lsn: None,
         skipped_empty_batches: 0,
         last_applied_flush_at: Instant::now(),
+        now: Instant::now(),
         staged_chunk_tx: None,
         pending_chunk: None,
         vruntime_us,

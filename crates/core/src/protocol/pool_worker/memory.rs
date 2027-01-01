@@ -8,7 +8,7 @@ use crate::ports::{
     ComputeEngine, ComputeEngineFactory, DeltaSink, JournalReaderFactory, ViewCatalog, ViewStatus,
 };
 
-use super::step::persist_checkpoint_and_gc;
+use super::checkpoint::persist_checkpoint_and_gc;
 use super::{MountedView, PoolWorkerDeps, SessionConfig, SessionObserver};
 
 const SOFT_RSS_PCT: u64 = 90;
@@ -40,8 +40,8 @@ pub(super) fn enforce_memory_budget<C, J, K, D, O>(
     }
 
     for mv in mounted.values_mut() {
-        if mv.watermark.has_uncheckpointed()
-            && let Err(err) = persist_checkpoint_and_gc(mv, deps.catalog, deps.observer)
+        if let Some(permit) = mv.checkpoint_permit()
+            && let Err(err) = persist_checkpoint_and_gc(mv, permit, deps.catalog, deps.observer)
         {
             deps.observer.warn(&format!(
                 "dogpaddle[view={}]: soft RSS checkpoint failed: {err}",

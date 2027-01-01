@@ -12,6 +12,7 @@
 //! ```
 
 mod journal;
+mod pool;
 mod sim_fs;
 
 pub(crate) use sim_fs::{Faults, SimCrash, SimFs};
