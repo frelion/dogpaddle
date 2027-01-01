@@ -16,60 +16,54 @@ pub fn catalog_exists() -> Result<bool, spi::Error> {
     Ok(Spi::get_one::<bool>("SELECT to_regclass('dogpaddle.views') IS NOT NULL")?.unwrap_or(false))
 }
 
-pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
-    let raw = Spi::connect(|client| {
-        let mut rows = client.select(
-            "SELECT view_id, view_name, target_schema, target_table,
-                    definition_json::text, status,
-                    applied_lsn::text, checkpoint_lsn::text, checkpoint_uuid
-             FROM dogpaddle.views
-             WHERE view_id = $1",
-            Some(1),
-            &[DatumWithOid::from(view_id)],
-        )?;
-        let Some(row) = rows.next() else {
-            return Ok(None);
-        };
-        Ok::<_, spi::Error>(Some((
-            row.get::<i64>(1)?.unwrap(),
-            row.get::<String>(2)?.unwrap(),
-            row.get::<String>(3)?.unwrap(),
-            row.get::<String>(4)?.unwrap(),
-            row.get::<String>(5)?.unwrap(),
-            row.get::<String>(6)?.unwrap(),
-            row.get::<String>(7)?,
-            row.get::<String>(8)?,
-            row.get::<String>(9)?,
-        )))
-    })
-    .map_err(|e| format!("failed to load view {view_id}: {e}"))?;
+type RawViewTuple = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
-    let Some((
-        view_id,
-        view_name,
-        target_schema,
-        target_table,
-        def_str,
-        status_str,
-        applied_lsn_str,
-        cp_lsn_str,
-        cp_uuid_str,
-    )) = raw
-    else {
-        return Ok(None);
+fn read_raw_view_tuple(
+    row: &spi::SpiHeapTupleData<'_>,
+    with_query_sql: bool,
+) -> Result<RawViewTuple, spi::Error> {
+    let query_sql = if with_query_sql {
+        row.get::<String>(5)?
+    } else {
+        None
     };
+    let o = usize::from(with_query_sql);
+    Ok((
+        row.get::<i64>(1)?.unwrap(),
+        row.get::<String>(2)?.unwrap(),
+        row.get::<String>(3)?.unwrap(),
+        row.get::<String>(4)?.unwrap(),
+        query_sql,
+        row.get::<String>(5 + o)?.unwrap(),
+        row.get::<String>(6 + o)?.unwrap(),
+        row.get::<String>(7 + o)?,
+        row.get::<String>(8 + o)?,
+        row.get::<String>(9 + o)?,
+    ))
+}
 
-    let plan = LogicalPlan::from_json(&def_str)
-        .map_err(|e| format!("invalid LogicalPlan JSON for view {view_id}: {e}"))?;
-    let status = ViewStatus::parse(&status_str)?;
-    let applied_lsn = applied_lsn_str.as_deref().map(Lsn::parse).transpose()?;
-    let checkpoint_lsn = cp_lsn_str.as_deref().map(Lsn::parse).transpose()?;
-    let checkpoint_uuid = cp_uuid_str
+fn build_view_record(raw: RawViewTuple, plan: LogicalPlan) -> Result<ViewRecord, String> {
+    let (view_id, view_name, target_schema, target_table, _, _, status_s, applied_s, cp_lsn_s, cp_u) =
+        raw;
+    let status = ViewStatus::parse(&status_s)?;
+    let applied_lsn = applied_s.as_deref().map(Lsn::parse).transpose()?;
+    let checkpoint_lsn = cp_lsn_s.as_deref().map(Lsn::parse).transpose()?;
+    let checkpoint_uuid = cp_u
         .as_deref()
         .map(|u| Uuid::parse_str(u).map_err(|e| format!("invalid checkpoint UUID '{u}': {e}")))
         .transpose()?;
-
-    Ok(Some(ViewRecord {
+    Ok(ViewRecord {
         view_id,
         view_name,
         target_schema,
@@ -79,7 +73,35 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         applied_lsn,
         checkpoint_lsn,
         checkpoint_uuid,
-    }))
+    })
+}
+
+pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
+    let raw = Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT view_id, view_name, target_schema, target_table,
+                    query_sql, definition_json::text, status,
+                    applied_lsn::text, checkpoint_lsn::text, checkpoint_uuid
+             FROM dogpaddle.views
+             WHERE view_id = $1",
+            Some(1),
+            &[DatumWithOid::from(view_id)],
+        )?;
+        rows.next().map(|row| read_raw_view_tuple(&row, true)).transpose()
+    })
+    .map_err(|e| format!("failed to load view {view_id}: {e}"))?;
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let query_sql = raw.4.as_deref().unwrap_or_default();
+    let plan = if dogpaddle_core::plan::json_has_legacy_numeric_literal(&raw.5) {
+        super::maintenance::recompile_and_persist_plan(raw.0, query_sql, false)?
+    } else {
+        LogicalPlan::from_json(&raw.5)
+            .map_err(|e| format!("invalid LogicalPlan JSON for view {}: {e}", raw.0))?
+    };
+    build_view_record(raw, plan).map(Some)
 }
 
 /// PostgreSQL SPI repository implementing `ViewCatalog` and `SupervisorCatalog`.
@@ -119,7 +141,7 @@ impl PgCatalogRepo {
         let raw = run_bgw_tx_fallible(|| {
             Spi::connect(|client| {
                 let mut rows = client.select(
-                    "SELECT confirmed_flush_lsn::text
+                    "SELECT COALESCE(confirmed_flush_lsn, restart_lsn, '0/0'::pg_lsn)::text
                      FROM pg_replication_slots
                      WHERE slot_name = $1 AND slot_type = 'logical'
                        AND database = current_database()",
@@ -162,17 +184,7 @@ impl ViewCatalog for PgCatalogRepo {
                 )?;
                 let mut out = Vec::new();
                 for row in rows {
-                    out.push((
-                        row.get::<i64>(1)?.unwrap(),
-                        row.get::<String>(2)?.unwrap(),
-                        row.get::<String>(3)?.unwrap(),
-                        row.get::<String>(4)?.unwrap(),
-                        row.get::<String>(5)?.unwrap(),
-                        row.get::<String>(6)?.unwrap(),
-                        row.get::<String>(7)?,
-                        row.get::<String>(8)?,
-                        row.get::<String>(9)?,
-                    ));
+                    out.push(read_raw_view_tuple(&row, false)?);
                 }
                 Ok::<_, spi::Error>(out)
             })
@@ -180,51 +192,21 @@ impl ViewCatalog for PgCatalogRepo {
         })?;
 
         let mut views = Vec::with_capacity(raw_rows.len());
-        for (
-            view_id,
-            view_name,
-            target_schema,
-            target_table,
-            def_str,
-            status_str,
-            applied_lsn_str,
-            cp_lsn_str,
-            cp_uuid_str,
-        ) in raw_rows
-        {
-            let plan = match LogicalPlan::from_json(&def_str) {
+        for raw in raw_rows {
+            let plan = match LogicalPlan::from_json(&raw.5) {
                 Ok(p) => p,
                 Err(e) => {
-                    let msg = format!("invalid LogicalPlan JSON for view {view_id}: {e}");
+                    let msg = format!("invalid LogicalPlan JSON for view {}: {e}", raw.0);
                     let _ = <Self as SupervisorCatalog>::set_view_status( // best-effort isolation
                         self,
-                        view_id,
+                        raw.0,
                         ViewStatus::Error,
                         Some(&msg),
                     );
                     continue;
                 }
             };
-            let status = ViewStatus::parse(&status_str)?;
-            let applied_lsn = applied_lsn_str.as_deref().map(Lsn::parse).transpose()?;
-            let checkpoint_lsn = cp_lsn_str.as_deref().map(Lsn::parse).transpose()?;
-            let checkpoint_uuid = cp_uuid_str
-                .as_deref()
-                .map(|u| {
-                    Uuid::parse_str(u).map_err(|e| format!("invalid checkpoint UUID '{u}': {e}"))
-                })
-                .transpose()?;
-            views.push(ViewRecord {
-                view_id,
-                view_name,
-                target_schema,
-                target_table,
-                plan,
-                status,
-                applied_lsn,
-                checkpoint_lsn,
-                checkpoint_uuid,
-            });
+            views.push(build_view_record(raw, plan)?);
         }
         Ok(views)
     }

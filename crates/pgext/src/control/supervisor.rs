@@ -12,6 +12,7 @@ use pgrx::bgworkers::{
     BackgroundWorker, BackgroundWorkerBuilder, BackgroundWorkerStatus, DynamicBackgroundWorker,
     SignalWakeFlags,
 };
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
 use crate::catalog::PgCatalogRepo;
@@ -300,6 +301,7 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
     let observer = PgSupervisorObserver;
     let mut backoff = ResyncBackoffState::default();
     let mut last_epoch = shmem::catalog_epoch();
+    let mut last_orphan_check = Instant::now() - Duration::from_secs(60);
 
     while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
         process_sighup_if_received();
@@ -356,6 +358,10 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
                 max_bootstrap_workers: configured_max_bootstrap_workers(),
             };
             reconcile_once(&mut deps, &mut backoff);
+            if last_orphan_check.elapsed() >= Duration::from_secs(60) {
+                last_orphan_check = Instant::now();
+                warn_orphan_cluster_slots(configured_max_slot_lag_bytes());
+            }
             if host.running_bootstrap_count() > 0
                 || (host.is_decoder_running() && shmem::journal_flushed_lsn() == 0)
             {
@@ -370,4 +376,43 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
     shmem::reset_decoder_safe_lsn();
     shmem::set_supervisor_stopped(pid);
     pgrx::log!("dogpaddle: supervisor BGW exited cleanly");
+}
+
+fn warn_orphan_cluster_slots(max_slot_lag_bytes: Option<i64>) {
+    let threshold = max_slot_lag_bytes.map(|b| (b / 2).max(1)).unwrap_or(512 * 1024 * 1024);
+    let Ok(orphans) = crate::kernel::spi_tx::run_bgw_tx_fallible(|| {
+        Spi::connect(|client| {
+            let rows = client.select(
+                "SELECT slot_name::text, COALESCE(database::text, '?'),
+                        pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn)::bigint
+                 FROM pg_catalog.pg_replication_slots
+                 WHERE slot_type = 'logical'
+                   AND slot_name LIKE 'dogpaddle_slot_%'
+                   AND database IS DISTINCT FROM current_database()
+                   AND NOT active
+                   AND pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn) > $1",
+                None,
+                &[DatumWithOid::from(threshold)],
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let (Some(slot), Some(db), Some(bytes)) = (
+                    row.get::<String>(1)?,
+                    row.get::<String>(2)?,
+                    row.get::<i64>(3)?,
+                ) {
+                    out.push((slot, db, bytes));
+                }
+            }
+            Ok::<_, spi::Error>(out)
+        })
+        .map_err(|e| e.to_string())
+    }) else {
+        return;
+    };
+    for (slot, db, bytes) in orphans {
+        pgrx::warning!(
+            "dogpaddle: inactive orphan replication slot '{slot}' for database '{db}' is retaining {bytes} bytes of WAL; inspect dogpaddle.cluster_slots or call dogpaddle.drop_orphan_slots()"
+        );
+    }
 }

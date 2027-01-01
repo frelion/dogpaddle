@@ -152,6 +152,24 @@ mod dogpaddle {
         }
     }
 
+    /// Internal upgrade helper recompiling persisted `v0.1.1` plans lacking `NUMERIC` `dscale`.
+    #[pg_extern]
+    fn _recompile_legacy_numeric_plans() -> i64 {
+        match catalog::recompile_legacy_numeric_plans() {
+            Ok(cnt) => cnt,
+            Err(err) => pgrx::error!("dogpaddle._recompile_legacy_numeric_plans failed: {err}"),
+        }
+    }
+
+    /// Drop inactive `dogpaddle_slot_%` replication slots belonging to other databases.
+    #[pg_extern]
+    fn drop_orphan_slots() -> TableIterator<'static, (name!(slot_name, String),)> {
+        match catalog::drop_orphan_slots() {
+            Ok(dropped) => TableIterator::new(dropped.into_iter().map(|s| (s,))),
+            Err(err) => pgrx::error!("dogpaddle.drop_orphan_slots failed: {err}"),
+        }
+    }
+
     struct StatusSqlSnapshot {
         db_oid: u32,
         uses_legacy_slot: bool,
