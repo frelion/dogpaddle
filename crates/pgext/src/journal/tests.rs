@@ -28,11 +28,35 @@ fn fresh_test_dir(tag: &str) -> PathBuf {
 }
 
 #[pg_test]
-fn gc_plan_retention_never_touches_trimmed_lsn() {
+fn gc_plan_retention_advances_trimmed_lsn_honestly() {
     let plan = plan_gc(vec![seg(10, 5), seg(20, 5), seg(30, 5)], Some(Lsn(25)), u64::MAX);
     assert_eq!(plan.doomed.len(), 1);
-    assert_eq!(plan.new_trimmed_lsn, None);
+    assert_eq!(plan.new_trimmed_lsn, Some(Lsn(20)));
     assert_eq!(plan.earliest_lsn, Some(Lsn(20)));
+
+    let dir = fresh_test_dir("gc-pass1-trim");
+    shmem::reset_journal_flushed_lsn();
+    for first in [10u64, 20, 30] {
+        fs::write(segment_path(&dir, Lsn(first)), vec![0u8; 8]).unwrap();
+    }
+    let report = FsJournalAdmin::new(dir.clone())
+        .gc_segments(Some(Lsn(25)), u64::MAX)
+        .unwrap();
+    assert_eq!(report.removed_segments, 1);
+    assert_eq!(read_trimmed_lsn(&dir), Lsn(20));
+
+    let mut reader = FsJournalReader::new(dir.clone());
+    assert_eq!(
+        reader.read_after(Lsn(15), 10).unwrap(),
+        JournalRead::Trimmed {
+            earliest_lsn: Lsn(20)
+        }
+    );
+    assert!(!matches!(
+        reader.read_after(Lsn(20), 0).unwrap(),
+        JournalRead::Trimmed { .. }
+    ));
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[pg_test]

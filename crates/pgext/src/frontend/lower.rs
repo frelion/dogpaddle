@@ -28,11 +28,7 @@ struct LowerCtx {
 pub(super) fn lower_root_query(q: &PgQuery) -> Result<LogicalPlan, String> {
     let mut ctx = LowerCtx::default();
     let (root, output_columns) = ctx.lower_query(q)?;
-    Ok(LogicalPlan {
-        sources: ctx.sources,
-        output_columns,
-        root,
-    })
+    Ok(LogicalPlan::new(ctx.sources, output_columns, root))
 }
 
 impl LowerCtx {

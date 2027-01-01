@@ -15,8 +15,8 @@ mod kernel;
 mod sink;
 
 pub use control::{
-    dogpaddle_bootstrap_worker_main, dogpaddle_decoder_main, dogpaddle_pool_worker_main,
-    dogpaddle_supervisor_main,
+    dogpaddle_bootstrap_worker_main, dogpaddle_decoder_main, dogpaddle_launcher_main,
+    dogpaddle_pool_worker_main, dogpaddle_supervisor_main,
 };
 
 use pgrx::prelude::*;
@@ -192,7 +192,8 @@ mod dogpaddle {
                 .select(
                     "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
                      FROM pg_replication_slots
-                     WHERE slot_name = 'dogpaddle_slot_shared'",
+                     WHERE slot_name = 'dogpaddle_slot_shared'
+                       AND database = current_database()",
                     Some(1),
                     &[],
                 )?

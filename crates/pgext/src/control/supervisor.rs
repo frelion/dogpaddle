@@ -2,7 +2,7 @@
 //! `dogpaddle_core::protocol::reconcile_once`.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dogpaddle_core::ports::{ViewScheduleEntry, WorkerHost};
 use dogpaddle_core::protocol::{
@@ -17,10 +17,10 @@ use pgrx::prelude::*;
 use crate::catalog::PgCatalogRepo;
 use crate::journal::FsJournalAdmin;
 use crate::kernel::config::{
-    configured_database, configured_max_bootstrap_workers, configured_max_journal_bytes,
-    configured_max_slot_lag_bytes, configured_worker_pool_size,
+    configured_database, configured_enabled, configured_max_bootstrap_workers,
+    configured_max_journal_bytes, configured_max_slot_lag_bytes, configured_worker_pool_size,
 };
-use crate::kernel::latch::{my_proc_pid, process_sighup_if_received};
+use crate::kernel::latch::{my_proc_pid, process_procsignal_barrier, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
 use crate::kernel::shmem;
 use crate::kernel::spi_tx::{is_in_recovery, maybe_log_standby_snapshot, query_local_conninfos};
@@ -49,6 +49,34 @@ impl PgWorkerHost {
     }
 }
 
+fn spawn_dynamic_bgw(
+    name: &str,
+    bgw_type: &str,
+    func: &str,
+    arg: Option<pg_sys::Datum>,
+) -> Option<DynamicBackgroundWorker> {
+    let mut builder = BackgroundWorkerBuilder::new(name)
+        .set_type(bgw_type)
+        .set_library("dogpaddle")
+        .set_function(func)
+        .enable_spi_access()
+        .set_restart_time(None)
+        .set_notify_pid(my_proc_pid());
+    if arg.is_some() {
+        builder = builder.set_argument(arg);
+    }
+    match builder.load_dynamic() {
+        Ok(handle) => {
+            pgrx::log!("dogpaddle: launched {name}");
+            Some(handle)
+        }
+        Err(err) => {
+            pgrx::warning!("dogpaddle: failed to launch {name}: {err:?}");
+            None
+        }
+    }
+}
+
 impl WorkerHost for PgWorkerHost {
     fn is_decoder_running(&mut self) -> bool {
         match self.decoder.as_ref() {
@@ -62,23 +90,12 @@ impl WorkerHost for PgWorkerHost {
     }
 
     fn spawn_decoder(&mut self) {
-        match BackgroundWorkerBuilder::new("dogpaddle decoder")
-            .set_type("dogpaddle decoder")
-            .set_library("dogpaddle")
-            .set_function("dogpaddle_decoder_main")
-            .enable_spi_access()
-            .set_restart_time(None)
-            .set_notify_pid(my_proc_pid())
-            .load_dynamic()
-        {
-            Ok(handle) => {
-                pgrx::log!("dogpaddle: launched shared decoder BGW");
-                self.decoder = Some(handle);
-            }
-            Err(err) => {
-                pgrx::warning!("dogpaddle: failed to launch shared decoder BGW: {err:?}");
-            }
-        }
+        self.decoder = spawn_dynamic_bgw(
+            "dogpaddle decoder",
+            "dogpaddle decoder",
+            "dogpaddle_decoder_main",
+            None,
+        );
     }
 
     fn terminate_decoder(&mut self) {
@@ -101,25 +118,13 @@ impl WorkerHost for PgWorkerHost {
 
     fn spawn_pool_worker(&mut self, shard_id: usize) {
         let name = format!("dogpaddle pool {shard_id}");
-        match BackgroundWorkerBuilder::new(&name)
-            .set_type("dogpaddle pool worker")
-            .set_library("dogpaddle")
-            .set_function("dogpaddle_pool_worker_main")
-            .enable_spi_access()
-            .set_restart_time(None)
-            .set_argument((shard_id as i64).into_datum())
-            .set_notify_pid(my_proc_pid())
-            .load_dynamic()
-        {
-            Ok(handle) => {
-                pgrx::log!("dogpaddle: launched pool worker shard={shard_id}");
-                self.pool_workers.insert(shard_id, handle);
-            }
-            Err(err) => {
-                pgrx::warning!(
-                    "dogpaddle: failed to launch pool worker shard={shard_id}: {err:?}"
-                );
-            }
+        if let Some(handle) = spawn_dynamic_bgw(
+            &name,
+            "dogpaddle pool worker",
+            "dogpaddle_pool_worker_main",
+            (shard_id as i64).into_datum(),
+        ) {
+            self.pool_workers.insert(shard_id, handle);
         }
     }
 
@@ -157,30 +162,13 @@ impl WorkerHost for PgWorkerHost {
 
     fn spawn_bootstrap(&mut self, entry: &ViewScheduleEntry) {
         let name = format!("dogpaddle bootstrap {}", entry.view_name);
-        match BackgroundWorkerBuilder::new(&name)
-            .set_type("dogpaddle bootstrap worker")
-            .set_library("dogpaddle")
-            .set_function("dogpaddle_bootstrap_worker_main")
-            .enable_spi_access()
-            .set_restart_time(None)
-            .set_argument(entry.view_id.into_datum())
-            .set_notify_pid(my_proc_pid())
-            .load_dynamic()
-        {
-            Ok(handle) => {
-                pgrx::log!(
-                    "dogpaddle: launched bootstrap worker for '{}' (id={})",
-                    entry.view_name,
-                    entry.view_id
-                );
-                self.bootstrap_workers.insert(entry.view_id, handle);
-            }
-            Err(err) => {
-                pgrx::warning!(
-                    "dogpaddle: failed to launch bootstrap worker for '{}': {err:?}",
-                    entry.view_name
-                );
-            }
+        if let Some(handle) = spawn_dynamic_bgw(
+            &name,
+            "dogpaddle bootstrap worker",
+            "dogpaddle_bootstrap_worker_main",
+            entry.view_id.into_datum(),
+        ) {
+            self.bootstrap_workers.insert(entry.view_id, handle);
         }
     }
 
@@ -203,11 +191,86 @@ impl SupervisorObserver for PgSupervisorObserver {
     }
 }
 
-/// Entry point for the static DogPaddle supervisor Background Worker.
+fn spawn_supervisor() -> Option<DynamicBackgroundWorker> {
+    spawn_dynamic_bgw(
+        "dogpaddle supervisor",
+        "dogpaddle supervisor",
+        "dogpaddle_supervisor_main",
+        None,
+    )
+}
+
+fn stop_supervisor(slot: &mut Option<(String, DynamicBackgroundWorker)>, reason: &str) {
+    let Some((db, handle)) = slot.take() else {
+        return;
+    };
+    let sup_pid = handle.pid().ok();
+    pgrx::log!("dogpaddle: launcher stopping supervisor for database '{db}' ({reason})");
+    // DB-less launcher leaves SIGUSR1 ignored (no InitProcess/MyProc), so
+    // WaitForBackgroundWorkerShutdown() can miss wakeup; poll shmem PID instead.
+    let _ = handle.terminate();
+    let Some(pid) = sup_pid else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shmem::supervisor_pid() == pid
+        && !BackgroundWorker::sigterm_received()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Entry point for the static DB-less DogPaddle launcher BGW.
+#[pg_guard]
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn dogpaddle_launcher_main(_arg: pg_sys::Datum) {
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
+    pgrx::log!("dogpaddle: launcher BGW started (pid={})", std::process::id());
+
+    let mut supervisor: Option<(String, DynamicBackgroundWorker)> = None;
+    let mut last_spawn_at: Option<Instant> = None;
+
+    while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
+        process_sighup_if_received();
+        if let Some((_, handle)) = supervisor.as_ref()
+            && !PgWorkerHost::is_handle_alive(handle)
+        {
+            supervisor = None;
+        }
+        if !configured_enabled() {
+            stop_supervisor(&mut supervisor, "maintenance mode enabled");
+            last_spawn_at = None;
+            continue;
+        }
+        let dbname = configured_database();
+        if let Some((cur_db, _)) = supervisor.as_ref()
+            && cur_db != &dbname
+        {
+            stop_supervisor(&mut supervisor, "dogpaddle.database changed");
+            last_spawn_at = None;
+        }
+        let cooldown_ok = last_spawn_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if supervisor.is_none() && cooldown_ok {
+            last_spawn_at = Some(Instant::now());
+            supervisor = spawn_supervisor().map(|h| (dbname, h));
+        }
+    }
+
+    stop_supervisor(&mut supervisor, "shutdown signal");
+    pgrx::log!("dogpaddle: launcher BGW exited cleanly");
+}
+
+/// Entry point for the dynamic per-database DogPaddle supervisor Background Worker.
 #[pg_guard]
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
+    process_sighup_if_received();
+    if !configured_enabled() {
+        pgrx::log!("dogpaddle: supervisor exiting immediately (dogpaddle.enabled = off)");
+        return;
+    }
 
     let dbname = configured_database();
     BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
@@ -240,6 +303,11 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
 
     while BackgroundWorker::wait_latch(Some(Duration::from_millis(150))) {
         process_sighup_if_received();
+        process_procsignal_barrier();
+        if !configured_enabled() || configured_database() != dbname {
+            pgrx::log!("dogpaddle: supervisor draining connections due to config reload");
+            break;
+        }
 
         if is_in_recovery() {
             host.drain_all();
@@ -291,8 +359,10 @@ pub extern "C-unwind" fn dogpaddle_supervisor_main(_arg: pg_sys::Datum) {
         }
     }
 
-    pgrx::log!("dogpaddle: supervisor BGW received shutdown signal, stopping workers");
+    pgrx::log!("dogpaddle: supervisor BGW stopping workers and releasing DB connection");
     host.drain_all();
-    shmem::set_supervisor_stopped();
+    shmem::reset_journal_flushed_lsn();
+    shmem::reset_decoder_safe_lsn();
+    shmem::set_supervisor_stopped(pid);
     pgrx::log!("dogpaddle: supervisor BGW exited cleanly");
 }

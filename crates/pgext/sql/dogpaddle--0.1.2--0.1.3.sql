@@ -1,0 +1,4 @@
+-- DogPaddle extension upgrade: 0.1.2 -> 0.1.3
+-- Runtime-only changes (pause/resume keep-listening semantics, honest journal GC trim watermark,
+-- LogicalPlan plan_version check, and SIGHUP dogpaddle.enabled/dogpaddle.database launcher).
+-- No catalog table, view, function signature, trigger, or privilege changes.

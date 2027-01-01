@@ -103,6 +103,7 @@ pub trait ViewCatalog {
 pub trait SupervisorCatalog {
     fn list_schedule_entries(&self) -> Result<Vec<ViewScheduleEntry>, String>;
     fn clear_checkpoint_for_resync(&self, view_id: i64) -> Result<(), String>;
+    fn invalidate_paused_checkpoint(&self, view_id: i64) -> Result<(), String>;
     fn set_view_status(
         &self,
         view_id: i64,

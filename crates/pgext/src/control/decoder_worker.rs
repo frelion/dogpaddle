@@ -15,7 +15,7 @@ use pgrx::prelude::*;
 use crate::catalog::PgCatalogRepo;
 use crate::journal::FsJournalWriter;
 use crate::kernel::config::configured_journal_segment_bytes;
-use crate::kernel::latch::process_sighup_if_received;
+use crate::kernel::latch::{process_procsignal_barrier, process_sighup_if_received};
 use crate::kernel::repl::LibpqWalFactory;
 use crate::kernel::shmem;
 
@@ -47,6 +47,7 @@ impl DecoderObserver for PgDecoderObserver {
 
     fn poll_signals(&self) {
         process_sighup_if_received();
+        process_procsignal_barrier();
     }
 
     fn wait_timeout_ms(&self) -> i64 {

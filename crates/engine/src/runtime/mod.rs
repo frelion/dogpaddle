@@ -224,6 +224,7 @@ mod tests {
 
     fn sample_group_plan() -> LogicalPlan {
         LogicalPlan {
+            plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
             sources: vec![SourceTableSpec {
                 source_id: 0,
                 schema: "public".into(),

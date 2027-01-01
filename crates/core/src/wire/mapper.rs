@@ -360,6 +360,7 @@ mod tests {
 
     fn sample_plan(pk: Option<Vec<usize>>) -> LogicalPlan {
         LogicalPlan {
+            plan_version: crate::plan::CURRENT_PLAN_VERSION,
             sources: vec![SourceTableSpec {
                 source_id: 0,
                 schema: "public".to_string(),

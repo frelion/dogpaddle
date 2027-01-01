@@ -11,13 +11,13 @@ pub use bootstrap_worker::dogpaddle_bootstrap_worker_main;
 pub use decoder_worker::dogpaddle_decoder_main;
 pub use pool_worker::dogpaddle_pool_worker_main;
 pub use storage::journal_dir_for;
-pub use supervisor::dogpaddle_supervisor_main;
+pub use supervisor::{dogpaddle_launcher_main, dogpaddle_supervisor_main};
 
 use dogpaddle_core::protocol::{SessionConfig, SessionObserver};
 use pgrx::bgworkers::{BackgroundWorker, SignalWakeFlags};
 
 use crate::kernel::config::{configured_database, snapshot_session_config};
-use crate::kernel::latch::process_sighup_if_received;
+use crate::kernel::latch::{process_procsignal_barrier, process_sighup_if_received};
 use crate::kernel::shmem;
 use crate::kernel::spi_tx::{LocalConnInfos, query_local_conninfos};
 
@@ -30,6 +30,7 @@ impl SessionObserver for PgSessionObserver {
 
     fn poll_signals(&self) {
         process_sighup_if_received();
+        process_procsignal_barrier();
     }
 
     fn config(&self) -> SessionConfig {

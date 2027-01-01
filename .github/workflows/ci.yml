@@ -50,5 +50,6 @@ jobs:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           cargo pgrx install --release --pg-config /usr/lib/postgresql/18/bin/pg_config
+          cp crates/pgext/sql/dogpaddle--*--*.sql /usr/share/postgresql/18/extension/
           python3 -u tests/e2e_correctness.py
           python3 -u tests/e2e_resilience.py

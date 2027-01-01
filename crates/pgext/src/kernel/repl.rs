@@ -37,7 +37,9 @@ unsafe extern "C" {
     fn PQerrorMessage(conn: *const PGconn) -> *const c_char;
     fn PQfinish(conn: *mut PGconn);
     fn PQsocket(conn: *const PGconn) -> c_int;
-    fn PQexec(conn: *mut PGconn, command: *const c_char) -> *mut PGresult;
+    fn PQsendQuery(conn: *mut PGconn, command: *const c_char) -> c_int;
+    fn PQisBusy(conn: *mut PGconn) -> c_int;
+    fn PQgetResult(conn: *mut PGconn) -> *mut PGresult;
     fn PQresultStatus(res: *const PGresult) -> c_int;
     fn PQresultErrorMessage(res: *const PGresult) -> *const c_char;
     fn PQntuples(res: *const PGresult) -> c_int;
@@ -123,13 +125,41 @@ impl PgConn {
     fn exec_raw(&self, sql: &str) -> Result<(c_int, PgRes), String> {
         let c_sql =
             CString::new(sql).map_err(|_| "SQL command contains interior NUL byte".to_string())?;
-        // SAFETY: `self.raw` and `c_sql` are valid.
-        let ptr = unsafe { PQexec(self.raw.as_ptr(), c_sql.as_ptr()) };
+        let sock = self.socket_fd();
+        // SAFETY: `self.raw` and `c_sql` are valid. Using async send + latch wait
+        // keeps the BGW responsive to `ProcSignalBarrier` (`DROP DATABASE`) and `SIGTERM`.
+        if unsafe { PQsendQuery(self.raw.as_ptr(), c_sql.as_ptr()) } == 0 {
+            return Err(format!("PQsendQuery failed: {}", self.error_message()));
+        }
+        // SAFETY: `self.raw` is valid.
+        while unsafe { PQflush(self.raw.as_ptr()) } == 1 {
+            if !wait_latch_or_socket(sock, 50) {
+                return Err("libpq query interrupted by shutdown signal".to_string());
+            }
+        }
+        // SAFETY: `self.raw` is valid.
+        while unsafe { PQisBusy(self.raw.as_ptr()) } != 0 {
+            if !wait_latch_or_socket(sock, 100) {
+                return Err("libpq query interrupted by shutdown signal".to_string());
+            }
+            // SAFETY: `self.raw` is valid.
+            if unsafe { PQconsumeInput(self.raw.as_ptr()) } == 0 {
+                return Err(format!("PQconsumeInput failed: {}", self.error_message()));
+            }
+        }
+        // SAFETY: `self.raw` is valid.
+        let ptr = unsafe { PQgetResult(self.raw.as_ptr()) };
         let raw = NonNull::new(ptr)
-            .ok_or_else(|| format!("PQexec returned NULL: {}", self.error_message()))?;
+            .ok_or_else(|| format!("PQgetResult returned NULL: {}", self.error_message()))?;
         let res = PgRes { raw };
         // SAFETY: `res.raw` is valid.
         let status = unsafe { PQresultStatus(res.raw.as_ptr()) };
+        if status != PGRES_COPY_BOTH {
+            // SAFETY: drain trailing NULL result marker so connection is ready for next command.
+            while let Some(extra) = NonNull::new(unsafe { PQgetResult(self.raw.as_ptr()) }) {
+                unsafe { PQclear(extra.as_ptr()) };
+            }
+        }
         Ok((status, res))
     }
 

@@ -1,7 +1,7 @@
 //! DogPaddle GUC definitions and static supervisor BGW registration.
 //!
-//! Public user surface is intentionally capped at **5 orthogonal budget GUCs**:
-//! - Mount: `dogpaddle.database`, `dogpaddle.storage_dir`
+//! Public user surface is intentionally capped at **6 orthogonal GUCs**:
+//! - Control & mount: `dogpaddle.enabled`, `dogpaddle.database`, `dogpaddle.storage_dir`
 //! - Budgets: `dogpaddle.worker_pool_size` (CPU), `dogpaddle.max_memory_mb` (RAM per pool worker),
 //!   `dogpaddle.max_disk_mb` (local journal cap & WAL lag circuit breaker)
 //!
@@ -18,7 +18,8 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 const MIB: u64 = 1024 * 1024;
 
-// Public user-facing budgets (visible in SHOW ALL; guarded by entropy.py public_guc_count).
+// Public user-facing GUCs (visible in SHOW ALL; guarded by entropy.py public_guc_count).
+static GUC_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 static GUC_DATABASE: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"postgres"));
 static GUC_STORAGE_DIR: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -32,14 +33,22 @@ static GUC_CHECKPOINT_INTERVAL_TX: GucSetting<i32> = GucSetting::<i32>::new(2_00
 static GUC_CHECKPOINT_INTERVAL_SEC: GucSetting<i32> = GucSetting::<i32>::new(30);
 static GUC_INTERNAL_APPLY: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// Register all DogPaddle GUCs and the static supervisor Background Worker during `_PG_init`.
+/// Register all DogPaddle GUCs and the static DB-less launcher BGW during `_PG_init`.
 pub fn register_gucs_and_supervisor() {
+    GucRegistry::define_bool_guc(
+        c"dogpaddle.enabled",
+        c"Enable DogPaddle background supervisor and worker processes.",
+        c"Set to off and reload to drain all DogPaddle database connections for maintenance.",
+        &GUC_ENABLED,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"dogpaddle.database",
         c"Database managed by DogPaddle background workers.",
         c"Database name that the DogPaddle supervisor and pool workers connect to.",
         &GUC_DATABASE,
-        GucContext::Postmaster,
+        GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
@@ -120,13 +129,19 @@ pub fn register_gucs_and_supervisor() {
         GucFlags::NO_SHOW_ALL,
     );
 
-    BackgroundWorkerBuilder::new("dogpaddle supervisor")
-        .set_type("dogpaddle supervisor")
+    // Static shmem-only launcher: never connects to any database so maintenance mode
+    // (`dogpaddle.enabled = off`) drains 100% of DogPaddle DB connections without restart.
+    BackgroundWorkerBuilder::new("dogpaddle launcher")
+        .set_type("dogpaddle launcher")
         .set_library("dogpaddle")
-        .set_function("dogpaddle_supervisor_main")
-        .enable_spi_access()
+        .set_function("dogpaddle_launcher_main")
+        .set_start_time(pgrx::bgworkers::BgWorkerStartTime::RecoveryFinished)
         .set_restart_time(Some(Duration::from_secs(2)))
         .load();
+}
+
+pub fn configured_enabled() -> bool {
+    GUC_ENABLED.get()
 }
 
 pub fn configured_database() -> String {

@@ -234,6 +234,7 @@ def test_wal_slot_lag_circuit_breaker(c: PgCluster) -> None:
     )
     assert shown == [
         "dogpaddle.database",
+        "dogpaddle.enabled",
         "dogpaddle.max_disk_mb",
         "dogpaddle.max_memory_mb",
         "dogpaddle.storage_dir",
@@ -374,56 +375,93 @@ def test_primary_standby_ha_failover(c: PgCluster, sales_id: int) -> None:
 
 
 def test_pause_resume_lifecycle(c: PgCluster) -> None:
-    print("[8/9] Pause/resume lifecycle (partial warm resume + all-paused cold resync)...")
+    print("[8/11] Pause/resume lifecycle (exclusive warm resume + all-paused pool stop + FIFO overflow)...")
     c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "128"})
-    c.catchup(["sales_summary", "cust_tier_cnt"])
-    resync_before = int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'"))
-
-    # Partial pause: cust_tier_cnt paused while sales_summary stays active.
-    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
-    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "f"
-    assert c.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'") == "paused"
-    assert c.sql("SELECT phase FROM dogpaddle.view_status WHERE view_name = 'cust_tier_cnt'") == "paused"
-    assert int(c.sql("SELECT paused_views FROM dogpaddle.status()")) == 1
-    err_p = c.sql("SELECT dogpaddle.wait_for_sync('cust_tier_cnt', 2000)", expect_error=True)
-    assert "paused" in err_p, err_p
-
-    c.sql("INSERT INTO public.customers VALUES (801, 'paused_tier', 'bio');")
-    c.sql("INSERT INTO public.orders VALUES (801, 801, 'paid', 'books', 12.500000, 'p801');")
-    c.catchup("sales_summary")
-    c.assert_equal("sales_summary", SALES_SQL, "t8-partial-pause-sales")
-    assert int(c.sql("SELECT count(*) FROM public.cust_tier_cnt WHERE tier = 'paused_tier'")) == 0
-
-    assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
-    c.catchup("cust_tier_cnt")
-    c.assert_equal("cust_tier_cnt", TIER_SQL, "t8-partial-resume-tier")
-    resync_after = int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'cust_tier_cnt'"))
-    assert resync_after == resync_before, f"expected warm resume without resync: {resync_before} -> {resync_after}"
-
-    # All-views-paused: shared slot drops cleanly; resume must cold-resync with 0 diffs.
-    assert c.sql("SELECT dogpaddle.pause_streaming_table('sales_summary')") == "t"
-    assert c.sql("SELECT dogpaddle.pause_streaming_table('cust_tier_cnt')") == "t"
-    c.wait_until(
-        lambda: int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 0,
-        timeout=15.0,
-        err_msg="shared slot was not dropped when all views paused",
+    excl_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.excl_pause_tbl GROUP BY k"
+    c.sql(
+        "CREATE TABLE public.excl_pause_tbl (id INT PRIMARY KEY, k TEXT NOT NULL, v INT NOT NULL);"
+        "INSERT INTO public.excl_pause_tbl VALUES (1, 'a', 10), (2, 'b', 20);"
     )
-    c.sql("INSERT INTO public.customers VALUES (802, 'gap_tier', 'bio2');")
-    c.sql("INSERT INTO public.orders VALUES (802, 802, 'paid', 'music', 44.000000, 'p802');")
-    c.sql("UPDATE public.orders SET amount = 19.500000 WHERE id = 801;")
-    c.sql("DELETE FROM public.orders WHERE id = 801;")
+    c.sql(f"SELECT dogpaddle.create_streaming_table('st_excl_pause', $q${excl_sql}$q$)")
+    c.wait_active("st_excl_pause")
+    c.catchup(["sales_summary", "cust_tier_cnt", "st_excl_pause"])
+    excl_resync0 = int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'st_excl_pause'"))
 
-    assert c.sql("SELECT dogpaddle.resume_streaming_table('sales_summary')") == "t"
-    assert c.sql("SELECT dogpaddle.resume_streaming_table('cust_tier_cnt')") == "t"
-    c.wait_until(
-        lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE status = 'active'")) == 2,
-        timeout=30.0,
-        err_msg="paused views did not cold-resync after resume",
-    )
-    c.catchup(["sales_summary", "cust_tier_cnt"])
-    c.assert_equal("sales_summary", SALES_SQL, "t8-all-resume-sales")
-    c.assert_equal("cust_tier_cnt", TIER_SQL, "t8-all-resume-tier")
-    print("  -> PASS (partial warm resume + all-paused slot drop & gap-free cold resync)")
+    try:
+        # 1. Partial pause on an exclusive source table keeps it published and warm-resumes with 0 diffs.
+        assert c.sql("SELECT dogpaddle.pause_streaming_table('st_excl_pause')") == "t"
+        assert c.sql("SELECT dogpaddle.pause_streaming_table('st_excl_pause')") == "f"
+        assert c.sql("SELECT phase FROM dogpaddle.view_status WHERE view_name = 'st_excl_pause'") == "paused"
+        assert int(c.sql("SELECT paused_views FROM dogpaddle.status()")) == 1
+        assert "paused" in c.sql("SELECT dogpaddle.wait_for_sync('st_excl_pause', 2000)", expect_error=True)
+        c.sql(
+            "INSERT INTO public.excl_pause_tbl VALUES (3, 'a', 5), (4, 'c', 9);"
+            "UPDATE public.excl_pause_tbl SET v = 25 WHERE id = 2;"
+            "DELETE FROM public.excl_pause_tbl WHERE id = 1;"
+        )
+        assert int(c.sql(
+            "SELECT count(*) FROM pg_publication_tables "
+            "WHERE pubname = 'dogpaddle_pub_shared' AND tablename = 'excl_pause_tbl'"
+        )) == 1
+        assert int(c.sql("SELECT count(*) FROM public.st_excl_pause WHERE k = 'c'")) == 0
+        assert c.sql("SELECT dogpaddle.resume_streaming_table('st_excl_pause')") == "t"
+        c.catchup("st_excl_pause")
+        c.assert_equal("st_excl_pause", excl_sql, "t8-excl-warm-resume")
+        assert int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'st_excl_pause'")) == excl_resync0
+
+        # 2. All views paused stops Pool Workers (frees RAM) while Decoder + shared slot stay alive.
+        for vn in ("sales_summary", "cust_tier_cnt", "st_excl_pause"):
+            assert c.sql(f"SELECT dogpaddle.pause_streaming_table('{vn}')") == "t"
+        c.wait_until(
+            lambda: int(c.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'dogpaddle pool worker'")) == 0,
+            timeout=15.0,
+            err_msg="pool workers were not stopped when all views paused",
+        )
+        assert int(c.sql("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 1
+        c.sql("INSERT INTO public.customers VALUES (802, 'gap_tier', 'bio2');")
+        c.sql("INSERT INTO public.orders VALUES (802, 802, 'paid', 'music', 44.000000, 'p802');")
+        c.sql("INSERT INTO public.excl_pause_tbl VALUES (5, 'b', 7);")
+        for vn in ("sales_summary", "cust_tier_cnt", "st_excl_pause"):
+            assert c.sql(f"SELECT dogpaddle.resume_streaming_table('{vn}')") == "t"
+        c.catchup(["sales_summary", "cust_tier_cnt", "st_excl_pause"])
+        c.assert_equal("sales_summary", SALES_SQL, "t8-all-resume-sales")
+        c.assert_equal("cust_tier_cnt", TIER_SQL, "t8-all-resume-tier")
+        c.assert_equal("st_excl_pause", excl_sql, "t8-all-resume-excl")
+        assert int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'st_excl_pause'")) == excl_resync0
+
+        # 3. Journal FIFO overflow while paused forces honest trimmed_lsn detection & cold resync.
+        # Use batched transactions (< 1 MiB each) so the shared slot keeps up while journal rolls.
+        c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "1"})
+        assert c.sql("SELECT dogpaddle.pause_streaming_table('st_excl_pause')") == "t"
+        c.sql("INSERT INTO public.excl_pause_tbl VALUES (6, 'd', 12);")
+        for b in range(14):
+            base = 1200 + b * 20
+            c.sql(
+                "INSERT INTO public.orders "
+                f"SELECT {base} + i, 1, 'pending', 'trim', 1.000000, "
+                "(SELECT string_agg(md5(g::text || ':' || i::text), '') FROM generate_series(1, 200) g) "
+                "FROM generate_series(1, 20) i;"
+            )
+            c.catchup(["sales_summary", "cust_tier_cnt"])
+            c.sql("SELECT pg_log_standby_snapshot();")
+        assert c.sql("SELECT dogpaddle.resume_streaming_table('st_excl_pause')") == "t"
+        c.wait_until(
+            lambda: int(c.sql("SELECT resync_count FROM dogpaddle.views WHERE view_name = 'st_excl_pause'")) > excl_resync0,
+            timeout=25.0,
+            err_msg="paused view did not auto cold-resync after journal FIFO overflow",
+        )
+        c.wait_active("st_excl_pause")
+        c.catchup("st_excl_pause")
+        c.assert_equal("st_excl_pause", excl_sql, "t8-fifo-overflow-excl")
+    finally:
+        c.reload_gucs({**BASE_OVERRIDES, "dogpaddle.max_disk_mb": "128"})
+        c.sql("SELECT dogpaddle.drop_streaming_table('st_excl_pause');")
+        c.wait_until(
+            lambda: int(c.sql("SELECT count(*) FROM dogpaddle.views WHERE view_name = 'st_excl_pause'")) == 0,
+            err_msg="st_excl_pause drop timed out",
+        )
+        c.sql("DROP TABLE IF EXISTS public.excl_pause_tbl;")
+    print("  -> PASS (exclusive warm resume + all-paused pool stop + FIFO overflow cold resync)")
 
 
 def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
@@ -515,6 +553,128 @@ def test_pg_dump_restore_new_oids(c: PgCluster) -> None:
     print("  -> PASS (shifted OIDs, 2-layer DAG auto-resync, paused preserved, bag DML + DDL cascade)")
 
 
+def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
+    import json
+    from pathlib import Path
+    from harness import PG_BIN, run
+
+    print("[10/11] Extension upgrade (0.1.1 -> 0.1.3) + LogicalPlan plan_version fail-closed...")
+    sharedir = Path(run([str(PG_BIN / "pg_config"), "--sharedir"]).stdout.strip()) / "extension"
+    ext_root = c.tmp / "upgrade_ext"
+    ext_dir = ext_root / "extension"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    for src in sharedir.glob("dogpaddle*"):
+        shutil.copy2(src, ext_dir / src.name)
+    shutil.copy2(Path(__file__).resolve().parent / "fixtures" / "dogpaddle--0.1.1.sql", ext_dir / "dogpaddle--0.1.1.sql")
+
+    # Hold supervisor stopped while installing 0.1.1 schema and migrating to 0.1.3.
+    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\nextension_control_path = '{ext_root}:$system'\n"
+    with PgCluster("dogpaddle-upg-", PORT + 30, conf, init_overrides=BASE_OVERRIDES) as upg:
+        upg.sql("DROP EXTENSION IF EXISTS dogpaddle; CREATE EXTENSION dogpaddle VERSION '0.1.1';")
+        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.1"
+        src_sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS total FROM public.upg_src GROUP BY grp"
+        upg.sql(
+            "CREATE TABLE public.upg_src (id INT PRIMARY KEY, grp TEXT NOT NULL, amt INT NOT NULL);"
+            "INSERT INTO public.upg_src VALUES (1, 'a', 10), (2, 'b', 20);"
+            "CREATE TABLE public.st_upg (grp TEXT NOT NULL, cnt BIGINT, total NUMERIC);"
+            "CREATE UNIQUE INDEX ON public.st_upg (grp);"
+        )
+        legacy_plan = {
+            "sources": [{"source_id": 0, "relid": 12345, "schema": "public", "table": "upg_src",
+                "columns": [{"name": "id", "pg_type": "Int4"}, {"name": "grp", "pg_type": "Text"}, {"name": "amt", "pg_type": "Int4"}],
+                "pk_col_indices": [0]}],
+            "output_columns": [{"name": "grp", "pg_type": "Text"}, {"name": "cnt", "pg_type": "Int8"}, {"name": "total", "pg_type": "Int8"}],
+            "root": {"Aggregate": {
+                "input": {"Scan": {"source_id": 0}},
+                "group_by": [{"Column": 1}],
+                "aggs": [
+                    {"func": "CountStar", "arg": None, "input_type": None, "output_type": "Int8", "distinct": False, "filter": None},
+                    {"func": "Sum", "arg": {"Column": 2}, "input_type": "Int4", "output_type": "Int8", "distinct": False, "filter": None},
+                ],
+                "output_exprs": [{"Column": 0}, {"Column": 1}, {"Column": 2}],
+                "having": None,
+            }},
+        }
+        ins_view = lambda vn, pj, st: upg.sql(
+            "INSERT INTO dogpaddle.views (view_name, target_schema, target_table, query_sql, definition_json, status, write_mode) "
+            f"VALUES ('{vn}', 'public', '{vn}', $q${src_sql}$q$, '{json.dumps(pj)}'::jsonb, '{st}', 'keyed_upsert');"
+        )
+        ins_view("st_upg", legacy_plan, "initializing")
+        upg.sql("INSERT INTO dogpaddle.view_sources (view_id, source_relid) SELECT view_id, 'public.upg_src'::regclass::oid FROM dogpaddle.views;")
+        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.3';")
+        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.3"
+        assert upg.sql("SELECT source_schema || '.' || source_table FROM dogpaddle.view_sources") == "public.upg_src"
+        upg.sql("ALTER SYSTEM SET dogpaddle.enabled = on;")
+        upg.sql("SELECT pg_reload_conf();")
+        upg.wait_active("st_upg")
+        upg.sql("INSERT INTO public.upg_src VALUES (3, 'a', 5);")
+        assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
+        upg.assert_equal("st_upg", src_sql, "t10-upg-sync")
+        assert upg.sql("SELECT dogpaddle.pause_streaming_table('st_upg')") == "t"
+        assert upg.sql("SELECT dogpaddle.resume_streaming_table('st_upg')") == "t"
+        upg.catchup("st_upg")
+
+        ins_view("st_bad_ver", {**legacy_plan, "plan_version": 99}, "initializing")
+        upg.sql("UPDATE dogpaddle.views SET status = 'active' WHERE view_name = 'st_bad_ver';")
+        upg.wait_until(
+            lambda: upg.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_bad_ver'") == "error",
+            timeout=15.0,
+            err_msg="unknown plan_version did not fail closed to error",
+        )
+        err_txt = upg.sql("SELECT last_error FROM dogpaddle.views WHERE view_name = 'st_bad_ver'")
+        assert "plan_version" in err_txt or "99" in err_txt, err_txt
+        upg.sql("INSERT INTO public.upg_src VALUES (4, 'c', 7);")
+        assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
+        upg.assert_equal("st_upg", src_sql, "t10-upg-isolated")
+    print("  -> PASS (0.1.1->0.1.3 upgrade, legacy JSON compat, plan_version=99 fail-closed)")
+
+
+def test_maintenance_mode_drain_and_db_ops() -> None:
+    from harness import psql
+
+    print("[11/11] Maintenance mode (dogpaddle.enabled=off) drains connections for DROP/RENAME/TEMPLATE...")
+    m_sql = "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM public.m_src GROUP BY k"
+    conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\ndogpaddle.enabled = off\n"
+    with PgCluster("dogpaddle-maint-", PORT + 40, conf, init_overrides=BASE_OVERRIDES) as m:
+        dbq = lambda db, sql: psql(m.sock, m.port, sql, dbname=db)
+        reload_sys = lambda **kw: ([m.sql(f"ALTER SYSTEM SET {k} = {v};") for k, v in kw.items()], m.sql("SELECT pg_reload_conf();"))
+        m.sql("CREATE DATABASE dp_maint;")
+        dbq("dp_maint", "CREATE EXTENSION dogpaddle;")
+        dbq("dp_maint", "CREATE TABLE public.m_src (id INT PRIMARY KEY, k TEXT NOT NULL, v INT NOT NULL); INSERT INTO public.m_src VALUES (1, 'a', 10);")
+        dbq("dp_maint", f"SELECT dogpaddle.create_streaming_table('st_m', $q${m_sql}$q$);")
+
+        reload_sys(**{"dogpaddle.database": "'dp_maint'", "dogpaddle.enabled": "on"})
+        m.wait_until(lambda: dbq("dp_maint", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
+        assert dbq("dp_maint", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
+
+        reload_sys(**{"dogpaddle.enabled": "off"})
+        m.wait_until(
+            lambda: int(m.sql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'dp_maint' AND backend_type LIKE 'dogpaddle%'")) == 0,
+            timeout=15.0,
+            err_msg="maintenance mode did not drain dogpaddle connections",
+        )
+        assert dbq("dp_maint", "SELECT supervisor_pid, decoder_pid, pool_workers_alive FROM dogpaddle.status()") == "0|0|0"
+        m.sql("CREATE DATABASE dp_maint_clone TEMPLATE dp_maint;")
+        m.sql("ALTER DATABASE dp_maint RENAME TO dp_maint_renamed;")
+        m.sql("DROP DATABASE dp_maint_clone;")
+
+        reload_sys(**{"dogpaddle.database": "'dp_maint_renamed'", "dogpaddle.enabled": "on"})
+        m.wait_until(lambda: dbq("dp_maint_renamed", "SELECT status FROM dogpaddle.views WHERE view_name = 'st_m'") == "active", timeout=25.0)
+        dbq("dp_maint_renamed", "INSERT INTO public.m_src VALUES (2, 'b', 5);")
+        assert dbq("dp_maint_renamed", "SELECT dogpaddle.wait_for_sync('st_m', 15000)") in ("t", "true")
+        assert int(dbq("dp_maint_renamed", "SELECT total FROM public.st_m WHERE k = 'b'")) == 5
+
+        assert dbq("dp_maint_renamed", "SELECT dogpaddle.drop_streaming_table('st_m');") == "t"
+        m.wait_until(lambda: int(dbq("dp_maint_renamed", "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dogpaddle_slot_shared'")) == 0, timeout=15.0)
+        reload_sys(**{"dogpaddle.enabled": "off"})
+        m.wait_until(
+            lambda: int(m.sql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'dp_maint_renamed'")) == 0,
+            timeout=15.0,
+        )
+        m.sql("DROP DATABASE dp_maint_renamed;")
+    print("  -> PASS (enabled=off drained 100%, TEMPLATE/RENAME/DROP succeeded, hot-reattach synced)")
+
+
 def main() -> None:
     conf = f"dogpaddle.worker_pool_size = {POOL_SIZE}\n"
     with PgCluster("dogpaddle-resilience-", PORT, conf, init_overrides=BASE_OVERRIDES) as c:
@@ -526,6 +686,8 @@ def main() -> None:
         test_wal_slot_lag_circuit_breaker(c)
         test_pause_resume_lifecycle(c)
         test_pg_dump_restore_new_oids(c)
+        test_extension_upgrade_and_plan_version(c)
+        test_maintenance_mode_drain_and_db_ops()
         test_primary_standby_ha_failover(c, sales_id)
     print("\nALL E2E RESILIENCE TESTS PASSED!")
 

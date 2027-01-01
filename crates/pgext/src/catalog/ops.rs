@@ -224,6 +224,7 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
                           WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                            AND database = current_database()
                       )
                      THEN 'active'
                      ELSE 'resyncing'
@@ -235,6 +236,7 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
                           WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                            AND database = current_database()
                       )
                      THEN checkpoint_lsn
                      ELSE NULL
@@ -246,6 +248,7 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
                       AND EXISTS (
                           SELECT 1 FROM pg_catalog.pg_replication_slots
                           WHERE slot_name = 'dogpaddle_slot_shared' AND slot_type = 'logical'
+                            AND database = current_database()
                       )
                      THEN checkpoint_uuid
                      ELSE NULL
@@ -304,7 +307,7 @@ fn is_single_source_compatible(
 fn check_source_ddl_compatible(def_json_str: &str, relid: u32) -> Result<bool, String> {
     use dogpaddle_core::plan::LogicalPlan;
 
-    let plan: LogicalPlan = serde_json::from_str(def_json_str).map_err(|e| e.to_string())?;
+    let plan = LogicalPlan::from_json(def_json_str)?;
     let meta = crate::frontend::load_relation_meta(relid)?;
     let raw_cols = crate::frontend::load_raw_table_columns(relid)?;
     let matching: Vec<_> = plan

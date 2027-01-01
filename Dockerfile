@@ -23,7 +23,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock clippy.toml ./
 COPY crates ./crates
 
-RUN cargo pgrx install --release --pg-config /usr/bin/pg_config
+RUN cargo pgrx install --release --pg-config /usr/bin/pg_config \
+ && cp crates/pgext/sql/dogpaddle--*--*.sql "$(/usr/bin/pg_config --sharedir)/extension/"
 
 FROM postgres:18-bookworm
 

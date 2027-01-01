@@ -78,8 +78,8 @@ jobs:
           CID="$(docker create "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}")"
           trap 'docker rm "${CID}" >/dev/null 2>&1 || true' EXIT
           docker cp "${CID}:/usr/lib/postgresql/18/lib/dogpaddle.so" "dist/${PKG}/lib/"
-          docker cp "${CID}:/usr/share/postgresql/18/extension/dogpaddle.control" "dist/${PKG}/share/extension/"
-          docker cp "${CID}:/usr/share/postgresql/18/extension/dogpaddle--${{ steps.meta.outputs.version }}.sql" "dist/${PKG}/share/extension/"
+          docker cp "${CID}:/usr/share/postgresql/18/extension/." "dist/${PKG}/share/extension/"
+          find "dist/${PKG}/share/extension/" -mindepth 1 ! -name 'dogpaddle.control' ! -name 'dogpaddle*.sql' -delete
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh "dist/${PKG}.tar.gz" "dist/${PKG}.tar.gz.sha256"

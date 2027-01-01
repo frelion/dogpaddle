@@ -15,6 +15,18 @@ pub fn process_sighup_if_received() {
     }
 }
 
+/// Accept any pending PostgreSQL `ProcSignalBarrier` (e.g. `DROP DATABASE` smgr release).
+///
+/// Must only be called from database-connected backends where `MyProc` is initialized.
+pub fn process_procsignal_barrier() {
+    // SAFETY: called strictly on a DB-connected BGW main thread outside critical sections.
+    unsafe {
+        if pg_sys::ProcSignalBarrierPending != 0 {
+            pg_sys::ProcessProcSignalBarrier();
+        }
+    }
+}
+
 /// Sleep on PostgreSQL's `MyLatch` OR readable data on `sock_fd`.
 /// Returns `false` if `SIGTERM` or postmaster death was received.
 pub fn wait_latch_or_socket(sock_fd: c_int, timeout_ms: i64) -> bool {
@@ -34,6 +46,7 @@ pub fn wait_latch_or_socket(sock_fd: c_int, timeout_ms: i64) -> bool {
         pg_sys::ResetLatch(pg_sys::MyLatch);
         rc
     };
+    process_procsignal_barrier();
     let postmaster_died = (rc & (pg_sys::WL_POSTMASTER_DEATH as c_int)) != 0;
     !BackgroundWorker::sigterm_received() && !postmaster_died
 }

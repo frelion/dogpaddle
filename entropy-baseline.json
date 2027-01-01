@@ -10,7 +10,7 @@
   "rust_clone_pct": 10.67,
   "py_clone_pct": 1.67,
   "pub_trait_count": 19,
-  "public_guc_count": 5,
+  "public_guc_count": 6,
   "max_nesting_depth": 5,
   "unexplained_swallow": 31
 }

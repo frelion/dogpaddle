@@ -1,0 +1,2 @@
+-- DogPaddle extension upgrade: 0.1.0 -> 0.1.1
+-- No catalog schema, function signature, trigger, or privilege changes between 0.1.0 and 0.1.1.

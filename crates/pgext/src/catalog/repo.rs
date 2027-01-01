@@ -59,7 +59,7 @@ pub fn load_view_record(view_id: i64) -> Result<Option<ViewRecord>, String> {
         return Ok(None);
     };
 
-    let plan: LogicalPlan = serde_json::from_str(&def_str)
+    let plan = LogicalPlan::from_json(&def_str)
         .map_err(|e| format!("invalid LogicalPlan JSON for view {view_id}: {e}"))?;
     let status = ViewStatus::parse(&status_str)?;
     let applied_lsn = applied_lsn_str.as_deref().map(Lsn::parse).transpose()?;
@@ -121,7 +121,8 @@ impl PgCatalogRepo {
                 let mut rows = client.select(
                     "SELECT confirmed_flush_lsn::text
                      FROM pg_replication_slots
-                     WHERE slot_name = $1 AND slot_type = 'logical'",
+                     WHERE slot_name = $1 AND slot_type = 'logical'
+                       AND database = current_database()",
                     Some(1),
                     &[DatumWithOid::from(slot_name)],
                 )?;
@@ -191,8 +192,19 @@ impl ViewCatalog for PgCatalogRepo {
             cp_uuid_str,
         ) in raw_rows
         {
-            let plan: LogicalPlan = serde_json::from_str(&def_str)
-                .map_err(|e| format!("invalid LogicalPlan JSON for view {view_id}: {e}"))?;
+            let plan = match LogicalPlan::from_json(&def_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("invalid LogicalPlan JSON for view {view_id}: {e}");
+                    let _ = <Self as SupervisorCatalog>::set_view_status( // best-effort isolation
+                        self,
+                        view_id,
+                        ViewStatus::Error,
+                        Some(&msg),
+                    );
+                    continue;
+                }
+            };
             let status = ViewStatus::parse(&status_str)?;
             let applied_lsn = applied_lsn_str.as_deref().map(Lsn::parse).transpose()?;
             let checkpoint_lsn = cp_lsn_str.as_deref().map(Lsn::parse).transpose()?;
@@ -237,7 +249,7 @@ impl ViewCatalog for PgCatalogRepo {
                          checkpoint_uuid = $2,
                          last_checkpoint_at = now(),
                          updated_at = now()
-                     WHERE view_id = $3",
+                     WHERE view_id = $3 AND status = 'active'",
                     None,
                     &[
                         DatumWithOid::from(lsn_str.as_str()),
@@ -296,7 +308,7 @@ impl SupervisorCatalog for PgCatalogRepo {
             for (view_id, view_name, status_s, target_schema, target_table, cp_lsn_s, def_s) in raw
             {
                 let checkpoint_lsn = cp_lsn_s.as_deref().map(Lsn::parse).transpose()?;
-                let source_tables = serde_json::from_str::<LogicalPlan>(&def_s)
+                let source_tables = LogicalPlan::from_json(&def_s)
                     .map(|p| {
                         p.sources
                             .into_iter()
@@ -320,6 +332,27 @@ impl SupervisorCatalog for PgCatalogRepo {
 
     fn clear_checkpoint_for_resync(&self, view_id: i64) -> Result<(), String> {
         Self::clear_cp_in_tx(view_id)
+    }
+
+    fn invalidate_paused_checkpoint(&self, view_id: i64) -> Result<(), String> {
+        let res = run_bgw_tx_fallible(|| {
+            Spi::connect_mut(|client| {
+                client.update(
+                    "UPDATE dogpaddle.views
+                     SET checkpoint_lsn = NULL, checkpoint_uuid = NULL,
+                         applied_lsn = NULL, updated_at = now()
+                     WHERE view_id = $1 AND status = 'paused'",
+                    None,
+                    &[DatumWithOid::from(view_id)],
+                )?;
+                Ok::<_, spi::Error>(())
+            })
+            .map_err(|e| e.to_string())
+        });
+        if res.is_ok() {
+            crate::kernel::shmem::bump_catalog_epoch();
+        }
+        res
     }
 
     fn set_view_status(
@@ -376,7 +409,8 @@ impl SupervisorCatalog for PgCatalogRepo {
                         pg_wal_lsn_diff(pg_current_wal_lsn(), COALESCE(restart_lsn, confirmed_flush_lsn))::bigint,
                         pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint
                      FROM pg_replication_slots
-                     WHERE slot_name = $1 AND slot_type = 'logical'",
+                     WHERE slot_name = $1 AND slot_type = 'logical'
+                       AND database = current_database()",
                     Some(1),
                     &[DatumWithOid::from(slot_name)],
                 )?;

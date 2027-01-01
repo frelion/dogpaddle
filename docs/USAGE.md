@@ -1,6 +1,6 @@
 # DogPaddle 使用与运维手册（Human & AI Reference）
 
-> 本文档是 **DogPaddle `v0.1.2`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 本文档是 **DogPaddle `v0.1.3`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
 > 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
 > 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
 
@@ -30,20 +30,20 @@
 docker run -d --name dogpaddle \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ghcr.io/frelion/dogpaddle:v0.1.2
+  ghcr.io/frelion/dogpaddle:v0.1.3
 ```
 
 镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
 
 ### 方式 B：已有 PG 18 预编译包（Linux x86_64）
 
-从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.2) 下载 `dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.3) 下载 `dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
 
 ```bash
-sha256sum -c dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz.sha256
-tar -xzf dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz
-sudo cp dogpaddle-v0.1.2-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
-sudo cp dogpaddle-v0.1.2-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+sha256sum -c dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.1.3-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.1.3-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
 ```
 
 修改 `postgresql.conf` 并**重启 PostgreSQL**：
@@ -111,8 +111,8 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 | --- | --- | --- | --- |
 | 函数 | `dogpaddle.create_streaming_table(table_name text, query_sql text) -> bigint` | 校验 SQL 并创建目标表、索引、防直写触发器与目录记录，返回 `view_id`；冷启动由后台异步执行 | 已回收（仅管理员/授权角色） |
 | 函数 | `dogpaddle.wait_for_sync(table_name text, timeout_ms int default 5000) -> boolean` | **读己之写屏障**（支持多层流表 DAG 拓扑逐跳收敛）：阻塞直到目标及其全部上游流表应用完相关 WAL。追平返回 `true`；超时返回 `false`；目标或任意上游不存在/处于 `error`/`invalid`/`dropping`/`paused` **立即抛 `ERROR`** | 可执行（`SECURITY DEFINER`） |
-| 函数 | `dogpaddle.pause_streaming_table(table_name text) -> boolean` | 暂停增量维护（不删目标表、不钉住日志 GC）；局部暂停保留 Checkpoint，全部暂停则释放共享槽 | 已回收 |
-| 函数 | `dogpaddle.resume_streaming_table(table_name text) -> boolean` | 恢复已暂停视图：共享槽连续且日志未滚掉时热续传，否则自动触发一致快照冷启动重同步 | 已回收 |
+| 函数 | `dogpaddle.pause_streaming_table(table_name text) -> boolean` | 暂停计算与写回（不删目标表、不摘除监听、不碰源表锁）；立刻释放内存状态，日志按 `max_disk_mb` 滚动保留 | 已回收 |
+| 函数 | `dogpaddle.resume_streaming_table(table_name text) -> boolean` | 恢复已暂停视图：日志未滚掉时秒级热续传，若被 FIFO 滚掉或共享槽熔断则自动冷启动重同步 | 已回收 |
 | 函数 | `dogpaddle.refresh_streaming_table(table_name text) -> boolean` | 触发全量一致快照重同步（`DELETE + INSERT`，不连带触发下游重同步），同时**重置重同步退避计数**；视图不存在或已 `invalid`/`dropping` 返回 `false` | 已回收 |
 | 函数 | `dogpaddle.drop_streaming_table(table_name text) -> boolean` | 异步删除流式表、目标表、状态目录、目录记录（若被其他流表依赖则报错拦截；最后一张视图一并清理共享槽/Publication/日志） | 已回收 |
 | 函数 | `dogpaddle.status() -> setof record` | 返回 1 行 **17 列**全局健康、内存/磁盘预算与滞后快照 | 已回收 |
@@ -204,11 +204,12 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ## 4. 配置参数与容量规划
 
-仅暴露 **5 个正交预算参数**（全部有默认值，受 `entropy.py` 门禁守护）：
+仅暴露 **6 个正交参数**（全部有默认值，受 `entropy.py` 门禁守护）：
 
 | 参数 | 默认值 | 生效方式 | 说明 |
 | --- | --- | --- | --- |
-| `dogpaddle.database` | `'postgres'` | 重启 | 挂载的目标数据库名 |
+| `dogpaddle.enabled` | `on` | `SIGHUP` | 总开关；设为 `off` 并 `pg_reload_conf()` 立刻排空全部数据库连接（用于 `DROP/RENAME/TEMPLATE` 维护） |
+| `dogpaddle.database` | `'postgres'` | `SIGHUP` | 挂载的目标数据库名（支持免重启热切换） |
 | `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录（**生产务必指到独立持久盘**） |
 | `dogpaddle.worker_pool_size` | `4` | 重启 | 常驻 Pool Worker 数（`1..64`），视图按 `view_id % K` 分配；冷启动并发自动推导为 `clamp(K/2, 1, 4)` |
 | `dogpaddle.max_memory_mb` | `512` | `SIGHUP` | **单个** Pool Worker 内存预算（MiB，`0` 不限）。总预算 = `worker_pool_size × max_memory_mb` |
@@ -257,7 +258,7 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 | --- | --- | --- |
 | `initializing` / `resyncing` / `refresh_requested` | 正在冷启动或重同步 | 看 `phase` 与 `progress_pct`；失败会自动按 `1s→2s→4s→8s→16s→30s` 指数退避重试，最多 5 次 |
 | `active` | 正常运行并实时追平 | 关注 `lag_seconds` 与 `wal_lag_bytes` |
-| `paused` | 已暂停维护（不钉住日志 GC） | 保持目标表可读；调用 `resume_streaming_table` 恢复（槽连续则热续传，否则自动冷启动） |
+| `paused` | 已暂停计算与写回（不摘除监听，本地日志按 `max_disk_mb` 滚动保留） | 保持目标表可读，Pool Worker 内存已卸载；调用 `resume_streaming_table` 恢复（未超日志上限则热续传，否则自动冷启动） |
 | `error` | **熔断停机**（保住 PG 主库） | 看 `last_error` 定位原因并修复后，执行 `SELECT dogpaddle.refresh_streaming_table('视图名');` 恢复 |
 | `invalid` | 源表发生**破坏性 DDL**（删表、改/删已引用列、`RENAME`/`SET SCHEMA`） | 流式表定义已失效，需 `drop_streaming_table` 后按新表结构重建 |
 | `dropping` | 正在异步清理资源 | 等待几百毫秒自动消失 |
@@ -269,10 +270,20 @@ ORDER BY (status IN ('error', 'invalid')) DESC, wal_lag_bytes DESC NULLS LAST;
 | `exceeded 120% of dogpaddle.max_memory_mb` | 单 Pool Worker RSS 触发防 OOM 熔断 | 调大 `dogpaddle.max_memory_mb` 或 `worker_pool_size` 后 `reload`，再 `refresh_streaming_table` |
 | `automatic resync failed after 5 consecutive attempts` | 冷启动连续失败 5 次自动止损 | 查看 PG 日志根因（磁盘满、权限、源表问题）修复后 `refresh_streaming_table` |
 | `WAL replication slot ... exceeded dogpaddle.max_disk_mb` | 共享槽 WAL 滞后超磁盘预算已删槽熔断 | 确认 Decoder 正常与磁盘空间，必要时调大 `max_disk_mb` 并 `reload`，对受影响视图执行 `refresh_streaming_table` |
+| `unsupported persisted LogicalPlan version` | 目录中的计划 JSON 版本与当前扩展不匹配 | 升级扩展到匹配版本，或删除并重建该流式表 |
 | `source table ... altered/dropped by DDL` / `missing or renamed` | 源表执行了破坏性 DDL 或重命名/跨 schema 移动（增删未引用列**不会**触发熔断） | `drop_streaming_table` 后按新 schema 重建 |
 
-### 5.4 主备切换（HA）、逻辑备份恢复与紧急回滚
+### 5.4 扩展升级、维护模式、主备切换与备份恢复
 
+- **平滑升级**：安装新版 `.so`、`.control` 及 `dogpaddle--*--*.sql` 后，重启 PG（如需加载新 `.so`），在目标库执行 `ALTER EXTENSION dogpaddle UPDATE;` 即可原地升级（无需删除已有流表）。
+- **库级维护模式（排空后台连接）**：需要 `DROP DATABASE` / `ALTER DATABASE ... RENAME` / `CREATE DATABASE ... TEMPLATE` 时，执行：
+  ```sql
+  ALTER SYSTEM SET dogpaddle.enabled = off;
+  SELECT pg_reload_conf();
+  -- 维护完成后恢复（若库已改名，同时热更新 dogpaddle.database）：
+  ALTER SYSTEM SET dogpaddle.enabled = on;
+  SELECT pg_reload_conf();
+  ```
 - **逻辑备份与恢复（`pg_dump` / `pg_restore`）**：目录与计划完全去 OID 化（按 `(schema, table)` 持久化），并通过 `pg_extension_config_dump` 导出 `dogpaddle.views`、`views_view_id_seq`、`view_sources`。在新实例（即使 OID 全部偏移）恢复时，`BEFORE INSERT` 触发器会自动清空旧集群的 `applied_lsn`/`checkpoint_lsn`/`checkpoint_uuid`：`active` 视图自动冷启动自愈，`paused` 视图保持暂停态（恢复时冷启动追平）。
 - **主备切换**：备库在恢复期间不启动任何 `dogpaddle` 后台进程；`pg_ctl promote` 升主后，Supervisor 自动重建共享槽、安全重置本地日志（先写 `trimmed_lsn` 再清旧段），并自动冷启动自愈视图。
 - **紧急回滚 / 彻底卸载**：从 `postgresql.conf` 的 `shared_preload_libraries` 移除 `dogpaddle` 并重启 PostgreSQL；如需清理残留复制槽：

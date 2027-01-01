@@ -16,12 +16,12 @@ flowchart LR
     D --> E["结果表 (原子写回)"]
 ```
 
-整个系统只有 **4 类后台角色**（常驻进程数恒定为 `K + 2`，默认 `K = 4`）：
+整个系统只有 **4 类后台角色**（加一个不连库的极薄静态 Launcher 负责按 `dogpaddle.enabled` / `dogpaddle.database` 热启停 Supervisor）：
 
 - **Decoder（恒定 1 个）**：独占全库唯一共享复制槽，把 `pgoutput` 仅解码一次并批量 `fsync` 到本地分段日志，随即向 PG 确认位点释放 `pg_wal`。
 - **Pool Worker（恒定 K 个）**：按 `view_id % K` 分片托管全部 `active` 视图；每个视图在进程内保有独立 DBSP 引擎、日志游标、Checkpoint 目录与 SPI 事务，单视图故障只卸载自己。
 - **Bootstrap Worker（按需 0..M 个短进程）**：专职冷启动/重同步，扫完快照、写好初始 Checkpoint 并置 `active` 后立即退出，不堵稳态增量。
-- **Supervisor（恒定 1 个）**：同步共享 Publication、看护上述进程、执行本地日志滚动 GC 与共享槽滞后兜底熔断。
+- **Supervisor（动态 1 个，`dogpaddle.enabled=on` 时运行）**：同步共享 Publication、看护上述进程、执行本地日志滚动 GC 与共享槽滞后兜底熔断；关闭 `dogpaddle.enabled` 或切换 `dogpaddle.database` 时排空全部连接。
 
 ---
 
@@ -69,20 +69,20 @@ flowchart LR
 - **PG ↔ 本地日志**：Decoder 只有在事务帧带查表加速 CRC32 完整写入并 `fsync` 后才 ACK PG，确保 `slot.confirmed_flush_lsn <= journal.flushed_lsn`。超大事务按 4 MiB / 16,384 条消息分块流式写入未提交 `DPJC` 帧，提交时才写 `DPJF` 帧并 `fsync`；Pool Worker 通过帧头预读确认已提交后逐块流式 `TxChunk` 喂入 DBSP（`push_mutations` + 尾帧 `commit_step`），不在内存拼装整笔大事务。重启尾恢复或断线会截断孤立 `DPJC` 尾帧并由 PG 重放去重。
 - **共享内存 `SetLatch` 主动唤醒**：Pool Worker PID 注册在 `PgAtomic` 数组中，Decoder 刷盘或目录 `CATALOG_EPOCH` 变更时直接 `SetLatch` 秒级唤醒，空闲保持 `200ms` 低开销等待。
 - **本地日志两轮 GC（Supervisor 每 ~150ms 触发，永不删活跃尾段）**：
-  - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active 视图 checkpoint_lsn)` 的已完成旧段。
-  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_disk_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
+  - **Pass 1（正常回收）**：若无视图正在冷启动/重同步，删除 `segs[1].first_lsn <= min(active/paused 视图 checkpoint_lsn)` 的已完成旧段，**并同步更新 `trimmed_lsn`**（无论 Pass 1 还是 Pass 2 删段，水位线绝不说谎）。
+  - **Pass 2（超容量 FIFO 滚动）**：总大小仍超 `dogpaddle.max_disk_mb` 时，按规划**先**原子持久化 `trimmed_lsn`（并 `fsync` 父目录）**再**删除最老段，确保崩溃窗口不会出现静默缺口；慢视图或暂停后恢复的视图读到 `Trimmed` 时自动冷启动自愈（**零中心化驱逐逻辑**）。
 - **空批次 `applied_lsn` 写节流**：Pool Worker 处理无关表提交时合并空 `applied_lsn` 目录更新（累计 16 批、满 500ms 或追平 `Empty` 时立即落盘），避免写放大且不增加屏障等待延迟。
 - **单视图两阶段 Checkpoint 与错峰调度**：写新 CP 到盘 → PG 目录提交 `(checkpoint_lsn, checkpoint_uuid)` → GC 旧 CP；即使目录提交失败，旧 CP 仍完好无损。各视图挂载时按 `view_id` 确定性相位偏移（`tx` 与时间双维度）错开初始 Checkpoint 时机，避免多视图同毫秒齐刷刷写盘。
 - **Pool Worker 公平调度与自适应微批**：同分片多视图按 `vruntime_us` 最小优先调度（空闲视图对齐 `min_vruntime`），单步耗时超 `50ms` 自动减半 `read_after` 批上限（最低 `1 tx`），低于 `15ms` 倍增恢复，防止重视图饿死同组轻量视图。
 - **Pool Worker 内存主动回收与 OOM 前自保**：每 2s 采样 `/proc/self/statm` 对比 `dogpaddle.max_memory_mb`；达 **90%** 软红线主动触发脏视图 Checkpoint 并调用 `malloc_trim(0)` 归还堆页；回收后仍达 **120%** 硬红线时定向熔断当前分片最重视图（置 `status='error'` 并卸载释放 DBSP 状态），保住 PG 主进程与其他视图。
 - **Supervisor 重同步指数退避止损**：对持续失败的 `initializing` / `resyncing` 视图按 `1s → 2s → 4s → 8s → 16s → 30s` 指数退避；连续失败 **5 次** 自动置 `status='error'` 防止死循环扫表雪崩，恢复 `active` 或手动 `refresh_streaming_table()` 立即清零重置。
-- **运行态观测与同步屏障（零新表、零新公开 GUC、零额外写事务）**：
+- **运行态观测与同步屏障（零新表、零额外写事务）**：
   - `dogpaddle.status()` 输出全局 17 列快照（Supervisor/Decoder PID、存活 Pool Worker 数、进程 RSS 总量 vs 内存预算、本地日志字节 vs 磁盘预算、`catalog_epoch`、`journal_flushed_lsn`、含 `paused_views` 在内的各状态视图数与共享槽滞后）；
   - `dogpaddle.view_status` 输出单视图仪表盘字段：状态与冷启动进度（基于共享内存无锁 8 槽 `dogpaddle._bootstrap_progress()` + O(1) `pg_class.reltuples` 估算，未提交初始化事务期间亦实时可见）、血缘（`query_sql` / `source_tables`）、随同现有 `applied_lsn` 事务搭车落盘的吞吐与延迟（`tx_applied_total`、`deltas_applied_total`、`last_apply_ms`、`lag_seconds`）、稳定性与内核属性（`resync_count`、`checkpoint_age_sec`、`uncheckpointed_bytes`、`worker_shard`、`write_mode`）；
   - `dogpaddle.wait_for_sync(table_name, timeout_ms)` 提供读己之写屏障：按 `applied_lsn >= target_lsn` 或（先读 `DECODER_SAFE_LSN` 后读 `JOURNAL_FLUSHED_LSN` 且已追平）判定同步完成；遇 `error`/`invalid`/`dropping`/`paused` 立即报错；未追平时发射轻量非事务唤醒消息并以 `GetLatestSnapshot()` 每 5ms 轮询（响应取消中断）。
-- **无 OID 可移植目录与 `pg_dump`/`pg_restore` 自愈**：`dogpaddle.view_sources` 与 `LogicalPlan` 仅持久化 `(schema, table)` 逻辑表名，`pgoutput` 运行时通过 `RelationCache` 按表名动态绑定 OID；`dogpaddle.views` / `views_view_id_seq` / `view_sources` 通过 `pg_extension_config_dump` 纳入逻辑备份，并由 `BEFORE INSERT` 触发器在恢复时自动清空跨集群旧 LSN/CP（`active` 自动转为 `resyncing`，`paused` 保留暂停态），杜绝新实例 OID 偏移或旧未来 LSN 误判。
+- **无 OID 可移植目录、`plan_version` 与扩展平滑升级**：`dogpaddle.view_sources` 与 `LogicalPlan` 仅持久化 `(schema, table)` 逻辑表名，`pgoutput` 运行时通过 `RelationCache` 按表名动态绑定 OID；`LogicalPlan` 携带 `plan_version`（缺失字段的旧记录兼容为 `1`，未知版本按单视图 fail-closed 置 `error`）；扩展提供 `dogpaddle--*--*.sql` 迁移脚本支持 `ALTER EXTENSION dogpaddle UPDATE` 原地升级；`dogpaddle.views` / `views_view_id_seq` / `view_sources` 通过 `pg_extension_config_dump` 纳入逻辑备份，并由 `BEFORE INSERT` 触发器在恢复时自动清空跨集群旧 LSN/CP（`active` 自动转为 `resyncing`，`paused` 保留暂停态）。
 - **多层流表级联（WAL-Cascading DAG）**：直接复用 `dogpaddle.view_sources` 表达 `Streaming Table -> Streaming Table` 依赖（零新表、零 `core`/`engine` 改动、完全保留单视图故障隔离与多核并行）。被下游引用时按需自动开启 `REPLICA IDENTITY FULL`，最后一个下游删除后自动恢复 `DEFAULT`；上游刷新采用 `DELETE + INSERT`（非 `TRUNCATE`），不会引发下游级联重同步风暴；`dogpaddle.wait_for_sync()` 按祖先拓扑分层逐跳等待收敛（任意上游 `paused`/`error`/`invalid` 立即报错）；`DROP` 默认拦截被依赖上游，破坏性 DDL 与运行时 `invalid` 自动沿 DAG 递归级联。
-- **提交后唤醒与暂停/恢复线性一致性**：5 个用户态 DDL 函数通过 `RegisterXactCallback` 将 `CATALOG_EPOCH` 递增与 `SetLatch` 延迟至 `XACT_EVENT_COMMIT` 后执行；增量写回 SQL 附带 `AND status = 'active'` 原子回滚守卫且后台状态更新不覆盖 `paused`/`invalid`/`dropping`。局部暂停保留 Checkpoint 并取消对滚动 GC 的钉住；全部视图暂停时 Supervisor 删除空闲共享槽、清空本地日志并清理暂停视图 Checkpoint 目录，确保恢复时零静默 WAL 缺口。
+- **提交后唤醒与暂停/恢复正交语义**：5 个用户态 DDL 函数通过 `RegisterXactCallback` 将 `CATALOG_EPOCH` 递增与 `SetLatch` 延迟至 `XACT_EVENT_COMMIT` 后执行；增量写回与 `update_checkpoint` SQL 附带 `AND status = 'active'` 原子回滚守卫。单表 `pause` 不摘除共享 Publication 监听（不碰源表 DDL 锁），立即卸载内存状态并让本地日志按 `max_disk_mb` 滚动保留：未超限则秒级热恢复，超限或共享槽熔断则由 `trimmed_lsn`/清旧 Checkpoint 自动触发冷启动自愈；全部视图暂停时立即停止 Pool Worker 释放计算内存，同时保持 Decoder 滚动抄写。
 - **主备切换（HA Failover）自愈**：Supervisor 在 `RecoveryInProgress()` 期间保持静默不拉起子 Worker；备库 `promote` 后自动重拉共享槽，并在新建共享槽时调用 `JournalWriter::reset_to_origin(consistent_point)`（先原子持久化 `trimmed_lsn` 再清理旧段），确保即使从旧备库/快照克隆也不产生静默缺口，落后视图自动冷启动自愈。
 
 ---

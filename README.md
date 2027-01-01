@@ -16,10 +16,10 @@
 
 ```bash
 # 方式 A：直接使用预构建 Docker 镜像（已预配 shared_preload_libraries 与 wal_level=logical）
-docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.2
+docker run -d --name dogpaddle -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/frelion/dogpaddle:v0.1.3
 ```
 
-> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.2) 下载 `dogpaddle-v0.1.2-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
+> **已有 PG 18（Linux x86_64）**：从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.3) 下载 `dogpaddle-v0.1.3-pg18-linux-x86_64.tar.gz`，解压后把 `lib/*` 和 `share/extension/dogpaddle*` 拷入 `pg_config --pkglibdir` 与 `pg_config --sharedir`/extension/，在 `postgresql.conf` 加入 `shared_preload_libraries = 'dogpaddle'` 和 `wal_level = logical` 并重启（详见 [`docs/USAGE.md`](docs/USAGE.md#1-30-秒跑起来)）。
 
 ### 2. 启用并创建流式表
 
@@ -80,11 +80,12 @@ SELECT dogpaddle.drop_streaming_table('public.sales_summary');    -- 异步删�
 
 ## 配置参数（`postgresql.conf`）
 
-仅暴露 **5 个正交预算参数**（全部有安全默认值，受 `entropy.py` `public_guc_count` 门禁守护）：
+仅暴露 **6 个正交参数**（全部有安全默认值，受 `entropy.py` `public_guc_count` 门禁守护）：
 
 | 参数 | 默认值 | 生效方式 | 说明 |
 | --- | --- | --- | --- |
-| `dogpaddle.database` | `'postgres'` | 重启 | 挂载的目标数据库名 |
+| `dogpaddle.enabled` | `on` | `SIGHUP` | 总开关；设为 `off` 并 reload 排空全部数据库连接以执行 `DROP/RENAME/TEMPLATE` 维护 |
+| `dogpaddle.database` | `'postgres'` | `SIGHUP` | 挂载的目标数据库名（支持免重启热切换） |
 | `dogpaddle.storage_dir` | `<PGDATA>/dogpaddle_state` | 重启 | DBSP 溢写、Checkpoint 与本地日志根目录（生产放独立持久盘） |
 | `dogpaddle.worker_pool_size` | `4` | 重启 | 常驻计算进程数（`1..64`），`bootstrap` 并发自动推导为 `clamp(K/2, 1, 4)` |
 | `dogpaddle.max_memory_mb` | `512` | `SIGHUP` | **每个** Pool Worker 内存预算（MiB，`0` 不限）；90% 软回收，120% 单视图防 OOM 熔断 |

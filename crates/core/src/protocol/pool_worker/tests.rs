@@ -32,6 +32,7 @@ fn sample_view(
         target_schema: "public".to_string(),
         target_table: format!("v_{view_id}"),
         plan: LogicalPlan {
+            plan_version: crate::plan::CURRENT_PLAN_VERSION,
             sources: vec![SourceTableSpec {
                 source_id: 0,
                 schema: "public".to_string(),

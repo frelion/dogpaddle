@@ -33,6 +33,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
     // WHERE o.status = 'paid'
     // GROUP BY c.id, c.name
     let plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![
             SourceTableSpec {
                 source_id: 0,
@@ -257,6 +258,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
 #[test]
 fn dynamic_left_join_with_null_keys_and_retractions() {
     let plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![
             SourceTableSpec {
                 source_id: 0,
@@ -412,6 +414,7 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
 #[test]
 fn dynamic_global_aggregate_and_bag_union_distinct() {
     let plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![SourceTableSpec {
             source_id: 0,
             schema: "public".into(),
@@ -537,6 +540,7 @@ fn having_grouped_and_global_aggregates() {
 
     // Grouped: SELECT g, COUNT(*) FROM sales GROUP BY g HAVING COUNT(*) >= 2
     let grouped_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![source.clone()],
         output_columns: vec![
             ColumnSpec { name: "g".into(), pg_type: PgType::Text },
@@ -594,6 +598,7 @@ fn having_grouped_and_global_aggregates() {
 
     // Global: SELECT COUNT(*) FROM sales HAVING COUNT(*) > 0
     let global_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![source],
         output_columns: vec![ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 }],
         root: PlanNode::Aggregate {
@@ -670,6 +675,7 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
     ];
     let run_case = |kind: JoinKind| {
         let plan = LogicalPlan {
+            plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
             sources: sources.clone(),
             output_columns: out_cols.clone(),
             root: PlanNode::Join {
@@ -748,6 +754,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
 
     // 1. UPDATE 1.0 -> 1.00 must NOT cancel in OrdZSet; v / 3 updates with dscale.
     let div_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src_spec(
             0,
             "t_num",
@@ -811,6 +818,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     // 2. GROUP BY coalesces 1.0 & 1.00, keeps max_dscale, retracts dscale cleanly,
     //    and deduplicates COUNT/SUM/AVG(DISTINCT).
     let agg_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src_spec(
             0,
             "t_grp",
@@ -908,6 +916,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
 
     // 3. DISTINCT deduplicates 1.0 and 1.0000, shrinks back to 1.0 on delete.
     let dist_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src_spec(
             0,
             "t_dist",
@@ -948,6 +957,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
 
     // 4. JOIN matches 1.0 with 1.00 while preserving both payload dscales.
     let join_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![
             src_spec(0, "jl", vec![("id", PgType::Int8), ("k", PgType::Numeric)]),
             src_spec(1, "jr", vec![("id", PgType::Int8), ("k", PgType::Numeric)]),
@@ -1012,6 +1022,7 @@ fn filter_bool_aggs_and_topk_semantics() {
 
     // 1. FILTER short-circuit + BOOL_OR / BOOL_AND + retractions.
     let agg_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src(
             0,
             "t_filt",
@@ -1125,6 +1136,7 @@ fn filter_bool_aggs_and_topk_semantics() {
 
     // 2. Bag TopK with duplicate multiplicities (offset=1, limit=2) and retraction.
     let bag_topk_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src(
             0,
             "t_bag",

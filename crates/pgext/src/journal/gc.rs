@@ -27,7 +27,7 @@ impl FsJournalAdmin {
 pub(super) struct GcPlan {
     /// Oldest-first segments to delete.
     pub(super) doomed: Vec<SegmentFile>,
-    /// Set only when FIFO eviction may drop frames a lagging view still needs.
+    /// Set whenever any segment is deleted (Pass 1 retention or Pass 2 FIFO cap).
     pub(super) new_trimmed_lsn: Option<Lsn>,
     remaining_bytes: u64,
     pub(super) earliest_lsn: Option<Lsn>,
@@ -37,6 +37,7 @@ pub(super) fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max
     let mut total_bytes: u64 = segs.iter().map(|s| s.size).sum();
     let mut remaining = VecDeque::from(segs);
     let mut doomed = Vec::new();
+    let mut new_trimmed_lsn = None;
 
     // Pass 1: segments strictly older than `min_retained_lsn`. Since segments are
     // sorted, every frame in `remaining[0]` has `commit_lsn < remaining[1].first_lsn`.
@@ -44,12 +45,12 @@ pub(super) fn plan_gc(segs: Vec<SegmentFile>, min_retained_lsn: Option<Lsn>, max
         while remaining.len() > 1 && remaining[1].first_lsn <= min_lsn {
             let oldest = remaining.pop_front().expect("len > 1");
             total_bytes = total_bytes.saturating_sub(oldest.size);
+            new_trimmed_lsn = Some(remaining[0].first_lsn);
             doomed.push(oldest);
         }
     }
 
     // Pass 2: Kafka-style FIFO rolling cap.
-    let mut new_trimmed_lsn = None;
     while remaining.len() > 1 && total_bytes > max_bytes {
         let oldest = remaining.pop_front().expect("len > 1");
         total_bytes = total_bytes.saturating_sub(oldest.size);

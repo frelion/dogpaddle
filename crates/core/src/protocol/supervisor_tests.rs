@@ -23,6 +23,12 @@ impl SupervisorCatalog for FakeCatalog {
         self.events.borrow_mut().push(format!("clear:{view_id}"));
         Ok(())
     }
+    fn invalidate_paused_checkpoint(&self, view_id: i64) -> Result<(), String> {
+        self.events
+            .borrow_mut()
+            .push(format!("invalidate_paused:{view_id}"));
+        Ok(())
+    }
     fn set_view_status(
         &self,
         view_id: i64,
@@ -471,11 +477,12 @@ fn manual_refresh_resets_resync_backoff_immediately() {
 }
 
 #[test]
-fn partial_pause_unpins_gc_and_preserves_state() {
+fn partial_pause_keeps_subscription_and_retains_checkpoint() {
     let cat = FakeCatalog {
         entries: vec![
             entry(1, ViewStatus::Active, Some(Lsn(500)), &["orders"]),
-            entry(2, ViewStatus::Paused, Some(Lsn(100)), &["orders"]),
+            entry(2, ViewStatus::Paused, Some(Lsn(100)), &["exclusives"]),
+            entry(3, ViewStatus::Paused, None, &["cold_only"]),
         ],
         shared_slot_exists: Some(Lsn(500)),
         ..Default::default()
@@ -509,11 +516,43 @@ fn partial_pause_unpins_gc_and_preserves_state() {
     assert!(workers.decoder);
     assert!(!workers.bootstraps.contains(&2));
     assert!(store.removed.borrow().is_empty());
-    assert_eq!(journal.gc_calls.borrow().as_slice(), &[(Some(Lsn(500)), 64 * 1024 * 1024)]);
+    let synced = pubs.synced.borrow();
+    assert!(synced[0].contains(&("public".to_string(), "orders".to_string())));
+    assert!(synced[0].contains(&("public".to_string(), "exclusives".to_string())));
+    assert!(synced[0].contains(&("public".to_string(), "cold_only".to_string())));
+    drop(synced);
+    // View 2 (cp=100) pins Pass 1 retention; View 3 (paused, cp=None) does NOT suppress retain_lsn.
+    assert_eq!(journal.gc_calls.borrow().as_slice(), &[(Some(Lsn(100)), 64 * 1024 * 1024)]);
+
+    // When only View 3 (paused, cp=None) and View 1 (active, cp=500) exist, retain_lsn is Some(500).
+    let cat2 = FakeCatalog {
+        entries: vec![
+            entry(1, ViewStatus::Active, Some(Lsn(500)), &["orders"]),
+            entry(3, ViewStatus::Paused, None, &["cold_only"]),
+        ],
+        shared_slot_exists: Some(Lsn(500)),
+        ..Default::default()
+    };
+    let journal2 = FakeJournalAdmin::default();
+    let mut deps2 = SupervisorDeps {
+        catalog: &cat2,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal2,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: None,
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps2, &mut ResyncBackoffState::default());
+    assert_eq!(journal2.gc_calls.borrow().as_slice(), &[(Some(Lsn(500)), 64 * 1024 * 1024)]);
 }
 
 #[test]
-fn all_paused_drops_slot_clears_journal_and_invalidates_paused_state() {
+fn all_paused_stops_pools_keeps_decoder_and_slot_and_runs_gc() {
     let cat = FakeCatalog {
         entries: vec![entry(2, ViewStatus::Paused, Some(Lsn(100)), &["orders"])],
         shared_slot_exists: Some(Lsn(100)),
@@ -545,13 +584,58 @@ fn all_paused_drops_slot_clears_journal_and_invalidates_paused_state() {
     };
     reconcile_once(&mut deps, &mut ResyncBackoffState::default());
 
-    assert!(!workers.decoder);
+    assert!(workers.decoder);
     assert!(workers.pools.is_empty());
     assert!(workers.bootstraps.is_empty());
-    assert_eq!(slots.dropped.borrow().as_slice(), &[SHARED_SLOT_NAME]);
+    assert!(slots.dropped.borrow().is_empty());
     assert!(pubs.dropped.borrow().is_empty());
+    assert!(!*journal.removed_all.borrow());
+    assert!(store.removed.borrow().is_empty());
+    assert_eq!(journal.gc_calls.borrow().as_slice(), &[(Some(Lsn(100)), 64 * 1024 * 1024)]);
+}
+
+#[test]
+fn wal_lag_fuse_invalidates_paused_checkpoint_and_clears_journal() {
+    let cat = FakeCatalog {
+        entries: vec![
+            entry(1, ViewStatus::Active, Some(Lsn(100)), &["orders"]),
+            entry(2, ViewStatus::Paused, Some(Lsn(50)), &["exclusives"]),
+        ],
+        lag: Some(8 * 1024 * 1024),
+        ..Default::default()
+    };
+    let mut workers = FakeWorkers {
+        decoder: true,
+        pools: HashSet::from([0, 1]),
+        bootstraps: HashSet::new(),
+    };
+    let slots = FakeSlots::default();
+    let pubs = FakePubs::default();
+    let journal = FakeJournalAdmin::default();
+    let store = FakeStore::default();
+    let obs = NoopObs;
+
+    let mut deps = SupervisorDeps {
+        catalog: &cat,
+        workers: &mut workers,
+        slots: &slots,
+        publications: &pubs,
+        journal: &journal,
+        state_store: &store,
+        observer: &obs,
+        max_slot_lag_bytes: Some(1024 * 1024),
+        max_journal_bytes: 64 * 1024 * 1024,
+        pool_size: 2,
+        max_bootstrap_workers: 2,
+    };
+    reconcile_once(&mut deps, &mut ResyncBackoffState::default());
+
+    assert!(!workers.decoder);
+    assert!(workers.pools.is_empty());
+    assert_eq!(slots.dropped.borrow().as_slice(), &[SHARED_SLOT_NAME]);
     assert!(*journal.removed_all.borrow());
     assert_eq!(store.removed.borrow().as_slice(), &[2]);
+    assert!(cat.events.borrow().contains(&"invalidate_paused:2".to_string()));
 }
 
 

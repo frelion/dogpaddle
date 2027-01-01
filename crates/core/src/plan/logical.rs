@@ -4,9 +4,19 @@ use crate::types::{PgType, Row, RowPatch};
 
 use super::{AggSpec, Expr};
 
+/// Current persisted JSON schema version for [`LogicalPlan`].
+pub const CURRENT_PLAN_VERSION: u32 = 1;
+
+const fn default_plan_version() -> u32 {
+    CURRENT_PLAN_VERSION
+}
+
 /// Complete executable plan for a DogPaddle streaming table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LogicalPlan {
+    /// Persisted schema version; legacy JSON without this field defaults to `1`.
+    #[serde(default = "default_plan_version")]
+    pub plan_version: u32,
     /// Physical PostgreSQL source tables referenced by this streaming table.
     /// Indexed by `source_id = 0..sources.len()`.
     pub sources: Vec<SourceTableSpec>,
@@ -17,6 +27,31 @@ pub struct LogicalPlan {
 }
 
 impl LogicalPlan {
+    pub fn new(
+        sources: Vec<SourceTableSpec>,
+        output_columns: Vec<ColumnSpec>,
+        root: PlanNode,
+    ) -> Self {
+        Self {
+            plan_version: CURRENT_PLAN_VERSION,
+            sources,
+            output_columns,
+            root,
+        }
+    }
+
+    /// Deserialize a persisted plan JSON and fail closed on unknown versions.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let plan: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if plan.plan_version != CURRENT_PLAN_VERSION {
+            return Err(format!(
+                "unsupported persisted LogicalPlan version {} (supported: {CURRENT_PLAN_VERSION}); upgrade DogPaddle or recreate the streaming table",
+                plan.plan_version
+            ));
+        }
+        Ok(plan)
+    }
+
     /// Return output column indices forming a proven unique key under
     /// `NULLS NOT DISTINCT` semantics, or `None` when duplicates may exist.
     pub fn unique_key_columns(&self) -> Option<Vec<usize>> {
@@ -246,10 +281,10 @@ mod tests {
 
     #[test]
     fn unique_key_columns_identifies_group_by_and_distinct() {
-        let group_plan = LogicalPlan {
-            sources: Vec::new(),
-            output_columns: vec![col("cnt", PgType::Int8), col("b", PgType::Text), col("a", PgType::Int4)],
-            root: PlanNode::Aggregate {
+        let group_plan = LogicalPlan::new(
+            Vec::new(),
+            vec![col("cnt", PgType::Int8), col("b", PgType::Text), col("a", PgType::Int4)],
+            PlanNode::Aggregate {
                 input: Box::new(PlanNode::Scan { source_id: 0 }),
                 group_by: vec![Expr::Column(0), Expr::Column(1)],
                 aggs: vec![AggSpec {
@@ -263,13 +298,13 @@ mod tests {
                 output_exprs: vec![Expr::Column(2), Expr::Column(1), Expr::Column(0)],
                 having: None,
             },
-        };
+        );
         assert_eq!(group_plan.unique_key_columns(), Some(vec![2, 1]));
 
-        let global_agg = LogicalPlan {
-            sources: Vec::new(),
-            output_columns: vec![col("cnt", PgType::Int8)],
-            root: PlanNode::Aggregate {
+        let global_agg = LogicalPlan::new(
+            Vec::new(),
+            vec![col("cnt", PgType::Int8)],
+            PlanNode::Aggregate {
                 input: Box::new(PlanNode::Scan { source_id: 0 }),
                 group_by: Vec::new(),
                 aggs: vec![AggSpec {
@@ -283,36 +318,36 @@ mod tests {
                 output_exprs: vec![Expr::Column(0)],
                 having: None,
             },
-        };
+        );
         assert_eq!(global_agg.unique_key_columns(), None);
 
-        let missing_group_key = LogicalPlan {
-            sources: Vec::new(),
-            output_columns: vec![col("a", PgType::Int4), col("cnt", PgType::Int8)],
-            root: PlanNode::Aggregate {
+        let missing_group_key = LogicalPlan::new(
+            Vec::new(),
+            vec![col("a", PgType::Int4), col("cnt", PgType::Int8)],
+            PlanNode::Aggregate {
                 input: Box::new(PlanNode::Scan { source_id: 0 }),
                 group_by: vec![Expr::Column(0), Expr::Column(1)],
                 aggs: Vec::new(),
                 output_exprs: vec![Expr::Column(0), Expr::Column(2)],
                 having: None,
             },
-        };
+        );
         assert_eq!(missing_group_key.unique_key_columns(), None);
 
-        let distinct_plan = LogicalPlan {
-            sources: Vec::new(),
-            output_columns: vec![col("a", PgType::Int4), col("b", PgType::Text)],
-            root: PlanNode::Distinct {
+        let distinct_plan = LogicalPlan::new(
+            Vec::new(),
+            vec![col("a", PgType::Int4), col("b", PgType::Text)],
+            PlanNode::Distinct {
                 input: Box::new(PlanNode::Scan { source_id: 0 }),
             },
-        };
+        );
         assert_eq!(distinct_plan.unique_key_columns(), Some(vec![0, 1]));
 
-        let scan_plan = LogicalPlan {
-            sources: Vec::new(),
-            output_columns: vec![col("a", PgType::Int4)],
-            root: PlanNode::Scan { source_id: 0 },
-        };
+        let scan_plan = LogicalPlan::new(
+            Vec::new(),
+            vec![col("a", PgType::Int4)],
+            PlanNode::Scan { source_id: 0 },
+        );
         assert_eq!(scan_plan.unique_key_columns(), None);
     }
 
@@ -333,11 +368,7 @@ mod tests {
             src(1, 2, Some(vec![0])), // dim(k, name)
             src(2, 2, None),          // bag(a, b)
         ];
-        let plan_of = |root: PlanNode| LogicalPlan {
-            sources: sources.clone(),
-            output_columns: Vec::new(),
-            root,
-        };
+        let plan_of = |root: PlanNode| LogicalPlan::new(sources.clone(), Vec::new(), root);
 
         // PK Scan vs non-PK Scan vs Filter
         assert_eq!(plan_of(PlanNode::Scan { source_id: 0 }).unique_key_columns(), Some(vec![0]));
@@ -423,5 +454,27 @@ mod tests {
             inputs: vec![PlanNode::Scan { source_id: 0 }, PlanNode::Scan { source_id: 0 }],
         };
         assert_eq!(plan_of(union).unique_key_columns(), None);
+    }
+
+    #[test]
+    fn plan_version_compat_and_fail_closed() {
+        let plan = LogicalPlan::new(
+            vec![src(0, 1, Some(vec![0]))],
+            vec![col("c0", PgType::Int8)],
+            PlanNode::Scan { source_id: 0 },
+        );
+        let serialized = serde_json::to_string(&plan).unwrap();
+        assert!(serialized.contains("\"plan_version\":1"), "{serialized}");
+        assert_eq!(LogicalPlan::from_json(&serialized).unwrap(), plan);
+
+        let legacy = serialized.replace("\"plan_version\":1,", "");
+        assert!(!legacy.contains("plan_version"));
+        assert_eq!(LogicalPlan::from_json(&legacy).unwrap().plan_version, 1);
+
+        for bad in [0u32, 99u32] {
+            let bad_json = serialized.replace("\"plan_version\":1", &format!("\"plan_version\":{bad}"));
+            let err = LogicalPlan::from_json(&bad_json).unwrap_err();
+            assert!(err.contains(&bad.to_string()), "expected version in error: {err}");
+        }
     }
 }

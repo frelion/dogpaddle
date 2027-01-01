@@ -110,6 +110,7 @@ where
 struct RunnableSummary {
     union_tables: BTreeSet<(String, String)>,
     runnable_count: usize,
+    subscribed_count: usize,
     min_checkpoint_lsn: Option<Lsn>,
     any_uninitialized: bool,
 }
@@ -118,23 +119,30 @@ fn collect_runnable_summary(entries: &[crate::ports::ViewScheduleEntry]) -> Runn
     let mut summary = RunnableSummary {
         union_tables: BTreeSet::new(),
         runnable_count: 0,
+        subscribed_count: 0,
         min_checkpoint_lsn: None,
         any_uninitialized: false,
     };
     for entry in entries {
-        if !entry.status.is_runnable() && entry.status != ViewStatus::RefreshRequested {
+        let is_runnable = entry.status.is_runnable() || entry.status == ViewStatus::RefreshRequested;
+        let is_paused = entry.status == ViewStatus::Paused;
+        if !is_runnable && !is_paused {
             continue;
         }
-        summary.runnable_count += 1;
+        summary.subscribed_count += 1;
         summary.union_tables.extend(entry.source_tables.iter().cloned());
-        if entry.status != ViewStatus::Active {
+        if is_runnable {
+            summary.runnable_count += 1;
+        }
+        if entry.status != ViewStatus::Active && !is_paused {
             summary.any_uninitialized = true;
             continue;
         }
         match (summary.min_checkpoint_lsn, entry.checkpoint_lsn) {
             (Some(cur), Some(cp)) => summary.min_checkpoint_lsn = Some(cur.min(cp)),
             (None, Some(cp)) => summary.min_checkpoint_lsn = Some(cp),
-            (_, None) => summary.any_uninitialized = true,
+            (_, None) if entry.status == ViewStatus::Active => summary.any_uninitialized = true,
+            (_, None) => {}
         }
     }
     summary
@@ -144,6 +152,7 @@ fn reconcile_shared_pipeline<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
     entries: &[crate::ports::ViewScheduleEntry],
     union_tables: BTreeSet<(String, String)>,
+    spawn_pools: bool,
 ) -> bool
 where
     C: SupervisorCatalog,
@@ -175,9 +184,11 @@ where
     if !deps.workers.is_decoder_running() {
         deps.workers.spawn_decoder();
     }
-    for shard_id in 0..deps.pool_size.max(1) {
-        if !deps.workers.is_pool_worker_running(shard_id) {
-            deps.workers.spawn_pool_worker(shard_id);
+    if spawn_pools {
+        for shard_id in 0..deps.pool_size.max(1) {
+            if !deps.workers.is_pool_worker_running(shard_id) {
+                deps.workers.spawn_pool_worker(shard_id);
+            }
         }
     }
     false
@@ -219,6 +230,12 @@ fn trip_slot_lag_fuse<C, H, A, P, J, S, O>(
         deps.observer.warn(&format!(
             "dogpaddle: failed to drop lagging shared slot '{SHARED_SLOT_NAME}': {err}"
         ));
+    }
+    // best-effort: slot drop breaks WAL continuity for paused views too.
+    let _ = deps.journal.remove_all();
+    for entry in entries.iter().filter(|e| e.status == ViewStatus::Paused) {
+        deps.state_store.remove_dir(entry.view_id);
+        let _ = deps.catalog.invalidate_paused_checkpoint(entry.view_id); // best-effort
     }
 }
 
@@ -342,7 +359,6 @@ where
 
 fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
     deps: &mut SupervisorDeps<'_, C, H, A, P, J, S, O>,
-    entries: &[crate::ports::ViewScheduleEntry],
     summary: &RunnableSummary,
     remaining_after_drops: usize,
     slot_fuse_tripped: bool,
@@ -355,7 +371,7 @@ fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
     S: StateStore,
     O: SupervisorObserver,
 {
-    if summary.runnable_count == 0 {
+    if summary.subscribed_count == 0 {
         deps.workers.terminate_all_pool_workers();
         if deps.workers.is_decoder_running() {
             deps.workers.terminate_decoder();
@@ -366,23 +382,20 @@ fn reconcile_idle_or_gc<C, H, A, P, J, S, O>(
                     "dogpaddle: failed to drop idle shared slot '{SHARED_SLOT_NAME}': {err}"
                 ));
             }
-            // Dropping the shared slot breaks WAL continuity; clear journal and paused
-            // checkpoints so later resume forces a consistent cold-start resync.
             if let Err(err) = deps.journal.remove_all() {
                 deps.observer
                     .warn(&format!("dogpaddle: failed to clear idle journal: {err}"));
             }
-            for entry in entries.iter().filter(|e| e.status == ViewStatus::Paused) {
-                deps.state_store.remove_dir(entry.view_id);
-            }
         }
         if remaining_after_drops == 0 {
-            let _ = deps
-                .publications
-                .drop_shared_publication(SHARED_PUBLICATION_NAME);
-            let _ = deps.journal.remove_all();
+            let _ = deps.publications.drop_shared_publication(SHARED_PUBLICATION_NAME); // best-effort
+            let _ = deps.journal.remove_all(); // best-effort
         }
         return;
+    }
+    if summary.runnable_count == 0 {
+        // All subscribed views are paused: free Pool Worker RAM while Decoder keeps rolling journal.
+        deps.workers.terminate_all_pool_workers();
     }
     if slot_fuse_tripped {
         return;
@@ -442,8 +455,8 @@ fn reconcile_once_at<C, H, A, P, J, S, O>(
 
     let mut summary = collect_runnable_summary(&entries);
     let union_tables = std::mem::take(&mut summary.union_tables);
-    let slot_fuse_tripped = summary.runnable_count > 0
-        && reconcile_shared_pipeline(deps, &entries, union_tables);
+    let slot_fuse_tripped = summary.subscribed_count > 0
+        && reconcile_shared_pipeline(deps, &entries, union_tables, summary.runnable_count > 0);
     let shared_slot_ready = summary.runnable_count > 0
         && !slot_fuse_tripped
         && matches!(
@@ -467,7 +480,7 @@ fn reconcile_once_at<C, H, A, P, J, S, O>(
         })
         .count();
 
-    reconcile_idle_or_gc(deps, &entries, &summary, remaining_after_drops, slot_fuse_tripped);
+    reconcile_idle_or_gc(deps, &summary, remaining_after_drops, slot_fuse_tripped);
 }
 
 #[cfg(test)]

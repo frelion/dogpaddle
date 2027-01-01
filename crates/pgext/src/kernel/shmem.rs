@@ -75,8 +75,11 @@ pub fn set_supervisor_started(pid: i32) {
     SUPERVISOR_PID.get().store(pid, Ordering::SeqCst);
 }
 
-pub fn set_supervisor_stopped() {
-    SUPERVISOR_PID.get().store(0, Ordering::SeqCst);
+pub fn set_supervisor_stopped(pid: i32) {
+    // CAS ensures a dying supervisor never clears a replacement supervisor's PID.
+    let _ = SUPERVISOR_PID
+        .get()
+        .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst); // ignore if already overwritten
 }
 
 pub fn supervisor_pid() -> i32 {
@@ -104,6 +107,10 @@ pub fn record_decoder_safe_lsn(lsn: u64) {
 
 pub fn decoder_safe_lsn() -> u64 {
     DECODER_SAFE_LSN.get().load(Ordering::Acquire)
+}
+
+pub fn reset_decoder_safe_lsn() {
+    DECODER_SAFE_LSN.get().store(0, Ordering::SeqCst);
 }
 
 pub fn register_pool_worker(shard_id: usize, pid: i32) {
