@@ -17,7 +17,8 @@ fn unnest_param_expr(param_idx: usize, pg_type: PgType) -> String {
         | PgType::Date
         | PgType::Timestamp
         | PgType::Timestamptz
-        | PgType::Uuid => {
+        | PgType::Uuid
+        | PgType::Jsonb => {
             format!("${param_idx}::text[]::{}[]", pg_type.sql_name())
         }
     }
@@ -64,7 +65,7 @@ pub(super) fn build_bag_delete_sql(
             join_preds.push(format!("t.{ident} IS NULL"));
         } else {
             let alias = format!("r._dp_c{non_null_idx}");
-            if c.pg_type == PgType::Numeric {
+            if matches!(c.pg_type, PgType::Numeric | PgType::Jsonb) {
                 join_preds.push(format!(
                     "t.{ident} = {alias} AND t.{ident}::text = {alias}::text"
                 ));
@@ -144,7 +145,7 @@ pub(super) fn build_keyed_upsert_sql(target_q: &str, cols: &[ColumnSpec], key_co
     let update_sets: Vec<String> = cols
         .iter()
         .enumerate()
-        .filter(|(i, c)| !key_set.contains(i) || c.pg_type == PgType::Numeric)
+        .filter(|(i, c)| !key_set.contains(i) || matches!(c.pg_type, PgType::Numeric | PgType::Jsonb))
         .map(|(_, c)| {
             let ident = quote_ident(&c.name);
             format!("{ident} = EXCLUDED.{ident}")

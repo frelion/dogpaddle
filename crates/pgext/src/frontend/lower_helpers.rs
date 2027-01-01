@@ -126,6 +126,9 @@ fn expr_type_oid_of(expr: &PgExpr) -> Result<u32, String> {
         PgExpr::Func(f) => Ok(f.result_type_oid),
         PgExpr::Agg(a) => Ok(a.result_type_oid),
         PgExpr::WindowFunc(w) => Ok(w.result_type_oid),
+        PgExpr::Array { elem_type_oid, .. } if matches!(*elem_type_oid, 25 | 1042 | 1043) => {
+            Ok(1009)
+        }
         PgExpr::Bool { .. }
         | PgExpr::NullTest { .. }
         | PgExpr::BoolTest { .. }

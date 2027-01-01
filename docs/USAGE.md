@@ -168,9 +168,11 @@ SELECT * FROM public.sales_by_region ORDER BY region;
 
 ### 3.2 支持的数据类型
 
-`BOOL`、`INT2`（`SMALLINT`）、`INT4`（`INTEGER`）、`INT8`（`BIGINT`）、`NUMERIC`、`TEXT` / `VARCHAR` / `BPCHAR`、`BYTEA`、`DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`UUID`。
+`BOOL`、`INT2`（`SMALLINT`）、`INT4`（`INTEGER`）、`INT8`（`BIGINT`）、`NUMERIC`、`TEXT` / `VARCHAR` / `BPCHAR`、`BYTEA`、`DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`UUID`、`JSONB`。
 
 > **注意**：`FLOAT4` / `FLOAT8`（`REAL` / `DOUBLE PRECISION`）**不能**用于 `SUM` / `AVG`（浮点加减不满足精确可逆撤销）。请改用 `NUMERIC`。
+>
+> **`JSONB` 说明**：底层基于精确 `PgNumeric` 存储规范化 `jsonb_out` 文本，键按 `(长度, UTF-8 字节)` 排序且重复键遵循后写覆盖，数字在 `GROUP BY`/`DISTINCT`/`JOIN`/比较中保持 `1.0 = 1.00` 语义。支持：提取（`->`、`->>`、`#>`、`#>>`、`jsonb_extract_path`、`jsonb_extract_path_text`）、包含与键存在（`@>`、`<@`、`?`、`?|`、`?&`）、合并与删除（`||`、`-` 文本/整数/`text[]`、`#-`）、函数与转换（`jsonb_typeof`、`jsonb_array_length`、`jsonb_strip_nulls`、标量 `to_jsonb`、`text::jsonb`、`jsonb::text/bool/int2/int4/int8/numeric`）。明确拒绝旧版 `json`、JSONPath（`@?`/`@@`）、`jsonb_each`/`jsonb_array_elements` 等表值函数、`to_jsonb(timestamp/timestamptz)` 以及 `ORDER BY jsonb LIMIT K`。
 
 ### 3.3 支持的 SQL 语法与算子
 

@@ -93,6 +93,12 @@ pub(super) fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Exp
         {
             ScalarFunc::ConcatWs
         }
+        ("jsonb_typeof", &[3802]) => ScalarFunc::JsonbTypeof,
+        ("jsonb_array_length", &[3802]) => ScalarFunc::JsonbArrayLength,
+        ("jsonb_strip_nulls", &[3802]) => ScalarFunc::JsonbStripNulls,
+        ("to_jsonb", &[oid]) if super::validate::is_deterministic_to_jsonb_oid(oid) => {
+            ScalarFunc::ToJsonb
+        }
         _ => {
             return Err(format!(
                 "function '{}' is not supported in streaming tables",
@@ -103,7 +109,33 @@ pub(super) fn lower_func_call(f: &PgFuncInfo, mut args: Vec<Expr>) -> Result<Exp
     Ok(Expr::Func { func, args })
 }
 
-fn is_deterministic_concat_ws_oid(oid: u32) -> bool {
+pub(super) fn jsonb_array_op_func(op: &PgOpInfo) -> Option<ScalarFunc> {
+    if op.left_input_type_oid != 3802 {
+        return None;
+    }
+    match (op.name.as_str(), op.right_input_type_oid) {
+        ("#>", 1009) => Some(ScalarFunc::JsonbExtractPath),
+        ("#>>", 1009) => Some(ScalarFunc::JsonbExtractPathText),
+        ("?|", 1009) => Some(ScalarFunc::JsonbExistsAny),
+        ("?&", 1009) => Some(ScalarFunc::JsonbExistsAll),
+        ("#-", 1009) => Some(ScalarFunc::JsonbDeletePath),
+        ("-", 1009) => Some(ScalarFunc::JsonbDeleteKeys),
+        _ => None,
+    }
+}
+
+pub(super) fn jsonb_extract_path_fn(f: &PgFuncInfo) -> Option<ScalarFunc> {
+    if f.args.len() != 2 || f.arg_type_oids.as_slice() != [3802, 1009] {
+        return None;
+    }
+    match f.name.as_str() {
+        "jsonb_extract_path" => Some(ScalarFunc::JsonbExtractPath),
+        "jsonb_extract_path_text" => Some(ScalarFunc::JsonbExtractPathText),
+        _ => None,
+    }
+}
+
+pub(super) fn is_deterministic_concat_ws_oid(oid: u32) -> bool {
     matches!(oid, 16 | 20 | 21 | 23 | 25 | 705 | 1042 | 1043 | 1700 | 2950)
 }
 
@@ -168,6 +200,7 @@ pub(super) fn lower_scalar_array_op(
         returns_set: false,
         result_type_oid: 16,
         left_input_type_oid: left_type_oid,
+        right_input_type_oid: left_type_oid,
         input_collation_is_c,
         args: Vec::new(),
     };
@@ -245,6 +278,7 @@ pub(super) fn build_op_expr(op: &PgOpInfo, mut args: Vec<Expr>) -> Result<Expr, 
             args.len()
         ));
     }
+    let (l, r) = (op.left_input_type_oid, op.right_input_type_oid);
     let (negated, bin_op) = match op.name.as_str() {
         "=" => (false, BinaryOp::Eq),
         "<>" => (false, BinaryOp::Neq),
@@ -253,14 +287,22 @@ pub(super) fn build_op_expr(op: &PgOpInfo, mut args: Vec<Expr>) -> Result<Expr, 
         ">" => (false, BinaryOp::Gt),
         ">=" => (false, BinaryOp::Ge),
         "+" => (false, BinaryOp::Add),
+        "->" if l == 3802 && matches!(r, 23 | 25) => (false, BinaryOp::JsonbGet),
+        "->>" if l == 3802 && matches!(r, 23 | 25) => (false, BinaryOp::JsonbGetText),
+        "@>" if l == 3802 && r == 3802 => (false, BinaryOp::JsonbContains),
+        "<@" if l == 3802 && r == 3802 => (false, BinaryOp::JsonbContainedBy),
+        "?" if l == 3802 && r == 25 => (false, BinaryOp::JsonbExists),
+        "-" if l == 3802 && matches!(r, 23 | 25) => (false, BinaryOp::JsonbDelete),
         "-" => (false, BinaryOp::Sub),
         "*" => (false, BinaryOp::Mul),
         "/" => (false, BinaryOp::Div),
         "~~" => (false, BinaryOp::Like),
         "!~~" => (true, BinaryOp::Like),
         "||" => {
-            if op.result_type_oid != 25 {
-                return Err("operator '||' is only supported for TEXT concatenation".to_string());
+            if op.result_type_oid != 25 && !(op.result_type_oid == 3802 && l == 3802 && r == 3802) {
+                return Err(
+                    "operator '||' is only supported for TEXT or JSONB concatenation".to_string(),
+                );
             }
             (false, BinaryOp::Concat)
         }

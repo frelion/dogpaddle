@@ -14,7 +14,7 @@ use rkyv::option::ArchivedOption;
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
 
-use super::PgNumeric;
+use super::{PgJsonb, PgNumeric};
 
 /// Dynamic scalar value stored inside a [`Row`].
 #[derive(
@@ -48,6 +48,7 @@ pub enum Value {
     Timestamp(i64),
     Timestamptz(i64),
     Uuid([u8; 16]),
+    Jsonb(PgJsonb),
 }
 
 impl Value {
@@ -79,6 +80,7 @@ impl Value {
     pub fn canonicalize_key(&self) -> Self {
         match self {
             Value::Numeric(n) => Value::Numeric(n.canonical_key()),
+            Value::Jsonb(j) => Value::Jsonb(j.canonical_key()),
             other => other.clone(),
         }
     }
@@ -86,6 +88,7 @@ impl Value {
     pub fn eq_sql_key(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Numeric(a), Value::Numeric(b)) => a.cmp_value(b) == Ordering::Equal,
+            (Value::Jsonb(a), Value::Jsonb(b)) => a.cmp_pg(b) == Ordering::Equal,
             _ => self == other,
         }
     }
@@ -95,6 +98,10 @@ impl Value {
             Value::Numeric(n) => {
                 self.variant_rank().hash(state);
                 n.hash_value(state);
+            }
+            Value::Jsonb(j) => {
+                self.variant_rank().hash(state);
+                j.canonical_key().hash(state);
             }
             other => other.hash(state),
         }
@@ -123,6 +130,7 @@ impl Value {
             Value::Timestamp(us) => Some(super::datetime::format_pg_timestamp(*us)),
             Value::Timestamptz(us) => Some(super::datetime::format_pg_timestamptz(*us)),
             Value::Uuid(bytes) => Some(uuid::Uuid::from_bytes(*bytes).to_string()),
+            Value::Jsonb(j) => Some(j.as_str().to_string()),
         }
     }
 
@@ -140,6 +148,7 @@ impl Value {
             Value::Timestamp(_) => 9,
             Value::Timestamptz(_) => 10,
             Value::Uuid(_) => 11,
+            Value::Jsonb(_) => 12,
         }
     }
 }
@@ -158,6 +167,7 @@ fn archived_value_rank(v: &ArchivedValue) -> u8 {
         ArchivedValue::Timestamp(_) => 9,
         ArchivedValue::Timestamptz(_) => 10,
         ArchivedValue::Uuid(_) => 11,
+        ArchivedValue::Jsonb(_) => 12,
     }
 }
 
@@ -181,6 +191,7 @@ pub fn cmp_archived_value(a: &ArchivedValue, b: &Value) -> Ordering {
         (ArchivedValue::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (ArchivedValue::Timestamptz(x), Value::Timestamptz(y)) => x.cmp(y),
         (ArchivedValue::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (ArchivedValue::Jsonb(x), Value::Jsonb(y)) => x.cmp_unarchived(y),
         _ => unreachable!("matched variant ranks must match variants"),
     }
 }

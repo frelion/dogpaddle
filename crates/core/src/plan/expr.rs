@@ -83,6 +83,16 @@ pub enum ScalarFunc {
     Greatest,
     Least,
     ConcatWs,
+    JsonbExtractPath,
+    JsonbExtractPathText,
+    JsonbExistsAny,
+    JsonbExistsAll,
+    JsonbDeleteKeys,
+    JsonbDeletePath,
+    JsonbTypeof,
+    JsonbArrayLength,
+    JsonbStripNulls,
+    ToJsonb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -115,4 +125,10 @@ pub enum BinaryOp {
     Div,
     Concat,
     Like,
+    JsonbGet,
+    JsonbGetText,
+    JsonbContains,
+    JsonbContainedBy,
+    JsonbExists,
+    JsonbDelete,
 }

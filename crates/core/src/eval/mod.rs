@@ -2,6 +2,7 @@
 
 mod arith;
 mod func;
+mod jsonb;
 
 use std::cmp::Ordering;
 
@@ -259,10 +260,30 @@ fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> Result<Value, EvalError> {
                     a.push_str(&b);
                     Ok(Value::Text(a))
                 }
+                (Value::Jsonb(a), Value::Jsonb(b)) => Ok(jsonb::eval_jsonb_concat(a, b)),
                 (l, r) => Err(EvalError::TypeMismatch {
                     op: "||",
                     detail: format!("{l:?} || {r:?}"),
                 }),
+            }
+        }
+        BinaryOp::JsonbGet
+        | BinaryOp::JsonbGetText
+        | BinaryOp::JsonbContains
+        | BinaryOp::JsonbContainedBy
+        | BinaryOp::JsonbExists
+        | BinaryOp::JsonbDelete => {
+            if lv.is_null() || rv.is_null() {
+                return Ok(Value::Null);
+            }
+            match op {
+                BinaryOp::JsonbGet => jsonb::eval_jsonb_get(lv, rv, false),
+                BinaryOp::JsonbGetText => jsonb::eval_jsonb_get(lv, rv, true),
+                BinaryOp::JsonbContains => jsonb::eval_jsonb_contains(lv, rv, false),
+                BinaryOp::JsonbContainedBy => jsonb::eval_jsonb_contains(lv, rv, true),
+                BinaryOp::JsonbExists => jsonb::eval_jsonb_exists(lv, rv),
+                BinaryOp::JsonbDelete => jsonb::eval_jsonb_delete(lv, rv),
+                _ => unreachable!(),
             }
         }
         BinaryOp::Like => {
@@ -295,6 +316,7 @@ pub fn cmp_non_null(lv: &Value, rv: &Value) -> Result<Ordering, EvalError> {
         (Value::Timestamp(a), Value::Timestamp(b)) => Ok(a.cmp(b)),
         (Value::Timestamptz(a), Value::Timestamptz(b)) => Ok(a.cmp(b)),
         (Value::Uuid(a), Value::Uuid(b)) => Ok(a.cmp(b)),
+        (Value::Jsonb(a), Value::Jsonb(b)) => Ok(a.cmp_pg(b)),
         (Value::Date(d), Value::Timestamp(t)) => {
             Ok((i64::from(*d) * crate::types::datetime::US_PER_DAY).cmp(t))
         }

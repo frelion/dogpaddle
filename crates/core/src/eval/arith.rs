@@ -167,6 +167,7 @@ pub fn eval_cast(v: Value, target: PgType) -> Result<Value, EvalError> {
             op: "CAST",
             detail: e.to_string(),
         }),
+        (Value::Jsonb(j), target) => super::jsonb::eval_jsonb_cast(j, target),
         (other, target) => Err(EvalError::TypeMismatch {
             op: "CAST",
             detail: format!("unsupported cast from {other:?} to {target:?}"),

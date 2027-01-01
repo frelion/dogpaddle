@@ -113,7 +113,7 @@ flowchart TB
 | **`engine`** | `compiler/` | 按算子拆分（`source` / `join` 含 `INNER`/`LEFT`/`RIGHT`/`FULL` / `aggregate` 含 `HAVING` / `topk` 含全局与分组 Top-K / `setop`）及随机差分单测 | 无 |
 | **`engine`** | `runtime/` | 独立线程、`catch_unwind` panic 隔离、16k 分块流式输出排空（`EVT_CHANNEL_CAPACITY=2` 背压）、大事务后 `malloc_trim(0)`、受限 `BufferCache`/`FBufSlabs` 磁盘溢写与两阶段 Checkpoint | **仅 `signal.rs`**（`pthread_sigmask`, `malloc_trim`） |
 | **`core`** | `types/` | `PgNumeric`、`datetime`（UTC 规范化 `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` 及 `date_trunc`/`extract`）、`PgType`（含 `UUID`，OID/DDL/解析唯一真相源）、`Value`、`Row`、`RowPatch` | 生产代码 **0 处** |
-| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING`、支持 `partition_by` 与 `emit_rank` 的分组 `PlanNode::TopK` 以及 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct`/`TopK` 归纳唯一键推导）、`Expr`/`ScalarFunc`、DP `LIKE`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
+| **`core`** | `plan/` + `eval/` | `LogicalPlan`（含 `HAVING`、支持 `partition_by` 与 `emit_rank` 的分组 `PlanNode::TopK` 以及 `Scan`/`Filter`/`Project`/`Join`/`Aggregate`/`Distinct`/`TopK` 归纳唯一键推导）、`Expr`/`ScalarFunc`（含 `JSONB` 路径/包含/键存在/合并删除/转换）、`PgJsonb`（基于 `PgNumeric` 的规范化扁平表示）、DP `LIKE`、SQL 三值逻辑（`NULL`）与精确算术求值 | 无 |
 | **`core`** | `wire/` | 零拷贝 `pgoutput` v1 解码、`Relation`/Tuple 映射、本地日志帧编解码与纯 Rust CRC32 | 无 |
 | **`core`** | `ports/` | 依赖倒置 Trait（`ComputeEngine`, `WalClient`, `Journal*`, `PublicationAdmin`, `DeltaSink`, `Catalog*`, `StateStore`, `WorkerHost`, `SlotAdmin`） | 无 |
 | **`core`** | `protocol/` | `LsnWatermark` 与 Sans-I/O 状态机（`decoder.rs`, `bootstrap.rs`, `pool_worker/`, `supervisor.rs`） | 无 |

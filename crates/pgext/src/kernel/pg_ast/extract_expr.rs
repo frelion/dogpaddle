@@ -5,8 +5,8 @@ use pgrx::prelude::*;
 
 use super::extract::{get_rte, list_iter_ptr, list_len, list_nth_ptr};
 use super::extract_helpers::{
-    collation_is_c, datum_to_text, expr_type_oid, extract_scalar_array_op, get_func_name_str,
-    get_op_name,
+    collation_is_c, datum_to_text, expr_type_oid, extract_const_array_elements,
+    extract_scalar_array_op, get_func_name_str, get_op_name,
 };
 use super::types::{
     PgAggInfo, PgBoolOp, PgBoolTest, PgExpr, PgFuncInfo, PgNullTest, PgOpInfo, PgWindowFuncInfo,
@@ -73,6 +73,13 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_Const => {
             // SAFETY: tag verified as `T_Const`.
             let c = unsafe { &*(node as *const pg_sys::Const) };
+            if c.consttype.to_u32() == 1009 && !c.constisnull {
+                let elements = extract_const_array_elements(c)?;
+                return Ok(PgExpr::Array {
+                    elem_type_oid: 25,
+                    elements,
+                });
+            }
             let text = if c.constisnull {
                 None
             } else {
@@ -83,6 +90,21 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
                 text,
             })
         }
+        pg_sys::NodeTag::T_ArrayExpr => {
+            // SAFETY: tag verified as `T_ArrayExpr`.
+            let arr = unsafe { &*(node as *const pg_sys::ArrayExpr) };
+            if arr.multidims {
+                return Err("multidimensional arrays are not supported".to_string());
+            }
+            let mut elements = Vec::with_capacity(list_len(arr.elements));
+            for elem in list_iter_ptr::<pg_sys::Node>(arr.elements) {
+                elements.push(extract_expr(elem, rtable)?);
+            }
+            Ok(PgExpr::Array {
+                elem_type_oid: arr.element_typeid.to_u32(),
+                elements,
+            })
+        }
         pg_sys::NodeTag::T_RelabelType => {
             // SAFETY: tag verified as `T_RelabelType`.
             let r = unsafe { &*(node as *const pg_sys::RelabelType) };
@@ -91,6 +113,31 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
                 src_type_oid: expr_type_oid(r.arg)?.to_u32(),
                 result_type_oid: r.resulttype.to_u32(),
             })
+        }
+        pg_sys::NodeTag::T_CoerceViaIO => {
+            // SAFETY: tag verified as `T_CoerceViaIO`.
+            let cv = unsafe { &*(node as *const pg_sys::CoerceViaIO) };
+            let src_oid = expr_type_oid(cv.arg)?.to_u32();
+            let dst_oid = cv.resulttype.to_u32();
+            let deterministic = (matches!(src_oid, 25 | 1042 | 1043)
+                && matches!(dst_oid, 16 | 20 | 21 | 23 | 1700 | 2950 | 3802))
+                || (src_oid == 3802 && dst_oid == 25)
+                || (matches!(src_oid, 16 | 20 | 21 | 23 | 1700) && dst_oid == 25);
+            Ok(PgExpr::Func(PgFuncInfo {
+                name: "coerce_via_io".to_string(),
+                volatile: if deterministic {
+                    pg_sys::PROVOLATILE_IMMUTABLE
+                } else {
+                    pg_sys::PROVOLATILE_STABLE
+                },
+                returns_set: false,
+                is_variadic: false,
+                is_cast: true,
+                input_collation_is_c: false,
+                result_type_oid: dst_oid,
+                arg_type_oids: vec![src_oid],
+                args: vec![extract_expr(cv.arg as *mut pg_sys::Node, rtable)?],
+            }))
         }
         pg_sys::NodeTag::T_CollateExpr => {
             // SAFETY: tag verified as `T_CollateExpr`; enclosing operators/aggregates
@@ -120,6 +167,7 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
                 returns_set: op.opretset,
                 result_type_oid: op.opresulttype.to_u32(),
                 left_input_type_oid: ltype.to_u32(),
+                right_input_type_oid: rtype.to_u32(),
                 input_collation_is_c: collation_is_c(op.inputcollid),
                 args,
             }))

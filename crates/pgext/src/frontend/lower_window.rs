@@ -51,6 +51,7 @@ fn contains_window_func(expr: &PgExpr) -> bool {
         PgExpr::ScalarArrayOp { lhs, elements, .. } => {
             contains_window_func(lhs) || elements.iter().any(contains_window_func)
         }
+        PgExpr::Array { elements, .. } => elements.iter().any(contains_window_func),
         PgExpr::Case {
             arg,
             when_then,

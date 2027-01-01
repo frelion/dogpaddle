@@ -84,6 +84,9 @@ pub(super) fn collect_vars_expr(expr: &PgExpr, out: &mut HashMap<i32, HashSet<i1
             collect_vars_expr(lhs, out);
             elements.iter().for_each(|e| collect_vars_expr(e, out));
         }
+        PgExpr::Array { elements, .. } => {
+            elements.iter().for_each(|e| collect_vars_expr(e, out));
+        }
         PgExpr::Case {
             arg,
             when_then,

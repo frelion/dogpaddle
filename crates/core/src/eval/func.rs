@@ -196,6 +196,18 @@ pub(super) fn eval_scalar_func(func: ScalarFunc, args: Vec<Value>) -> Result<Val
         ScalarFunc::Greatest => return eval_minmax(args, Ordering::Greater),
         ScalarFunc::Least => return eval_minmax(args, Ordering::Less),
         ScalarFunc::ConcatWs => return eval_concat_ws(args),
+        ScalarFunc::JsonbExtractPath => return super::jsonb::eval_jsonb_path(args, false),
+        ScalarFunc::JsonbExtractPathText => return super::jsonb::eval_jsonb_path(args, true),
+        ScalarFunc::JsonbExistsAny => return super::jsonb::eval_jsonb_exists_multi(args, false),
+        ScalarFunc::JsonbExistsAll => return super::jsonb::eval_jsonb_exists_multi(args, true),
+        ScalarFunc::JsonbDeleteKeys => return super::jsonb::eval_jsonb_delete_keys(args),
+        ScalarFunc::JsonbDeletePath => return super::jsonb::eval_jsonb_delete_path(args),
+        ScalarFunc::ToJsonb => {
+            let Some(v) = args.into_iter().next() else {
+                return Err(EvalError::InvalidArgument("to_jsonb expects 1 arg".into()));
+            };
+            return super::jsonb::eval_to_jsonb(v);
+        }
         _ => {}
     }
     if args.iter().any(Value::is_null) {
@@ -245,6 +257,13 @@ pub(super) fn eval_scalar_func(func: ScalarFunc, args: Vec<Value>) -> Result<Val
             extract_timestamp(field, *us)
                 .map(Value::Numeric)
                 .map_err(EvalError::InvalidArgument)
+        }
+        (ScalarFunc::JsonbTypeof, [Value::Jsonb(j)]) => Ok(super::jsonb::eval_jsonb_typeof(j)),
+        (ScalarFunc::JsonbArrayLength, [Value::Jsonb(j)]) => {
+            super::jsonb::eval_jsonb_array_length(j)
+        }
+        (ScalarFunc::JsonbStripNulls, [Value::Jsonb(j)]) => {
+            Ok(super::jsonb::eval_jsonb_strip_nulls(j))
         }
         (f, other) => Err(EvalError::TypeMismatch {
             op: "FUNC",

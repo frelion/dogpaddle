@@ -120,10 +120,18 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn is_deterministic_to_jsonb_oid(oid: u32) -> bool {
+    matches!(oid, 16 | 20 | 21 | 23 | 25 | 1042 | 1043 | 1700 | 2950 | 3802)
+}
+
 pub(super) fn validate_function(f: &PgFuncInfo) -> Result<(), String> {
-    // PG marks `concat_ws` STABLE solely because some argument types format via
-    // sessionGUCs; `lower_ops.rs` restricts arguments to strictly deterministic types.
-    let allowed_stable = f.name == "concat_ws" && f.volatile == PROVOLATILE_STABLE;
+    // PG marks `concat_ws` and `to_jsonb` STABLE solely because some argument types format
+    // via session GUCs; `lower_ops.rs` restricts arguments to strictly deterministic types.
+    let allowed_stable = (f.name == "concat_ws" && f.volatile == PROVOLATILE_STABLE)
+        || (f.name == "to_jsonb"
+            && f.volatile == PROVOLATILE_STABLE
+            && f.arg_type_oids.len() == 1
+            && is_deterministic_to_jsonb_oid(f.arg_type_oids[0]));
     if f.volatile != PROVOLATILE_IMMUTABLE && !allowed_stable {
         return Err(format!(
             "function '{}' is not IMMUTABLE (volatility='{}'); only IMMUTABLE expressions are permitted in streaming tables",
@@ -133,7 +141,9 @@ pub(super) fn validate_function(f: &PgFuncInfo) -> Result<(), String> {
     if f.returns_set {
         return Err(format!("set-returning function '{}' is not supported", f.name));
     }
-    if f.is_variadic {
+    let allowed_variadic =
+        matches!(f.name.as_str(), "jsonb_extract_path" | "jsonb_extract_path_text");
+    if f.is_variadic && !allowed_variadic {
         return Err(format!(
             "VARIADIC array call on function '{}' is not supported",
             f.name

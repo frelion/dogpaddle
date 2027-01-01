@@ -1090,6 +1090,28 @@ def test_cascading_streaming_tables(c: PgCluster) -> None:
     print("  -> PASS (3-layer chain, fan-out, diamond, refresh/pause/DROP guard, RI auto-toggle, DDL cascade)")
 
 
+def _run_query_matrix(
+    c: PgCluster,
+    queries: dict[str, str],
+    dml_sql: str,
+    label: str,
+    bad_sqls: list[str] = (),
+) -> None:
+    for q in bad_sqls:
+        c.sql(f"SELECT dogpaddle.create_streaming_table('st_{label}_bad', $q${q}$q$)", expect_error=True)
+    for name, q in queries.items():
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$)")
+    for name in queries:
+        c.wait_active(name)
+    for name, q in queries.items():
+        c.assert_equal(f"public.{name}", q, f"{label}-init-{name}")
+    c.sql(dml_sql)
+    c.catchup(list(queries))
+    for name, q in queries.items():
+        c.assert_equal(f"public.{name}", q, f"{label}-dml-{name}")
+    _drop_views(c, list(queries), f"{label} cleanup")
+
+
 def test_partitioned_topk(c: PgCluster) -> None:
     print("[P1-1] Partitioned Top-K (ROW_NUMBER() OVER ...) semantics & fail-closed guards...")
     c.sql(
@@ -1116,8 +1138,6 @@ def test_partitioned_topk(c: PgCluster) -> None:
         INSERT INTO public.ptopk_bag VALUES ('p', 100), ('p', 100), ('p', 80), ('q', 50);
         """
     )
-
-    # Fail-closed rejections.
     wrap = lambda expr, tail="WHERE rn <= 2": (
         f"SELECT * FROM (SELECT id, {expr} AS rn FROM public.ptopk_events) s {tail}"
     )
@@ -1135,9 +1155,6 @@ def test_partitioned_topk(c: PgCluster) -> None:
         wrap("ROW_NUMBER() OVER (PARTITION BY grp ORDER BY grp COLLATE \"en_US.utf8\")"),
         wrap("ROW_NUMBER() OVER (ORDER BY id) + 1"),
     ]
-    for bad_q in bad_queries:
-        c.sql(f"SELECT dogpaddle.create_streaming_table('st_pt_bad', $q${bad_q}$q$)", expect_error=True)
-
     rn_q = lambda outer, inner, cond, src="public.ptopk_events", tail="": (
         f"SELECT {outer} FROM (SELECT {inner} FROM {src}{tail}) s WHERE {cond}"
     )
@@ -1162,30 +1179,95 @@ def test_partitioned_topk(c: PgCluster) -> None:
         "pt_glob": rn_q("id, score, rn", "id, score, ROW_NUMBER() OVER (ORDER BY score DESC, id ASC) AS rn", "rn <= 3"),
         "pt_bag": rn_q("grp, score, rn", "grp, score, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC) AS rn", "rn <= 2", "public.ptopk_bag"),
     }
-    for name, q in queries.items():
-        c.sql(f"SELECT dogpaddle.create_streaming_table('{name}', $q${q}$q$)")
-    for name in queries:
-        c.wait_active(name)
-    for name, q in queries.items():
-        c.assert_equal(f"public.{name}", q, f"ptopk-init-{name}")
-
-    # Live DML: cross-partition move, rank change, deletion promoting lower ranks, emptying NULL partition.
-    c.sql(
+    _run_query_matrix(
+        c,
+        queries,
         """
         INSERT INTO public.ptopk_events VALUES (10, 'a', 1.00, 99, 'aa'), (11, 'c', 1.0, 25, 'cc');
         UPDATE public.ptopk_events SET grp = 'b', num_grp = 2.00, score = 77 WHERE id = 1;
         DELETE FROM public.ptopk_events WHERE id IN (7, 8, 9, 4);
         INSERT INTO public.ptopk_bag VALUES ('p', 120), ('q', 60);
         DELETE FROM public.ptopk_bag WHERE grp = 'p' AND score = 100;
-        """
+        """,
+        "ptopk",
+        bad_queries,
     )
-    c.catchup(list(queries))
-    for name, q in queries.items():
-        c.assert_equal(f"public.{name}", q, f"ptopk-dml-{name}")
-
-    _drop_views(c, list(queries), "ptopk cleanup")
     c.sql("DROP TABLE public.ptopk_events, public.ptopk_bag;")
     print("  -> PASS (subquery/CTE, BETWEEN/offset, residual filter, GROUP BY, NUMERIC/NULL/C-text, global, bag, fail-closed)")
+
+
+def test_jsonb_semantics(c: PgCluster) -> None:
+    print("[P2-2] JSONB type, exact NUMERIC keys, operators, functions, casts, TOAST & fail-closed...")
+    big_pad = "j" * 4500
+    c.sql(
+        f"""
+        CREATE TABLE public.jb_events (
+            id BIGINT PRIMARY KEY,
+            k JSONB,
+            payload JSONB NOT NULL,
+            note TEXT NOT NULL
+        );
+        INSERT INTO public.jb_events VALUES
+            (1, '{{"n": 1.0}}', '{{"amt": "12.50", "cnt": 3, "ok": true, "tags": ["a", "b"], "nested": {{"x": null, "y": "hi"}}, "pad": "{big_pad}"}}', 'init1'),
+            (2, '{{"n": 1.00}}', '{{"amt": "7.25", "cnt": 0, "ok": false, "tags": ["b", "c"], "nested": {{"x": 9, "y": "yo"}}}}', 'init2'),
+            (3, NULL, '{{"amt": null, "tags": [], "z": null}}', 'init3');
+        CREATE TABLE public.jb_bag (val JSONB NOT NULL);
+        ALTER TABLE public.jb_bag REPLICA IDENTITY FULL;
+        INSERT INTO public.jb_bag VALUES ('{{"n": 1.0}}'), ('{{"n": 1.00}}'), ('{{"n": 2}}');
+        CREATE TABLE public.jb_dim (dk JSONB PRIMARY KEY, label TEXT NOT NULL);
+        INSERT INTO public.jb_dim VALUES ('{{"n": 1.00}}', 'one'), ('{{"n": 2}}', 'two');
+        CREATE TABLE public.jb_old (id INT PRIMARY KEY, j JSON NOT NULL);
+        """
+    )
+    bad_sqls = [
+        "SELECT id, j FROM public.jb_old",
+        "SELECT id, jsonb_each(payload) FROM public.jb_events",
+        "SELECT id, jsonb_array_elements(payload->'tags') FROM public.jb_events",
+        "SELECT id FROM public.jb_events WHERE payload @? '$.amt'",
+        "SELECT id, to_jsonb(now()) AS tj FROM public.jb_events",
+        "SELECT id, payload FROM public.jb_events ORDER BY payload LIMIT 2",
+    ]
+    queries = {
+        "jb_ext": (
+            "SELECT id, payload->'nested'->'x' AS x_jb, payload->>'nested' AS n_txt, "
+            "payload#>'{tags, -1}' AS last_tag, payload#>>'{nested, y}' AS y_txt, "
+            "jsonb_extract_path(payload, 'nested', 'x') AS ep_jb, "
+            "jsonb_extract_path_text(payload, 'nested', 'y') AS ep_txt, "
+            "(payload->>'amt')::numeric AS amt, (payload->'cnt')::int4 AS cnt, "
+            "(payload->'ok')::bool AS ok, to_jsonb(note) AS note_jb, "
+            "jsonb_typeof(payload->'ok') AS ok_ty, "
+            "jsonb_array_length(payload->'tags') AS tlen, "
+            "jsonb_strip_nulls(payload->'nested') AS stripped "
+            "FROM public.jb_events"
+        ),
+        "jb_ops": (
+            "SELECT id, payload @> '{\"tags\": [\"b\"]}'::jsonb AS has_b, "
+            "'{\"ok\": true}'::jsonb <@ payload AS ok_in, "
+            "payload ? 'cnt' AS has_cnt, "
+            "payload ?| ARRAY['cnt', 'missing'] AS any_k, "
+            "payload ?& ARRAY['amt', 'tags'] AS all_k, "
+            "(payload || '{\"extra\": 1}'::jsonb) - 'pad' - ARRAY['z', 'missing'] #- '{nested, x}' AS mutated "
+            "FROM public.jb_events WHERE payload < '{\"z\": 9}'::jsonb"
+        ),
+        "jb_grp": "SELECT k, COUNT(*) AS cnt FROM public.jb_events GROUP BY k",
+        "jb_join": "SELECT e.id, d.label FROM public.jb_events e JOIN public.jb_dim d ON e.k = d.dk",
+        "jb_bag_v": "SELECT val FROM public.jb_bag",
+    }
+    _run_query_matrix(
+        c,
+        queries,
+        """
+        UPDATE public.jb_events SET note = 'updated_toast' WHERE id = 1;
+        INSERT INTO public.jb_events VALUES (4, '{"n": 2.00}', '{"amt": "3.00", "tags": ["d"], "cnt": 5}', 'ins4');
+        DELETE FROM public.jb_events WHERE id = 3;
+        DELETE FROM public.jb_bag WHERE ctid IN (SELECT ctid FROM public.jb_bag WHERE val::text = '{"n": 1.0}' LIMIT 1);
+        INSERT INTO public.jb_bag VALUES ('{"n": 1.00}');
+        """,
+        "jb",
+        bad_sqls,
+    )
+    c.sql("DROP TABLE public.jb_events, public.jb_bag, public.jb_dim, public.jb_old;")
+    print("  -> PASS (extraction, ops, casts, strip_nulls, TOAST patch, 1.0=1.00 GROUP BY/JOIN/bag, fail-closed)")
 
 
 def main() -> None:
@@ -1202,6 +1284,7 @@ def main() -> None:
         test_phase_c_financial_sql_and_topk(c)
         test_cascading_streaming_tables(c)
         test_partitioned_topk(c)
+        test_jsonb_semantics(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

@@ -141,6 +141,7 @@ pub struct PgOpInfo {
     pub returns_set: bool,
     pub result_type_oid: u32,
     pub left_input_type_oid: u32,
+    pub right_input_type_oid: u32,
     pub input_collation_is_c: bool,
     pub args: Vec<PgExpr>,
 }
@@ -249,6 +250,10 @@ pub enum PgExpr {
     Func(PgFuncInfo),
     Agg(PgAggInfo),
     WindowFunc(PgWindowFuncInfo),
+    Array {
+        elem_type_oid: u32,
+        elements: Vec<PgExpr>,
+    },
     ScalarArrayOp {
         op_name: String,
         volatile: u8,

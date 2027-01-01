@@ -4,15 +4,81 @@
 use dogpaddle_core::plan::{AggSpec, Expr, UnaryOp};
 use dogpaddle_core::types::Value;
 
-use crate::kernel::pg_ast::{PgExpr, PgNullTest};
+use crate::kernel::pg_ast::{PgExpr, PgFuncInfo, PgNullTest, PgOpInfo};
 
 use super::catalog_meta::pg_oid_to_type;
 use super::scope::RowScope;
 use super::lower_ops::{
-    build_bool_expr, build_op_expr, lower_bool_test, lower_func_call, lower_minmax,
-    lower_scalar_array_op, maybe_cast,
+    build_bool_expr, build_op_expr, jsonb_array_op_func, jsonb_extract_path_fn, lower_bool_test,
+    lower_func_call, lower_minmax, lower_scalar_array_op, maybe_cast,
 };
-use super::validate::{validate_aggregate, validate_operator};
+use super::validate::{validate_aggregate, validate_function, validate_operator};
+
+fn lower_jsonb_text_array_call(
+    func: dogpaddle_core::plan::ScalarFunc,
+    lhs: Expr,
+    rhs: &PgExpr,
+    mut lower_elem: impl FnMut(&PgExpr) -> Result<Expr, String>,
+) -> Result<Expr, String> {
+    if matches!(rhs, PgExpr::Const { type_oid: 1009, text: None }) {
+        return Ok(Expr::Literal(Value::Null));
+    }
+    let PgExpr::Array {
+        elem_type_oid,
+        elements,
+    } = rhs
+    else {
+        return Err(
+            "JSONB path/key operator requires a TEXT[] literal or ARRAY[...] expression"
+                .to_string(),
+        );
+    };
+    if !matches!(*elem_type_oid, 25 | 1042 | 1043) {
+        return Err(format!(
+            "JSONB path/key array must be TEXT[], got element oid={elem_type_oid}"
+        ));
+    }
+    let mut args = Vec::with_capacity(1 + elements.len());
+    args.push(lhs);
+    for elem in elements {
+        args.push(lower_elem(elem)?);
+    }
+    Ok(Expr::Func { func, args })
+}
+
+fn lower_op_shared(
+    op: &PgOpInfo,
+    mut lower_arg: impl FnMut(&PgExpr) -> Result<Expr, String>,
+) -> Result<Expr, String> {
+    validate_operator(op)?;
+    if let Some(func) = jsonb_array_op_func(op)
+        && op.args.len() == 2
+    {
+        let lhs = lower_arg(&op.args[0])?;
+        return lower_jsonb_text_array_call(func, lhs, &op.args[1], lower_arg);
+    }
+    let mut args = Vec::with_capacity(op.args.len());
+    for a in &op.args {
+        args.push(lower_arg(a)?);
+    }
+    build_op_expr(op, args)
+}
+
+fn lower_func_shared(
+    f: &PgFuncInfo,
+    mut lower_arg: impl FnMut(&PgExpr) -> Result<Expr, String>,
+) -> Result<Expr, String> {
+    validate_function(f)?;
+    if let Some(func) = jsonb_extract_path_fn(f) {
+        let lhs = lower_arg(&f.args[0])?;
+        return lower_jsonb_text_array_call(func, lhs, &f.args[1], lower_arg);
+    }
+    let mut args = Vec::with_capacity(f.args.len());
+    for a in &f.args {
+        args.push(lower_arg(a)?);
+    }
+    lower_func_call(f, args)
+}
 
 fn contains_agg(expr: &PgExpr) -> bool {
     match expr {
@@ -86,14 +152,7 @@ pub(super) fn lower_expr(
         PgExpr::CaseTest => case_arg
             .cloned()
             .ok_or_else(|| "unexpected CaseTestExpr outside CASE".to_string()),
-        PgExpr::Op(op) => {
-            validate_operator(op)?;
-            let mut args = Vec::with_capacity(op.args.len());
-            for a in &op.args {
-                args.push(lower_expr(a, scope, case_arg)?);
-            }
-            build_op_expr(op, args)
-        }
+        PgExpr::Op(op) => lower_op_shared(op, |a| lower_expr(a, scope, case_arg)),
         PgExpr::Bool { op, args } => {
             let mut lowered = Vec::with_capacity(args.len());
             for a in args {
@@ -172,12 +231,9 @@ pub(super) fn lower_expr(
             }
             lower_minmax(*is_greatest, *result_type_oid, *input_collation_is_c, lowered)
         }
-        PgExpr::Func(f) => {
-            let mut lowered = Vec::with_capacity(f.args.len());
-            for a in &f.args {
-                lowered.push(lower_expr(a, scope, case_arg)?);
-            }
-            lower_func_call(f, lowered)
+        PgExpr::Func(f) => lower_func_shared(f, |a| lower_expr(a, scope, case_arg)),
+        PgExpr::Array { .. } => {
+            Err("ARRAY expressions are only supported in IN / ANY / ALL and JSONB path/key operators".to_string())
         }
         PgExpr::ScalarArrayOp {
             op_name,
@@ -274,14 +330,7 @@ pub(super) fn lower_post_agg_expr(
             let src = pg_oid_to_type(*src_type_oid)?;
             Ok(maybe_cast(inner, src, target))
         }
-        PgExpr::Op(op) => {
-            validate_operator(op)?;
-            let mut args = Vec::with_capacity(op.args.len());
-            for a in &op.args {
-                args.push(lower_post_agg_expr(a, scope, group_by, aggs)?);
-            }
-            build_op_expr(op, args)
-        }
+        PgExpr::Op(op) => lower_op_shared(op, |a| lower_post_agg_expr(a, scope, group_by, aggs)),
         PgExpr::Bool { op, args } => {
             let mut lowered = Vec::with_capacity(args.len());
             for a in args {
@@ -355,13 +404,7 @@ pub(super) fn lower_post_agg_expr(
                 else_expr,
             })
         }
-        PgExpr::Func(f) => {
-            let mut lowered = Vec::with_capacity(f.args.len());
-            for a in &f.args {
-                lowered.push(lower_post_agg_expr(a, scope, group_by, aggs)?);
-            }
-            lower_func_call(f, lowered)
-        }
+        PgExpr::Func(f) => lower_func_shared(f, |a| lower_post_agg_expr(a, scope, group_by, aggs)),
         PgExpr::ScalarArrayOp {
             op_name,
             volatile,

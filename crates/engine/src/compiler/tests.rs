@@ -1336,3 +1336,70 @@ fn partitioned_topk_emit_rank_and_mutations() {
     assert_eq!(mv.len(), 2);
     dbsp.kill().unwrap();
 }
+
+#[test]
+fn jsonb_grouping_join_and_scale_semantics() {
+    use dogpaddle_core::types::PgJsonb;
+
+    let plan = LogicalPlan::new(
+        vec![SourceTableSpec {
+            source_id: 0,
+            schema: "public".into(),
+            table: "jb_src".into(),
+            columns: vec![
+                ColumnSpec { name: "id".into(), pg_type: PgType::Int8 },
+                ColumnSpec { name: "k".into(), pg_type: PgType::Jsonb },
+            ],
+            pk_col_indices: Some(vec![0]),
+        }],
+        vec![
+            ColumnSpec { name: "k".into(), pg_type: PgType::Jsonb },
+            ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
+        ],
+        PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![Expr::Column(1)],
+            aggs: vec![AggSpec {
+                func: AggFunc::CountStar,
+                arg: None,
+                input_type: None,
+                output_type: PgType::Int8,
+                distinct: false,
+                filter: None,
+            }],
+            output_exprs: vec![Expr::Column(0), Expr::Column(1)],
+            having: None,
+        },
+    );
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &plan).unwrap())
+        })
+        .unwrap();
+    let jb = |s: &str| Value::Jsonb(PgJsonb::parse(s).unwrap());
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), jb(r#"{"n": 1.0}"#)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), jb(r#"{"n": 1.00}"#)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), jb(r#"{"n": 2}"#)]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 2);
+    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 1}"#), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 2}"#), Value::Int64(1)])), Some(&1));
+
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(1)]) }),
+            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) }),
+        ])
+        .unwrap();
+    dbsp.transaction().unwrap();
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.len(), 1);
+    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 2}"#), Value::Int64(1)])), Some(&1));
+    dbsp.kill().unwrap();
+}

@@ -3,7 +3,7 @@
 
 use thiserror::Error;
 
-use super::{PgNumeric, Value};
+use super::{PgJsonb, PgNumeric, Value};
 
 /// Error returned when parsing or constructing a [`PgNumeric`] or [`Value`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub enum PgType {
     Timestamp,
     Timestamptz,
     Uuid,
+    Jsonb,
 }
 
 impl PgType {
@@ -51,6 +52,7 @@ impl PgType {
             1184 => Some(Self::Timestamptz),      // TIMESTAMPTZOID
             1700 => Some(Self::Numeric),          // NUMERICOID
             2950 => Some(Self::Uuid),             // UUIDOID
+            3802 => Some(Self::Jsonb),            // JSONBOID
             _ => None,
         }
     }
@@ -70,6 +72,7 @@ impl PgType {
             Self::Timestamp => "TIMESTAMP",
             Self::Timestamptz => "TIMESTAMPTZ",
             Self::Uuid => "UUID",
+            Self::Jsonb => "JSONB",
         }
     }
 
@@ -132,6 +135,7 @@ impl PgType {
                     ty: "uuid",
                     detail: format!("{text}: {e}"),
                 }),
+            Self::Jsonb => PgJsonb::parse(text).map(Value::Jsonb),
         }
     }
 }

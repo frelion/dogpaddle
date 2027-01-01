@@ -19,7 +19,8 @@ pub(super) fn array_oid_for_type(pg_type: PgType) -> PgOid {
         | PgType::Date
         | PgType::Timestamp
         | PgType::Timestamptz
-        | PgType::Uuid => PgBuiltInOids::TEXTARRAYOID,
+        | PgType::Uuid
+        | PgType::Jsonb => PgBuiltInOids::TEXTARRAYOID,
     };
     PgOid::BuiltIn(oid)
 }
@@ -79,7 +80,8 @@ pub(super) fn values_to_array_datum<'a>(
         | PgType::Date
         | PgType::Timestamp
         | PgType::Timestamptz
-        | PgType::Uuid => {
+        | PgType::Uuid
+        | PgType::Jsonb => {
             let out: Vec<Option<String>> = vals.map(Value::to_pg_text).collect();
             Ok(DatumWithOid::from(out))
         }

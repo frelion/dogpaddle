@@ -9,7 +9,7 @@ use super::extract::{cstr_to_string, list_iter_ptr, list_len, list_nth_ptr};
 use super::extract_expr::extract_expr;
 use super::types::PgExpr;
 
-fn extract_const_array_elements(c: &pg_sys::Const) -> Result<Vec<PgExpr>, String> {
+pub(super) fn extract_const_array_elements(c: &pg_sys::Const) -> Result<Vec<PgExpr>, String> {
     // SAFETY: `c.consttype` is an array type OID from a `ScalarArrayOpExpr` RHS.
     let elem_type = unsafe { pg_sys::get_element_type(c.consttype) };
     if elem_type == pg_sys::InvalidOid {
