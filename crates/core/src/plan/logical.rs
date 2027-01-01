@@ -67,6 +67,35 @@ impl LogicalPlan {
     pub fn non_null_unique_key_columns(&self) -> Option<Vec<usize>> {
         node_unique_key(&self.root, &self.sources, true)
     }
+
+    /// Return output column indices proven to be non-null from source `NOT NULL`/PK
+    /// constraints, literals, `ROW_NUMBER`, or `COALESCE`.
+    pub fn non_null_output_columns(&self) -> std::collections::HashSet<usize> {
+        node_non_null_cols(&self.root, &self.sources)
+    }
+}
+
+/// Return `true` if `plan_json` contains any persisted `Expr::Literal(Value::Numeric { .. })`
+/// lacking an explicit `dscale` field (written by DogPaddle `v0.1.1`).
+pub fn json_has_legacy_numeric_literal(plan_json: &str) -> bool {
+    fn walk(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(num)) = map.get("Numeric")
+                    && num.contains_key("digits")
+                    && num.contains_key("msb_exp")
+                    && !num.contains_key("dscale")
+                {
+                    return true;
+                }
+                map.values().any(walk)
+            }
+            serde_json::Value::Array(arr) => arr.iter().any(walk),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(plan_json)
+        .is_ok_and(|v| walk(&v))
 }
 
 /// Check whether `node` is guaranteed to emit rows with unique identity (`NULLS NOT DISTINCT`).
@@ -92,6 +121,70 @@ fn node_arity(node: &PlanNode, sources: &[SourceTableSpec]) -> Option<usize> {
             left, right_arity, ..
         } => Some(node_arity(left, sources)? + right_arity),
         PlanNode::UnionAll { inputs } => inputs.first().and_then(|n| node_arity(n, sources)),
+    }
+}
+
+fn expr_is_non_null(expr: &Expr, nn_cols: &std::collections::HashSet<usize>) -> bool {
+    match expr {
+        Expr::Column(c) => nn_cols.contains(c),
+        Expr::Literal(v) => !v.is_null(),
+        Expr::Coalesce(args) => args.iter().any(|a| expr_is_non_null(a, nn_cols)),
+        _ => false,
+    }
+}
+
+fn non_null_expr_positions(
+    exprs: &[Expr],
+    nn_cols: &std::collections::HashSet<usize>,
+) -> std::collections::HashSet<usize> {
+    exprs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| expr_is_non_null(e, nn_cols).then_some(i))
+        .collect()
+}
+
+fn node_non_null_cols(node: &PlanNode, sources: &[SourceTableSpec]) -> std::collections::HashSet<usize> {
+    use std::collections::HashSet;
+    match node {
+        PlanNode::Scan { source_id } => {
+            let mut out = HashSet::new();
+            if let Some(s) = sources.get(*source_id) {
+                out.extend(s.non_null_col_indices.iter().copied());
+                if let Some(pk) = &s.pk_col_indices {
+                    out.extend(pk.iter().copied());
+                }
+            }
+            out
+        }
+        PlanNode::Filter { input, .. } | PlanNode::Distinct { input } | PlanNode::Window { input, .. } => {
+            node_non_null_cols(input, sources)
+        }
+        PlanNode::TopK { input, emit_rank, .. } => {
+            let mut out = node_non_null_cols(input, sources);
+            if *emit_rank && let Some(arity) = node_arity(input, sources) {
+                out.insert(arity);
+            }
+            out
+        }
+        PlanNode::Project { input, exprs } => {
+            non_null_expr_positions(exprs, &node_non_null_cols(input, sources))
+        }
+        PlanNode::Join { kind, left, right, left_arity, .. } => {
+            let mut out = HashSet::new();
+            if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                out.extend(node_non_null_cols(left, sources));
+            }
+            if matches!(kind, JoinKind::Inner | JoinKind::Right) {
+                out.extend(node_non_null_cols(right, sources).into_iter().map(|c| c + left_arity));
+            }
+            out
+        }
+        PlanNode::Aggregate { input, group_by, output_exprs, .. } => {
+            let grp_nn = non_null_expr_positions(group_by, &node_non_null_cols(input, sources));
+            non_null_expr_positions(output_exprs, &grp_nn)
+        }
+        PlanNode::UnionAll { .. } => HashSet::new(),
     }
 }
 
@@ -179,12 +272,19 @@ fn node_unique_key(
             require_non_null,
         ),
         PlanNode::Aggregate {
+            input,
             group_by,
             output_exprs,
             ..
         } => {
-            if require_non_null || group_by.is_empty() {
+            if group_by.is_empty() {
                 return None;
+            }
+            if require_non_null {
+                let in_nn = node_non_null_cols(input, sources);
+                if !group_by.iter().all(|g| expr_is_non_null(g, &in_nn)) {
+                    return None;
+                }
             }
             let group_indices: Vec<usize> = (0..group_by.len()).collect();
             project_key_positions(&group_indices, output_exprs)
@@ -242,6 +342,9 @@ pub struct SourceTableSpec {
     /// - `Some(indices)`: PK-backed table (`add_input_map`, supports TOAST `'u'` patching).
     /// - `None`: non-PK bag table (`add_input_zset`, requires `REPLICA IDENTITY FULL`).
     pub pk_col_indices: Option<Vec<usize>>,
+    /// Indices into `columns` known to be `NOT NULL` in PostgreSQL (`attnotnull = true`).
+    #[serde(default)]
+    pub non_null_col_indices: Vec<usize>,
 }
 
 /// Supported join flavors.

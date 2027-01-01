@@ -5,8 +5,8 @@ use pgrx::prelude::*;
 
 use super::extract::{get_rte, list_iter_ptr, list_len, list_nth_ptr};
 use super::extract_helpers::{
-    collation_is_c, datum_to_text, expr_type_oid, extract_const_array_elements,
-    extract_scalar_array_op, get_func_name_str, get_op_name,
+    collation_is_c, datum_to_text, ensure_deterministic_collation, expr_type_oid,
+    extract_const_array_elements, extract_scalar_array_op, get_func_name_str, get_op_name,
 };
 use super::types::{
     PgAggInfo, PgBoolOp, PgBoolTest, PgExpr, PgFuncInfo, PgNullTest, PgOpInfo, PgWindowFuncInfo,
@@ -52,8 +52,10 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
     if node.is_null() {
         return Err("unexpected null expression node".to_string());
     }
-    // SAFETY: `node` is a live PG parse tree node.
-    let tag = unsafe { (*node).type_ };
+    // SAFETY: `node` is a live PG parse tree node; `exprCollation` returns `InvalidOid`
+    // for non-collatable expression types.
+    let (tag, out_coll) = unsafe { ((*node).type_, pg_sys::exprCollation(node as *const pg_sys::Node)) };
+    ensure_deterministic_collation(out_coll)?;
     match tag {
         pg_sys::NodeTag::T_Var => {
             // SAFETY: tag verified as `T_Var`.
@@ -119,7 +121,7 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
             let cv = unsafe { &*(node as *const pg_sys::CoerceViaIO) };
             let src_oid = expr_type_oid(cv.arg)?.to_u32();
             let dst_oid = cv.resulttype.to_u32();
-            let deterministic = (matches!(src_oid, 25 | 1042 | 1043)
+            let deterministic = (matches!(src_oid, 25 | 1043)
                 && matches!(dst_oid, 16 | 20 | 21 | 23 | 1700 | 2950 | 3802))
                 || (src_oid == 3802 && dst_oid == 25)
                 || (matches!(src_oid, 16 | 20 | 21 | 23 | 1700) && dst_oid == 25);
@@ -140,15 +142,16 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
             }))
         }
         pg_sys::NodeTag::T_CollateExpr => {
-            // SAFETY: tag verified as `T_CollateExpr`; enclosing operators/aggregates
-            // carry the resolved `inputcollid`.
+            // SAFETY: tag verified as `T_CollateExpr`.
             let ce = unsafe { &*(node as *const pg_sys::CollateExpr) };
+            ensure_deterministic_collation(ce.collOid)?;
             extract_expr(ce.arg as *mut pg_sys::Node, rtable)
         }
         pg_sys::NodeTag::T_CaseTestExpr => Ok(PgExpr::CaseTest),
         pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_DistinctExpr | pg_sys::NodeTag::T_NullIfExpr => {
             // SAFETY: `OpExpr`, `DistinctExpr`, and `NullIfExpr` share the exact same layout in PG.
             let op = unsafe { &*(node as *const pg_sys::OpExpr) };
+            ensure_deterministic_collation(op.inputcollid)?;
             let mut ltype = pg_sys::InvalidOid;
             let mut rtype = pg_sys::InvalidOid;
             // SAFETY: valid stack out-pointers passed to PG catalog lookup.
@@ -265,6 +268,7 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_MinMaxExpr => {
             // SAFETY: tag verified as `T_MinMaxExpr`.
             let mm = unsafe { &*(node as *const pg_sys::MinMaxExpr) };
+            ensure_deterministic_collation(mm.inputcollid)?;
             let mut args = Vec::with_capacity(list_len(mm.args));
             for arg in list_iter_ptr::<pg_sys::Node>(mm.args) {
                 args.push(extract_expr(arg, rtable)?);
@@ -279,6 +283,8 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_FuncExpr => {
             // SAFETY: tag verified as `T_FuncExpr`.
             let f = unsafe { &*(node as *const pg_sys::FuncExpr) };
+            ensure_deterministic_collation(f.inputcollid)?;
+            ensure_deterministic_collation(f.funccollid)?;
             // SAFETY: `f.funcid` is a valid PG function OID.
             let volatile = unsafe { pg_sys::func_volatile(f.funcid) as u8 };
             let mut args = Vec::with_capacity(list_len(f.args));
@@ -303,6 +309,8 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_Aggref => {
             // SAFETY: tag verified as `T_Aggref`.
             let agg = unsafe { &*(node as *const pg_sys::Aggref) };
+            ensure_deterministic_collation(agg.inputcollid)?;
+            ensure_deterministic_collation(agg.aggcollid)?;
             let mut args = Vec::with_capacity(list_len(agg.args));
             for tle_ptr in list_iter_ptr::<pg_sys::TargetEntry>(agg.args) {
                 // SAFETY: `tle_ptr` is a `TargetEntry` element of `agg.args`.
@@ -335,6 +343,8 @@ pub(super) fn extract_expr(node: *mut pg_sys::Node, rtable: *mut pg_sys::List) -
         pg_sys::NodeTag::T_WindowFunc => {
             // SAFETY: tag verified as `T_WindowFunc`.
             let wf = unsafe { &*(node as *const pg_sys::WindowFunc) };
+            ensure_deterministic_collation(wf.inputcollid)?;
+            ensure_deterministic_collation(wf.wincollid)?;
             let mut args = Vec::with_capacity(list_len(wf.args));
             for arg_ptr in list_iter_ptr::<pg_sys::Node>(wf.args) {
                 let arg_oid = expr_type_oid(arg_ptr as *mut pg_sys::Expr)?.to_u32();

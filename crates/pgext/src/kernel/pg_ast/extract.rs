@@ -83,7 +83,7 @@ fn extract_sort_clause(
             op_name: get_op_name(sgc.sortop)?,
             op_volatile,
             expr_type_oid: expr_type_oid(tle_expr)?.to_u32(),
-            collation_is_c: expr_collation_is_c(tle_expr),
+            collation_is_c: expr_collation_is_c(tle_expr)?,
         });
     }
     Ok(out)
@@ -146,6 +146,7 @@ fn extract_query_body(
         for tle_ptr in list_iter_ptr::<pg_sys::TargetEntry>(q.targetList) {
             // SAFETY: `tle_ptr` is a `TargetEntry` element of `q.targetList`.
             let tle = unsafe { &*tle_ptr };
+            expr_collation_is_c(tle.expr)?;
             if tle.resjunk {
                 continue;
             }

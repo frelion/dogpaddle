@@ -11,6 +11,7 @@ pub(crate) struct RelationMeta {
     pub relkind: String,
     pub relpersistence: String,
     pub relreplident: String,
+    pub has_inh_children: bool,
     pub pk_attnums: Vec<i16>,
     pub streaming_view_status: Option<String>,
 }
@@ -24,16 +25,18 @@ pub(super) fn pg_oid_to_type(oid: u32) -> Result<PgType, String> {
 
 pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
     let oid = pg_sys::Oid::from(relid);
-    let (schema, table, relkind, relpersistence, relreplident): (
+    let (schema, table, relkind, relpersistence, relreplident, has_inh_children): (
         String,
         String,
         String,
         String,
         String,
+        bool,
     ) = Spi::connect(|client| {
         let mut rows = client.select(
             "SELECT n.nspname::text, c.relname::text, c.relkind::text,
-                    c.relpersistence::text, c.relreplident::text
+                    c.relpersistence::text, c.relreplident::text,
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)
              FROM pg_catalog.pg_class c
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE c.oid = $1::oid",
@@ -49,6 +52,7 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
             row.get(3)?.unwrap(),
             row.get(4)?.unwrap(),
             row.get(5)?.unwrap(),
+            row.get::<bool>(6)?.unwrap_or(false),
         )))
     })
     .map_err(|e| format!("failed to inspect source relation oid={relid}: {e}"))?
@@ -106,17 +110,28 @@ pub(crate) fn load_relation_meta(relid: u32) -> Result<RelationMeta, String> {
         relkind,
         relpersistence,
         relreplident,
+        has_inh_children,
         pk_attnums,
         streaming_view_status,
     })
 }
 
-pub(crate) fn load_raw_table_columns(relid: u32) -> Result<Vec<(i16, String, u32)>, String> {
+pub(crate) struct RawTableCol {
+    pub attnum: i16,
+    pub name: String,
+    pub typoid: u32,
+    pub not_null: bool,
+    pub deterministic_collation: bool,
+}
+
+pub(crate) fn load_raw_table_columns(relid: u32) -> Result<Vec<RawTableCol>, String> {
     let oid = pg_sys::Oid::from(relid);
     Spi::connect(|client| {
         let rows = client.select(
-            "SELECT a.attnum::int2, a.attname::text, a.atttypid::oid
+            "SELECT a.attnum::int2, a.attname::text, a.atttypid::oid, a.attnotnull,
+                    COALESCE(co.collisdeterministic, true)
              FROM pg_catalog.pg_attribute a
+             LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
              WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
              ORDER BY a.attnum",
             None,
@@ -124,11 +139,13 @@ pub(crate) fn load_raw_table_columns(relid: u32) -> Result<Vec<(i16, String, u32
         )?;
         let mut out = Vec::new();
         for row in rows {
-            out.push((
-                row.get::<i16>(1)?.unwrap(),
-                row.get::<String>(2)?.unwrap(),
-                row.get::<pg_sys::Oid>(3)?.unwrap().to_u32(),
-            ));
+            out.push(RawTableCol {
+                attnum: row.get::<i16>(1)?.unwrap(),
+                name: row.get::<String>(2)?.unwrap(),
+                typoid: row.get::<pg_sys::Oid>(3)?.unwrap().to_u32(),
+                not_null: row.get::<bool>(4)?.unwrap_or(false),
+                deterministic_collation: row.get::<bool>(5)?.unwrap_or(true),
+            });
         }
         Ok::<_, spi::Error>(out)
     })
@@ -138,18 +155,24 @@ pub(crate) fn load_raw_table_columns(relid: u32) -> Result<Vec<(i16, String, u32
 pub(super) fn load_table_columns(
     relid: u32,
     attnum_filter: Option<&[i16]>,
-) -> Result<Vec<(i16, ColumnSpec)>, String> {
+) -> Result<Vec<(i16, ColumnSpec, bool)>, String> {
     let raw_cols = load_raw_table_columns(relid)?;
     let mut out = Vec::new();
-    for (attnum, name, typoid) in raw_cols {
+    for col in raw_cols {
         if let Some(wanted) = attnum_filter
-            && !wanted.contains(&attnum)
+            && !wanted.contains(&col.attnum)
         {
             continue;
         }
-        let pg_type = pg_oid_to_type(typoid)
-            .map_err(|e| format!("column '{name}' on relid {relid}: {e}"))?;
-        out.push((attnum, ColumnSpec { name, pg_type }));
+        if !col.deterministic_collation {
+            return Err(format!(
+                "column '{}' on relid {relid} uses a nondeterministic collation, which is not supported in streaming tables",
+                col.name
+            ));
+        }
+        let pg_type = pg_oid_to_type(col.typoid)
+            .map_err(|e| format!("column '{}' on relid {relid}: {e}", col.name))?;
+        out.push((col.attnum, ColumnSpec { name: col.name, pg_type }, col.not_null));
     }
     Ok(out)
 }

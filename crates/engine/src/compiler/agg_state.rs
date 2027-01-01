@@ -411,6 +411,7 @@ fn value_to_numeric(v: &Value) -> PgNumeric {
 fn cmp_distinct_key(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Numeric(x), Value::Numeric(y)) => x.cmp_value(y),
+        (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp_pg(y),
         _ => a.cmp(b),
     }
 }

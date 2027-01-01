@@ -18,23 +18,20 @@ const MAX_JSONB_DEPTH: usize = 128;
 
 /// Flat canonical PostgreSQL `JSONB` value stored as `jsonb_out` text.
 #[derive(
-    Clone,
-    Default,
-    Debug,
-    Eq,
-    PartialEq,
-    Ord,
-    PartialOrd,
-    Hash,
-    SizeOf,
-    Archive,
-    Serialize,
-    Deserialize,
-    serde::Serialize,
-    serde::Deserialize,
+    Clone, Default, Debug, Eq, PartialEq, Hash, SizeOf,
+    Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize,
 )]
-#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+#[archive_attr(derive(Eq, PartialEq))]
 pub struct PgJsonb(String);
+
+fn cmp_jsonb_text_total(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let va = JsonbVal::parse(a).expect("PgJsonb invariant guarantees valid JSON");
+    let vb = JsonbVal::parse(b).expect("PgJsonb invariant guarantees valid JSON");
+    va.cmp_pg_root(&vb).then_with(|| a.cmp(b))
+}
 
 impl PgJsonb {
     /// Parse arbitrary JSON text into canonical PG 18 `JSONB` text.
@@ -59,23 +56,35 @@ impl PgJsonb {
         val.to_pg_jsonb()
     }
 
-    /// Exact PostgreSQL 18 `jsonb` B-tree ordering.
+    /// Exact PostgreSQL 18 `compareJsonbContainers` B-tree ordering.
     pub fn cmp_pg(&self, other: &Self) -> Ordering {
         if self.0 == other.0 {
             return Ordering::Equal;
         }
-        self.to_val().cmp_pg(&other.to_val())
+        self.to_val().cmp_pg_root(&other.to_val())
     }
 }
 
+impl PartialOrd for PgJsonb {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for PgJsonb {
+    fn cmp(&self, other: &Self) -> Ordering { cmp_jsonb_text_total(&self.0, &other.0) }
+}
+impl PartialOrd for ArchivedPgJsonb {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for ArchivedPgJsonb {
+    fn cmp(&self, other: &Self) -> Ordering { cmp_jsonb_text_total(self.0.as_str(), other.0.as_str()) }
+}
 impl ArchivedPgJsonb {
     /// Compare archived `PgJsonb` against unarchived `PgJsonb` matching `PgJsonb::cmp`.
     pub fn cmp_unarchived(&self, other: &PgJsonb) -> Ordering {
-        self.0.as_str().cmp(other.0.as_str())
+        cmp_jsonb_text_total(self.0.as_str(), other.0.as_str())
     }
 }
 
-/// PostgreSQL `jsonb` string/key ordering: length first, then raw UTF-8 bytes.
+/// PostgreSQL internal `JsonbContainer` object-key storage order: `(len, bytes)`.
 pub(crate) fn cmp_pg_str(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
@@ -88,16 +97,12 @@ pub(crate) enum JsonbVal {
     Number(PgNumeric),
     String(String),
     Array(Vec<JsonbVal>),
-    /// Sorted by [`cmp_pg_str`] with unique keys.
     Object(Vec<(String, JsonbVal)>),
 }
 
 impl JsonbVal {
     pub(crate) fn parse(input: &str) -> Result<Self, ValueError> {
-        let mut p = Parser {
-            bytes: input.as_bytes(),
-            pos: 0,
-        };
+        let mut p = Parser { bytes: input.as_bytes(), pos: 0 };
         p.skip_ws();
         let val = p.parse_value(0)?;
         p.skip_ws();
@@ -139,7 +144,16 @@ impl JsonbVal {
         pairs.truncate(write);
     }
 
-    const fn pg_rank(&self) -> u8 {
+    fn root_rank(&self) -> u8 {
+        match self {
+            Self::Array(a) if a.is_empty() => 0,
+            Self::Null | Self::String(_) | Self::Number(_) | Self::Bool(_) => 1,
+            Self::Array(_) => 2,
+            Self::Object(_) => 3,
+        }
+    }
+
+    const fn nested_rank(&self) -> u8 {
         match self {
             Self::Null => 0,
             Self::String(_) => 1,
@@ -150,19 +164,35 @@ impl JsonbVal {
         }
     }
 
-    pub(crate) fn cmp_pg(&self, other: &Self) -> Ordering {
-        let ord = self.pg_rank().cmp(&other.pg_rank());
+    /// Root-level PostgreSQL 18 `compareJsonbContainers` B-tree ordering
+    /// (where root scalars are wrapped in 1-element `rawScalar = true` arrays,
+    /// placing empty `[]` (`nElems = 0`) strictly before all root scalars).
+    pub(crate) fn cmp_pg_root(&self, other: &Self) -> Ordering {
+        let ord = self.root_rank().cmp(&other.root_rank());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        match (self, other) {
+            (Self::Array(a), Self::Array(b)) => cmp_pg_arrays(a, b),
+            (Self::Object(a), Self::Object(b)) => cmp_pg_objects(a, b),
+            _ => self.cmp_pg_nested(other),
+        }
+    }
+
+    /// Nested-element PostgreSQL 18 `compareJsonbContainers` / `compareJsonbScalarValue` ordering.
+    fn cmp_pg_nested(&self, other: &Self) -> Ordering {
+        let ord = self.nested_rank().cmp(&other.nested_rank());
         if ord != Ordering::Equal {
             return ord;
         }
         match (self, other) {
             (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::String(a), Self::String(b)) => cmp_pg_str(a, b),
+            (Self::String(a), Self::String(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Self::Number(a), Self::Number(b)) => a.cmp_value(b),
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => cmp_pg_arrays(a, b),
             (Self::Object(a), Self::Object(b)) => cmp_pg_objects(a, b),
-            _ => unreachable!("matched jsonb ranks must match variants"),
+            _ => unreachable!("matched jsonb nested ranks must match variants"),
         }
     }
 
@@ -199,38 +229,29 @@ impl JsonbVal {
 }
 
 fn cmp_pg_arrays(a: &[JsonbVal], b: &[JsonbVal]) -> Ordering {
-    let len_ord = a.len().cmp(&b.len());
-    if len_ord != Ordering::Equal {
-        return len_ord;
-    }
-    for (ea, eb) in a.iter().zip(b.iter()) {
-        let ord = ea.cmp_pg(eb);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
+    a.len().cmp(&b.len()).then_with(|| {
+        a.iter()
+            .zip(b.iter())
+            .map(|(ea, eb)| ea.cmp_pg_nested(eb))
+            .find(|&ord| ord != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    })
 }
 
 fn cmp_pg_objects(a: &[(String, JsonbVal)], b: &[(String, JsonbVal)]) -> Ordering {
-    let len_ord = a.len().cmp(&b.len());
-    if len_ord != Ordering::Equal {
-        return len_ord;
-    }
-    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
-        let ord = cmp_pg_str(ka, kb).then_with(|| va.cmp_pg(vb));
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
+    a.len().cmp(&b.len()).then_with(|| {
+        a.iter()
+            .zip(b.iter())
+            .map(|((ka, va), (kb, vb))| {
+                ka.as_bytes().cmp(kb.as_bytes()).then_with(|| va.cmp_pg_nested(vb))
+            })
+            .find(|&ord| ord != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    })
 }
 
 fn jsonb_err(msg: impl Into<String>) -> ValueError {
-    ValueError::InvalidValue {
-        ty: "jsonb",
-        detail: msg.into(),
-    }
+    ValueError::InvalidValue { ty: "jsonb", detail: msg.into() }
 }
 
 fn write_json_string(s: &str, out: &mut String) {

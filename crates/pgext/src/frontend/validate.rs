@@ -57,7 +57,7 @@ pub(super) fn validate_query_flags(q: &PgQuery) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject non-regular, non-permanent, or non-PK tables missing `REPLICA IDENTITY FULL`.
+/// Reject non-regular, non-permanent, inheritance-parent, or invalid-replica-identity tables.
 pub(super) fn validate_source_relation(meta: &RelationMeta) -> Result<(), String> {
     if meta.relkind != "r" {
         return Err(format!(
@@ -71,6 +71,12 @@ pub(super) fn validate_source_relation(meta: &RelationMeta) -> Result<(), String
             meta.schema, meta.table, meta.relpersistence
         ));
     }
+    if meta.has_inh_children {
+        return Err(format!(
+            "source table {}.{} has inheritance child table(s); PostgreSQL table inheritance is not supported",
+            meta.schema, meta.table
+        ));
+    }
     if let Some(st) = &meta.streaming_view_status {
         if matches!(st.as_str(), "dropping" | "invalid") {
             return Err(format!(
@@ -80,10 +86,17 @@ pub(super) fn validate_source_relation(meta: &RelationMeta) -> Result<(), String
         }
         return Ok(());
     }
-    if meta.pk_attnums.is_empty() && meta.relreplident != "f" {
+    if meta.pk_attnums.is_empty() {
+        if meta.relreplident != "f" {
+            return Err(format!(
+                "source table {}.{} has no PRIMARY KEY and does not have REPLICA IDENTITY FULL (current='{}'); add a PRIMARY KEY or run `ALTER TABLE {}.{} REPLICA IDENTITY FULL`",
+                meta.schema, meta.table, meta.relreplident, meta.schema, meta.table
+            ));
+        }
+    } else if !matches!(meta.relreplident.as_str(), "d" | "f") {
         return Err(format!(
-            "source table {}.{} has no PRIMARY KEY and does not have REPLICA IDENTITY FULL (current='{}'); add a PRIMARY KEY or run `ALTER TABLE {}.{} REPLICA IDENTITY FULL`",
-            meta.schema, meta.table, meta.relreplident, meta.schema, meta.table
+            "source table {}.{} has unsupported REPLICA IDENTITY '{}' (requires DEFAULT or FULL)",
+            meta.schema, meta.table, meta.relreplident
         ));
     }
     Ok(())
@@ -99,7 +112,7 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
     pg_oid_to_type(op.result_type_oid)?;
 
     if matches!(op.name.as_str(), "<" | "<=" | ">" | ">=") {
-        let is_text_input = matches!(op.left_input_type_oid, 25 | 1042 | 1043);
+        let is_text_input = matches!(op.left_input_type_oid, 25 | 1043);
         if is_text_input && !op.input_collation_is_c {
             return Err(format!(
                 "text ordering operator '{}' with non-C collation is rejected for deterministic IVM",
@@ -111,7 +124,7 @@ pub(super) fn validate_operator(op: &PgOpInfo) -> Result<(), String> {
 }
 
 pub(super) fn is_deterministic_to_jsonb_oid(oid: u32) -> bool {
-    matches!(oid, 16 | 20 | 21 | 23 | 25 | 1042 | 1043 | 1700 | 2950 | 3802)
+    matches!(oid, 16 | 20 | 21 | 23 | 25 | 1043 | 1700 | 2950 | 3802)
 }
 
 pub(super) fn validate_function(f: &PgFuncInfo) -> Result<(), String> {

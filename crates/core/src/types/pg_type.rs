@@ -41,18 +41,18 @@ impl PgType {
     /// Built-in OIDs are stable across PostgreSQL releases (`pg_type.dat`).
     pub const fn from_pg_oid(oid: u32) -> Option<Self> {
         match oid {
-            16 => Some(Self::Bool),               // BOOLOID
-            17 => Some(Self::Bytea),              // BYTEAOID
-            20 => Some(Self::Int8),               // INT8OID
-            21 => Some(Self::Int2),               // INT2OID
-            23 => Some(Self::Int4),               // INT4OID
-            25 | 1042 | 1043 => Some(Self::Text), // TEXTOID, BPCHAROID, VARCHAROID
-            1082 => Some(Self::Date),             // DATEOID
-            1114 => Some(Self::Timestamp),        // TIMESTAMPOID
-            1184 => Some(Self::Timestamptz),      // TIMESTAMPTZOID
-            1700 => Some(Self::Numeric),          // NUMERICOID
-            2950 => Some(Self::Uuid),             // UUIDOID
-            3802 => Some(Self::Jsonb),            // JSONBOID
+            16 => Some(Self::Bool),          // BOOLOID
+            17 => Some(Self::Bytea),         // BYTEAOID
+            20 => Some(Self::Int8),          // INT8OID
+            21 => Some(Self::Int2),          // INT2OID
+            23 => Some(Self::Int4),          // INT4OID
+            25 | 1043 => Some(Self::Text),   // TEXTOID, VARCHAROID (BPCHAR 1042 rejected fail-closed)
+            1082 => Some(Self::Date),        // DATEOID
+            1114 => Some(Self::Timestamp),   // TIMESTAMPOID
+            1184 => Some(Self::Timestamptz), // TIMESTAMPTZOID
+            1700 => Some(Self::Numeric),     // NUMERICOID
+            2950 => Some(Self::Uuid),        // UUIDOID
+            3802 => Some(Self::Jsonb),       // JSONBOID
             _ => None,
         }
     }

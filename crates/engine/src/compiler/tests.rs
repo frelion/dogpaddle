@@ -45,6 +45,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                     ColumnSpec { name: "bio".into(), pg_type: PgType::Text },
                 ],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             },
             SourceTableSpec {
                 source_id: 1,
@@ -57,6 +58,7 @@ fn randomized_differential_dynamic_inner_join_where_group_by() {
                     ColumnSpec { name: "amount".into(), pg_type: PgType::Numeric },
                 ],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             },
         ],
         output_columns: vec![
@@ -269,6 +271,7 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
                     ColumnSpec { name: "k".into(), pg_type: PgType::Int8 },
                 ],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             },
             SourceTableSpec {
                 source_id: 1,
@@ -280,6 +283,7 @@ fn dynamic_left_join_with_null_keys_and_retractions() {
                     ColumnSpec { name: "val".into(), pg_type: PgType::Text },
                 ],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             },
         ],
         output_columns: vec![
@@ -421,6 +425,7 @@ fn dynamic_global_aggregate_and_bag_union_distinct() {
             table: "bag_t".into(),
             columns: vec![ColumnSpec { name: "v".into(), pg_type: PgType::Int4 }],
             pk_col_indices: None,
+                non_null_col_indices: Vec::new(),
         }],
         output_columns: vec![
             ColumnSpec { name: "cnt".into(), pg_type: PgType::Int8 },
@@ -528,6 +533,7 @@ fn having_grouped_and_global_aggregates() {
             ColumnSpec { name: "v".into(), pg_type: PgType::Int4 },
         ],
         pk_col_indices: None,
+                non_null_col_indices: Vec::new(),
     };
     let count_agg = AggSpec {
         func: AggFunc::CountStar,
@@ -655,6 +661,7 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
                 ColumnSpec { name: "lk".into(), pg_type: PgType::Int8 },
             ],
             pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
         },
         SourceTableSpec {
             source_id: 1,
@@ -665,6 +672,7 @@ fn right_and_full_outer_join_with_null_keys_and_retractions() {
                 ColumnSpec { name: "rk".into(), pg_type: PgType::Int8 },
             ],
             pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
         },
     ];
     let out_cols = vec![
@@ -750,6 +758,7 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
             })
             .collect(),
         pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
     };
 
     // 1. UPDATE 1.0 -> 1.00 must NOT cancel in OrdZSet; v / 3 updates with dscale.
@@ -1017,6 +1026,7 @@ fn filter_bool_aggs_and_topk_semantics() {
                 })
                 .collect(),
             pk_col_indices: pk,
+                non_null_col_indices: Vec::new(),
         }
     };
 
@@ -1204,6 +1214,7 @@ fn partitioned_topk_emit_rank_and_mutations() {
                 .map(|(n, t)| ColumnSpec { name: n.into(), pg_type: t })
                 .collect(),
             pk_col_indices: pk,
+                non_null_col_indices: Vec::new(),
         }
     };
 
@@ -1351,6 +1362,7 @@ fn jsonb_grouping_join_and_scale_semantics() {
                 ColumnSpec { name: "k".into(), pg_type: PgType::Jsonb },
             ],
             pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
         }],
         vec![
             ColumnSpec { name: "k".into(), pg_type: PgType::Jsonb },
@@ -1421,6 +1433,7 @@ fn window_lag_lead_running_and_sliding_frames() {
             ColumnSpec { name: "val".into(), pg_type: PgType::Int4 },
         ],
         pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
     }];
     let ord_spec = vec![SortKeySpec { expr: Expr::Column(2), desc: false, nulls_first: false }];
     let sum_spec = AggSpec {
@@ -1575,6 +1588,7 @@ fn window_first_and_last_value_frames() {
             ColumnSpec { name: "v".into(), pg_type: PgType::Int4 },
         ],
         pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
     }];
     let ord = vec![SortKeySpec { expr: Expr::Column(2), desc: false, nulls_first: false }];
     let fv = WindowFuncSpec::FirstValue { expr: Expr::Column(3) };

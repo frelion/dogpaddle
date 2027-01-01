@@ -128,6 +128,7 @@ pub(super) fn extract_scalar_array_op(
     unsafe { pg_sys::op_input_types(op.opno, &mut ltype, &mut rtype) };
     // SAFETY: `op.opno` is a valid operator OID.
     let volatile = unsafe { pg_sys::op_volatile(op.opno) as u8 };
+    ensure_deterministic_collation(op.inputcollid)?;
     Ok(PgExpr::ScalarArrayOp {
         op_name: get_op_name(op.opno)?,
         volatile,
@@ -137,6 +138,27 @@ pub(super) fn extract_scalar_array_op(
         lhs: Box::new(lhs),
         elements,
     })
+}
+
+pub(super) fn ensure_deterministic_collation(collid: pg_sys::Oid) -> Result<(), String> {
+    if collid == pg_sys::InvalidOid
+        || collid == pg_sys::C_COLLATION_OID
+        || collid.to_u32() == 951
+    {
+        return Ok(());
+    }
+    // SAFETY: `collid` is a valid collation OID from an analyzed PG query node;
+    // `pg_newlocale_from_collation` returns a cached `pg_locale_t` owned by PG.
+    let deterministic = unsafe {
+        let loc = pg_sys::pg_newlocale_from_collation(collid);
+        !loc.is_null() && (*loc).deterministic
+    };
+    if !deterministic {
+        return Err(
+            "nondeterministic collation is not supported in streaming tables".to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn collation_is_c(collid: pg_sys::Oid) -> bool {
@@ -154,13 +176,14 @@ pub(super) fn collation_is_c(collid: pg_sys::Oid) -> bool {
     }
 }
 
-pub(super) fn expr_collation_is_c(expr: *mut pg_sys::Expr) -> bool {
+pub(super) fn expr_collation_is_c(expr: *mut pg_sys::Expr) -> Result<bool, String> {
     if expr.is_null() {
-        return false;
+        return Ok(false);
     }
     // SAFETY: `expr` is non-null.
     let collid = unsafe { pg_sys::exprCollation(expr as *const pg_sys::Node) };
-    collation_is_c(collid)
+    ensure_deterministic_collation(collid)?;
+    Ok(collation_is_c(collid))
 }
 
 pub(super) fn datum_to_text(typoid: pg_sys::Oid, datum: pg_sys::Datum) -> Result<String, String> {

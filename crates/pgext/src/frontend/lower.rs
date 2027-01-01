@@ -14,17 +14,16 @@ use crate::kernel::pg_ast::{
 use super::catalog_meta::{load_relation_meta, load_table_columns, pg_oid_to_type};
 use super::lower_expr::{lower_expr, lower_post_agg_expr};
 use super::lower_helpers::{
-    build_output_col, collect_select_needed, flatten_and, lower_group_by_clause,
-    try_extract_equi_pair,
+    build_output_col, flatten_and, lower_group_by_clause, try_extract_equi_pair,
 };
 use super::lower_topk::{apply_distinct_and_topk, parse_topk_bounds, setop_order_by, wrap_topk};
 use super::lower_window::{
     collect_window_junk, extract_rank_bounds, inspect_windowed_subquery, wrap_window_topk,
 };
-use super::scope::RowScope;
+use super::scope::{RowScope, collect_query_source_attnums};
 use super::validate::{validate_query_flags, validate_source_relation};
 
-#[derive(Default)]
+/// Immutable Phase-2 lowering context holding frozen [`SourceTableSpec`] layouts.
 pub(super) struct LowerCtx {
     sources: Vec<SourceTableSpec>,
     relid_to_source_id: HashMap<u32, usize>,
@@ -32,77 +31,84 @@ pub(super) struct LowerCtx {
 }
 
 pub(super) fn lower_root_query(q: &PgQuery) -> Result<LogicalPlan, String> {
-    let mut ctx = LowerCtx::default();
+    let ctx = LowerCtx::freeze_for_root_query(q)?;
     let (root, output_columns) = ctx.lower_query(q)?;
     Ok(LogicalPlan::new(ctx.sources, output_columns, root))
 }
 
 impl LowerCtx {
-    fn register_source(&mut self, relid: u32, needed: &HashSet<i16>) -> Result<usize, String> {
-        if let Some(&existing_id) = self.relid_to_source_id.get(&relid) {
-            let missing: Vec<i16> = needed
-                .iter()
-                .copied()
-                .filter(|a| !self.source_attnum_to_idx[existing_id].contains_key(a))
-                .collect();
-            if !missing.is_empty() {
-                for (att, col) in load_table_columns(relid, Some(&missing))? {
-                    let idx = self.sources[existing_id].columns.len();
-                    self.sources[existing_id].columns.push(col);
-                    self.source_attnum_to_idx[existing_id].insert(att, idx);
+    fn freeze_for_root_query(q: &PgQuery) -> Result<Self, String> {
+        let mut order = Vec::new();
+        let mut cols_by_relid = HashMap::new();
+        collect_query_source_attnums(q, &mut order, &mut cols_by_relid)?;
+
+        let mut sources = Vec::with_capacity(order.len());
+        let mut relid_to_source_id = HashMap::with_capacity(order.len());
+        let mut source_attnum_to_idx = Vec::with_capacity(order.len());
+
+        for relid in order {
+            let needed = cols_by_relid
+                .get(&relid)
+                .expect("ordered relid must exist in cols_by_relid");
+            let meta = load_relation_meta(relid)?;
+            validate_source_relation(&meta)?;
+
+            let (selected, pk_col_indices) = if !meta.pk_attnums.is_empty() {
+                let mut want: Vec<i16> = meta
+                    .pk_attnums
+                    .iter()
+                    .copied()
+                    .chain(needed.iter().copied())
+                    .collect();
+                want.sort_unstable();
+                want.dedup();
+                let loaded = load_table_columns(relid, Some(&want))?;
+                let pk_indices = meta
+                    .pk_attnums
+                    .iter()
+                    .map(|pk_att| {
+                        loaded
+                            .iter()
+                            .position(|(att, _, _)| att == pk_att)
+                            .expect("PK attnum must be loaded")
+                    })
+                    .collect();
+                (loaded, Some(pk_indices))
+            } else {
+                (load_table_columns(relid, None)?, None)
+            };
+
+            let source_id = sources.len();
+            let mut attnum_map = HashMap::with_capacity(selected.len());
+            let mut columns = Vec::with_capacity(selected.len());
+            let mut non_null_col_indices = Vec::new();
+            for (idx, (attnum, col, nn)) in selected.into_iter().enumerate() {
+                attnum_map.insert(attnum, idx);
+                if nn {
+                    non_null_col_indices.push(idx);
                 }
+                columns.push(col);
             }
-            return Ok(existing_id);
+            sources.push(SourceTableSpec {
+                source_id,
+                schema: meta.schema,
+                table: meta.table,
+                columns,
+                pk_col_indices,
+                non_null_col_indices,
+            });
+            relid_to_source_id.insert(relid, source_id);
+            source_attnum_to_idx.push(attnum_map);
         }
 
-        let meta = load_relation_meta(relid)?;
-        validate_source_relation(&meta)?;
-
-        let (selected, pk_col_indices) = if !meta.pk_attnums.is_empty() {
-            let mut want: Vec<i16> = meta
-                .pk_attnums
-                .iter()
-                .copied()
-                .chain(needed.iter().copied())
-                .collect();
-            want.sort_unstable();
-            want.dedup();
-            let loaded = load_table_columns(relid, Some(&want))?;
-            let pk_indices = meta
-                .pk_attnums
-                .iter()
-                .map(|pk_att| {
-                    loaded
-                        .iter()
-                        .position(|(att, _)| att == pk_att)
-                        .expect("PK attnum must be loaded")
-                })
-                .collect();
-            (loaded, Some(pk_indices))
-        } else {
-            (load_table_columns(relid, None)?, None)
-        };
-
-        let source_id = self.sources.len();
-        let mut attnum_map = HashMap::with_capacity(selected.len());
-        let mut columns = Vec::with_capacity(selected.len());
-        for (idx, (attnum, col)) in selected.into_iter().enumerate() {
-            attnum_map.insert(attnum, idx);
-            columns.push(col);
-        }
-        self.sources.push(SourceTableSpec {
-            source_id,
-            schema: meta.schema,
-            table: meta.table,
-            columns,
-            pk_col_indices,
-        });
-        self.relid_to_source_id.insert(relid, source_id);
-        self.source_attnum_to_idx.push(attnum_map);
-        Ok(source_id)
+        Ok(Self {
+            sources,
+            relid_to_source_id,
+            source_attnum_to_idx,
+        })
     }
 
-    fn lower_query(&mut self, q: &PgQuery) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
+    fn lower_query(&self, q: &PgQuery) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
         validate_query_flags(q)?;
         let topk_bounds = parse_topk_bounds(q)?;
         match &q.body {
@@ -120,7 +126,7 @@ impl LowerCtx {
     }
 
     fn lower_setop_query(
-        &mut self,
+        &self,
         has_distinct: bool,
         setop: &PgSetOp,
         output_columns: &[PgOutputColumn],
@@ -194,7 +200,7 @@ impl LowerCtx {
     }
 
     fn lower_setop_node(
-        &mut self,
+        &self,
         node: &PgSetOp,
         expected: &[ColumnSpec],
     ) -> Result<PlanNode, String> {
@@ -231,7 +237,7 @@ impl LowerCtx {
 
     #[allow(clippy::too_many_arguments)]
     fn lower_select_core(
-        &mut self,
+        &self,
         has_aggs: bool,
         from_list: &[PgFromNode],
         where_qual: Option<&PgExpr>,
@@ -251,9 +257,7 @@ impl LowerCtx {
             );
         }
 
-        let needed = collect_select_needed(&from_list[0], where_qual, having_qual, target_list);
-        let (mut plan, scope) =
-            self.lower_from_with_where(&from_list[0], where_qual, &needed)?;
+        let (mut plan, scope) = self.lower_from_with_where(&from_list[0], where_qual)?;
 
         let is_agg = has_aggs || !group_clause.is_empty() || having_qual.is_some();
         let mut output_columns = Vec::new();
@@ -295,10 +299,9 @@ impl LowerCtx {
     }
 
     pub(super) fn lower_from_with_where(
-        &mut self,
+        &self,
         from: &PgFromNode,
         where_qual: Option<&PgExpr>,
-        needed: &HashMap<i32, HashSet<i16>>,
     ) -> Result<(PlanNode, RowScope), String> {
         if let PgFromNode::Subquery { rtindex, query } = from
             && query.has_window_funcs
@@ -321,7 +324,7 @@ impl LowerCtx {
             }
             return Ok((sub_plan, scope));
         }
-        let (mut plan, scope) = self.lower_from(from, needed)?;
+        let (mut plan, scope) = self.lower_from(from)?;
         if let Some(wq) = where_qual {
             plan = PlanNode::Filter {
                 input: Box::new(plan),
@@ -332,7 +335,7 @@ impl LowerCtx {
     }
 
     fn lower_simple_select(
-        &mut self,
+        &self,
         q: &PgQuery,
         topk_bounds: Option<(usize, usize)>,
     ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
@@ -369,11 +372,7 @@ impl LowerCtx {
         Ok((plan, output_columns))
     }
 
-    fn lower_from(
-        &mut self,
-        node: &PgFromNode,
-        needed: &HashMap<i32, HashSet<i16>>,
-    ) -> Result<(PlanNode, RowScope), String> {
+    fn lower_from(&self, node: &PgFromNode) -> Result<(PlanNode, RowScope), String> {
         match node {
             PgFromNode::Relation {
                 rtindex,
@@ -383,9 +382,11 @@ impl LowerCtx {
                 if *has_tablesample {
                     return Err("TABLESAMPLE is not supported".to_string());
                 }
-                let empty = HashSet::new();
-                let source_id =
-                    self.register_source(*relid, needed.get(rtindex).unwrap_or(&empty))?;
+                let source_id = self
+                    .relid_to_source_id
+                    .get(relid)
+                    .copied()
+                    .ok_or_else(|| format!("internal planner error: unfrozen source relid={relid}"))?;
                 let arity = self.sources[source_id].columns.len();
                 let scope = RowScope::single_relation(
                     *rtindex,
@@ -421,8 +422,8 @@ impl LowerCtx {
                         "CROSS JOIN / JOIN without ON condition is not supported".to_string()
                     );
                 };
-                let (l_plan, l_scope) = self.lower_from(left, needed)?;
-                let (r_plan, r_scope) = self.lower_from(right, needed)?;
+                let (l_plan, l_scope) = self.lower_from(left)?;
+                let (r_plan, r_scope) = self.lower_from(right)?;
                 let combined = RowScope::concat(&l_scope, &r_scope);
 
                 let mut conjuncts = Vec::new();

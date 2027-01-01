@@ -24,9 +24,7 @@ use super::lower::LowerCtx;
 use super::lower_expr::{
     lower_expr, lower_expr_with_windows, lower_post_agg_expr, lower_post_agg_with_windows,
 };
-use super::lower_helpers::{
-    build_output_col, collect_select_needed, find_ref_tle, lower_group_by_clause,
-};
+use super::lower_helpers::{build_output_col, find_ref_tle, lower_group_by_clause};
 use super::lower_topk::{apply_distinct_and_topk, parse_const_nonneg_usize, select_sort_entries, validate_sort_item};
 use super::lower_window::contains_window_func;
 use super::scope::RowScope;
@@ -345,7 +343,7 @@ fn lower_window_stage(
 }
 
 pub(super) fn lower_windowed_select(
-    ctx: &mut LowerCtx,
+    ctx: &LowerCtx,
     q: &PgQuery,
     topk_bounds: Option<(usize, usize)>,
 ) -> Result<(PlanNode, Vec<ColumnSpec>), String> {
@@ -377,8 +375,7 @@ pub(super) fn lower_windowed_select(
         return Err("SELECT must project at least one output column".to_string());
     }
 
-    let needed = collect_select_needed(&from_list[0], where_qual.as_ref(), having_qual.as_ref(), target_list);
-    let (mut plan, scope) = ctx.lower_from_with_where(&from_list[0], where_qual.as_ref(), &needed)?;
+    let (mut plan, scope) = ctx.lower_from_with_where(&from_list[0], where_qual.as_ref())?;
 
     let mut output_columns = Vec::with_capacity(visible_tles.len());
     let mut seen_names = HashSet::new();

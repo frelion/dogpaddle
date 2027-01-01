@@ -30,7 +30,7 @@ fn lower_jsonb_text_array_call(
                 .to_string(),
         );
     };
-    if !matches!(*elem_type_oid, 25 | 1042 | 1043) {
+    if !matches!(*elem_type_oid, 25 | 1043) {
         return Err(format!("JSONB path/key array must be TEXT[], got element oid={elem_type_oid}"));
     }
     let mut args = Vec::with_capacity(1 + elements.len());

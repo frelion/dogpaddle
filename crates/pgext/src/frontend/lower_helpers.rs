@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use dogpaddle_core::plan::{ColumnSpec, Expr};
 use dogpaddle_core::types::PgType;
 
-use crate::kernel::pg_ast::{PgBoolOp, PgExpr, PgFromNode, PgOpInfo, PgTargetEntry};
+use crate::kernel::pg_ast::{PgBoolOp, PgExpr, PgOpInfo, PgTargetEntry};
 
 use super::catalog_meta::pg_oid_to_type;
 use super::lower_expr::lower_expr;
-use super::scope::{RowScope, collect_vars_expr, collect_vars_from};
+use super::scope::{RowScope, collect_vars_expr};
 
 pub(super) fn find_ref_tle<'a>(
     target_list: &'a [PgTargetEntry],
@@ -20,26 +20,6 @@ pub(super) fn find_ref_tle<'a>(
         .iter()
         .find(|t| t.ressortgroupref == sgref)
         .ok_or_else(|| format!("missing TargetEntry for {label} ressortgroupref={sgref}"))
-}
-
-pub(super) fn collect_select_needed(
-    from: &PgFromNode,
-    where_qual: Option<&PgExpr>,
-    having_qual: Option<&PgExpr>,
-    target_list: &[PgTargetEntry],
-) -> HashMap<i32, HashSet<i16>> {
-    let mut needed: HashMap<i32, HashSet<i16>> = HashMap::new();
-    collect_vars_from(from, &mut needed);
-    if let Some(wq) = where_qual {
-        collect_vars_expr(wq, &mut needed);
-    }
-    if let Some(hq) = having_qual {
-        collect_vars_expr(hq, &mut needed);
-    }
-    for tle in target_list {
-        collect_vars_expr(&tle.expr, &mut needed);
-    }
-    needed
 }
 
 pub(super) fn lower_group_by_clause(
@@ -95,7 +75,12 @@ pub(super) fn try_extract_equi_pair(
     let PgExpr::Op(op) = qual else {
         return Ok(None);
     };
-    if op.is_distinct || op.name != "=" || op.args.len() != 2 {
+    if op.is_distinct
+        || op.is_nullif
+        || op.name != "="
+        || op.result_type_oid != 16
+        || op.args.len() != 2
+    {
         return Ok(None);
     }
     let (lhs, rhs) = (&op.args[0], &op.args[1]);
@@ -172,9 +157,7 @@ fn expr_type_oid_of(expr: &PgExpr) -> Result<u32, String> {
         PgExpr::Func(f) => Ok(f.result_type_oid),
         PgExpr::Agg(a) => Ok(a.result_type_oid),
         PgExpr::WindowFunc(w) => Ok(w.result_type_oid),
-        PgExpr::Array { elem_type_oid, .. } if matches!(*elem_type_oid, 25 | 1042 | 1043) => {
-            Ok(1009)
-        }
+        PgExpr::Array { elem_type_oid, .. } if matches!(*elem_type_oid, 25 | 1043) => Ok(1009),
         PgExpr::Bool { .. }
         | PgExpr::NullTest { .. }
         | PgExpr::BoolTest { .. }

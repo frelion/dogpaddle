@@ -28,12 +28,13 @@ pub fn create_streaming_table(target_name_raw: &str, query_sql: &str) -> Result<
 
     let target_q = quote_qualified(&tgt_schema, &tgt_table);
     let pk_cols = plan.non_null_unique_key_columns();
+    let nn_cols = plan.non_null_output_columns();
     let mut col_defs: Vec<String> = plan
         .output_columns
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let nn = if pk_cols.as_ref().is_some_and(|pk| pk.contains(&i)) {
+            let nn = if nn_cols.contains(&i) || pk_cols.as_ref().is_some_and(|pk| pk.contains(&i)) {
                 " NOT NULL"
             } else {
                 ""
@@ -297,40 +298,37 @@ pub fn request_resume_view(view_name_raw: &str) -> Result<bool, String> {
 fn is_single_source_compatible(
     src: &dogpaddle_core::plan::SourceTableSpec,
     meta: &crate::frontend::RelationMeta,
-    raw_cols: &[(i16, String, u32)],
+    raw_cols: &[crate::frontend::RawTableCol],
 ) -> bool {
     use dogpaddle_core::types::PgType;
 
     if meta.relkind != "r"
         || meta.relpersistence != "p"
+        || meta.has_inh_children
         || meta.schema != src.schema
         || meta.table != src.table
     {
         return false;
     }
     for expected in &src.columns {
-        let Some((_, _, typoid)) = raw_cols.iter().find(|(_, name, _)| name == &expected.name)
-        else {
+        let Some(rc) = raw_cols.iter().find(|c| c.name == expected.name) else {
             return false;
         };
-        if PgType::from_pg_oid(*typoid) != Some(expected.pg_type) {
+        if !rc.deterministic_collation || PgType::from_pg_oid(rc.typoid) != Some(expected.pg_type) {
             return false;
         }
     }
     let Some(pk_idxs) = &src.pk_col_indices else {
         return meta.relreplident == "f";
     };
-    if meta.relreplident == "f" {
-        return true;
-    }
-    if meta.relreplident != "d" || meta.pk_attnums.len() != pk_idxs.len() {
+    if !matches!(meta.relreplident.as_str(), "d" | "f") || meta.pk_attnums.len() != pk_idxs.len() {
         return false;
     }
     meta.pk_attnums.iter().zip(pk_idxs.iter()).all(|(&att, &idx)| {
         raw_cols
             .iter()
-            .find(|(a, _, _)| *a == att)
-            .is_some_and(|(_, name, _)| name == &src.columns[idx].name)
+            .find(|c| c.attnum == att)
+            .is_some_and(|c| c.name == src.columns[idx].name)
     })
 }
 
@@ -340,17 +338,38 @@ fn check_source_ddl_compatible(def_json_str: &str, relid: u32) -> Result<bool, S
     let plan = LogicalPlan::from_json(def_json_str)?;
     let meta = crate::frontend::load_relation_meta(relid)?;
     let raw_cols = crate::frontend::load_raw_table_columns(relid)?;
-    let matching: Vec<_> = plan
-        .sources
-        .iter()
-        .filter(|s| s.schema == meta.schema && s.table == meta.table)
-        .collect();
-    if matching.is_empty() {
+    let mut live_plan = plan.clone();
+    let mut matched = false;
+    for src in &mut live_plan.sources {
+        if src.schema == meta.schema && src.table == meta.table {
+            matched = true;
+            if !is_single_source_compatible(src, &meta, &raw_cols) {
+                return Ok(false);
+            }
+            src.non_null_col_indices = src
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, col)| {
+                    raw_cols
+                        .iter()
+                        .find(|c| c.name == col.name)
+                        .and_then(|c| c.not_null.then_some(i))
+                })
+                .collect();
+        }
+    }
+    if !matched {
         return Ok(false);
     }
-    Ok(matching
-        .into_iter()
-        .all(|src| is_single_source_compatible(src, &meta, &raw_cols)))
+    if let Some(expected_pk) = plan.non_null_unique_key_columns()
+        && live_plan.non_null_unique_key_columns().as_ref() != Some(&expected_pk)
+    {
+        return Ok(false);
+    }
+    Ok(plan
+        .non_null_output_columns()
+        .is_subset(&live_plan.non_null_output_columns()))
 }
 
 /// Fail-closed check whether an `ALTER TABLE` on `relid` keeps `def_json_str` compatible.

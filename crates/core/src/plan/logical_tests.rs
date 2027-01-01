@@ -88,6 +88,7 @@ fn src(id: usize, ncols: usize, pk: Option<Vec<usize>>) -> SourceTableSpec {
         table: format!("t{id}"),
         columns: (0..ncols).map(|i| col(&format!("c{i}"), PgType::Int8)).collect(),
         pk_col_indices: pk,
+        non_null_col_indices: Vec::new(),
     }
 }
 
@@ -399,4 +400,31 @@ fn non_null_unique_key_columns_checks_nullability() {
         emit_rank: true,
     };
     assert_eq!(plan_of(topk_part).non_null_unique_key_columns(), None);
+}
+
+#[test]
+fn non_null_group_by_and_legacy_numeric_detector() {
+    let mut s = src(0, 3, Some(vec![0]));
+    s.non_null_col_indices = vec![0, 1]; // c0 (PK), c1 NOT NULL; c2 nullable
+    let mk_agg = |g_col: usize| {
+        LogicalPlan::new(
+            vec![s.clone()],
+            Vec::new(),
+            PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan { source_id: 0 }),
+                group_by: vec![Expr::Column(g_col)],
+                aggs: Vec::new(),
+                output_exprs: vec![Expr::Column(0)],
+                having: None,
+            },
+        )
+    };
+    assert_eq!(mk_agg(1).non_null_unique_key_columns(), Some(vec![0]));
+    assert_eq!(mk_agg(2).non_null_unique_key_columns(), None);
+
+    let old_num = r#"{"Literal":{"Numeric":{"sign":1,"msb_exp":1,"digits":[1,0,5]}}}"#;
+    let new_num = r#"{"Literal":{"Numeric":{"sign":1,"msb_exp":1,"dscale":2,"digits":[1,0,5]}}}"#;
+    assert!(json_has_legacy_numeric_literal(old_num));
+    assert!(!json_has_legacy_numeric_literal(new_num));
+    assert!(!json_has_legacy_numeric_literal("{}"));
 }

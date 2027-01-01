@@ -12,7 +12,9 @@ mod lower_window;
 mod scope;
 mod validate;
 
-pub(crate) use catalog_meta::{RelationMeta, load_raw_table_columns, load_relation_meta};
+pub(crate) use catalog_meta::{
+    RawTableCol, RelationMeta, load_raw_table_columns, load_relation_meta,
+};
 
 use dogpaddle_core::plan::LogicalPlan;
 

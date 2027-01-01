@@ -235,6 +235,7 @@ mod tests {
                     ColumnSpec { name: "val".into(), pg_type: PgType::Numeric },
                 ],
                 pk_col_indices: Some(vec![0]),
+                non_null_col_indices: Vec::new(),
             }],
             output_columns: vec![
                 ColumnSpec { name: "grp".into(), pg_type: PgType::Text },

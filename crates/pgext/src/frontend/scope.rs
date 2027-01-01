@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel::pg_ast::{PgExpr, PgFromNode};
+use crate::kernel::pg_ast::{PgExpr, PgFromNode, PgQuery, PgQueryBody, PgSetOp};
+
+use super::validate::validate_query_flags;
 
 pub(super) struct RowScope {
     pub cols: HashMap<(i32, i16), usize>,
@@ -46,7 +48,110 @@ impl RowScope {
     }
 }
 
-pub(super) fn collect_vars_from(node: &PgFromNode, out: &mut HashMap<i32, HashSet<i16>>) {
+/// Phase-1 whole-AST scan: resolves every local `(rtindex, attnum)` reference per `PgQuery`
+/// block to its global base-table `relid`, producing a complete immutable column set per table
+/// before Phase-2 plan lowering begins.
+pub(super) fn collect_query_source_attnums(
+    q: &PgQuery,
+    out_order: &mut Vec<u32>,
+    out_cols: &mut HashMap<u32, HashSet<i16>>,
+) -> Result<(), String> {
+    validate_query_flags(q)?;
+    let mut local_needed: HashMap<i32, HashSet<i16>> = HashMap::new();
+    for wc in &q.window_clauses {
+        if let Some(s) = &wc.start_offset {
+            collect_vars_expr(s, &mut local_needed);
+        }
+        if let Some(e) = &wc.end_offset {
+            collect_vars_expr(e, &mut local_needed);
+        }
+    }
+    if let Some(lc) = &q.limit_count {
+        collect_vars_expr(lc, &mut local_needed);
+    }
+    if let Some(lo) = &q.limit_offset {
+        collect_vars_expr(lo, &mut local_needed);
+    }
+    match &q.body {
+        PgQueryBody::SetOp { op, .. } => collect_setop_sources(op, out_order, out_cols),
+        PgQueryBody::Select {
+            from_list,
+            where_qual,
+            target_list,
+            having_qual,
+            ..
+        } => {
+            for from in from_list {
+                collect_vars_from(from, &mut local_needed);
+            }
+            if let Some(wq) = where_qual {
+                collect_vars_expr(wq, &mut local_needed);
+            }
+            if let Some(hq) = having_qual {
+                collect_vars_expr(hq, &mut local_needed);
+            }
+            for tle in target_list {
+                collect_vars_expr(&tle.expr, &mut local_needed);
+            }
+            for from in from_list {
+                bind_from_sources(from, &local_needed, out_order, out_cols)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn collect_setop_sources(
+    node: &PgSetOp,
+    out_order: &mut Vec<u32>,
+    out_cols: &mut HashMap<u32, HashSet<i16>>,
+) -> Result<(), String> {
+    match node {
+        PgSetOp::Leaf(subq) => collect_query_source_attnums(subq, out_order, out_cols),
+        PgSetOp::Union { left, right, .. } => {
+            collect_setop_sources(left, out_order, out_cols)?;
+            collect_setop_sources(right, out_order, out_cols)
+        }
+        PgSetOp::Unsupported(_) => Ok(()),
+    }
+}
+
+fn bind_from_sources(
+    node: &PgFromNode,
+    local_needed: &HashMap<i32, HashSet<i16>>,
+    out_order: &mut Vec<u32>,
+    out_cols: &mut HashMap<u32, HashSet<i16>>,
+) -> Result<(), String> {
+    match node {
+        PgFromNode::Relation {
+            rtindex,
+            relid,
+            has_tablesample,
+        } => {
+            if *has_tablesample {
+                return Err("TABLESAMPLE is not supported".to_string());
+            }
+            if !out_cols.contains_key(relid) {
+                out_order.push(*relid);
+            }
+            let entry = out_cols.entry(*relid).or_default();
+            if let Some(atts) = local_needed.get(rtindex) {
+                entry.extend(atts.iter().copied());
+            }
+            Ok(())
+        }
+        PgFromNode::Subquery { query, .. } => {
+            collect_query_source_attnums(query, out_order, out_cols)
+        }
+        PgFromNode::Join { left, right, .. } => {
+            bind_from_sources(left, local_needed, out_order, out_cols)?;
+            bind_from_sources(right, local_needed, out_order, out_cols)
+        }
+        PgFromNode::Unsupported(_) => Ok(()),
+    }
+}
+
+fn collect_vars_from(node: &PgFromNode, out: &mut HashMap<i32, HashSet<i16>>) {
     if let PgFromNode::Join {
         left, right, quals, ..
     } = node

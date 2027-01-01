@@ -278,7 +278,7 @@ const MIN_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const FBUF_SLAB_BYTES_PER_CLASS: u64 = 512 * 1024;
-const CHECKPOINT_FORMAT_VERSION: u32 = 2;
+const CHECKPOINT_FORMAT_VERSION: u32 = 3;
 pub(super) const CP_FORMAT_FILE: &str = "dogpaddle_cp_format";
 
 fn write_cp_format_stamp(dir: &std::path::Path) -> Result<(), String> {

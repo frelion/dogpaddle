@@ -376,6 +376,7 @@ mod tests {
                     },
                 ],
                 pk_col_indices: pk,
+                non_null_col_indices: Vec::new(),
             }],
             output_columns: vec![],
             root: PlanNode::Scan { source_id: 0 },

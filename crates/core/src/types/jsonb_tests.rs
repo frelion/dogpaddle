@@ -28,19 +28,33 @@ fn numeric_precision_and_canonical_key() {
 }
 
 #[test]
-fn cmp_pg_matches_pg18_jbv_type_order() {
+fn cmp_pg_matches_pg18_compare_jsonb_containers() {
     let samples = [
+        "[]",
         "null",
-        r#""z""#,
+        r#""""#,
+        r#""a""#,
         r#""aa""#,
+        r#""b""#,
+        r#""z""#,
+        "-10",
         "0",
+        "2",
         "100",
         "false",
         "true",
+        "[null]",
+        r#"["aa"]"#,
+        r#"["b"]"#,
         "[1]",
+        "[[]]",
+        "[{}]",
         "[0, 0]",
         "{}",
-        r#"{"a": 1}"#,
+        r#"{"aa": 1}"#,
+        r#"{"b": 1}"#,
+        r#"{"a": 1, "z": 2}"#,
+        r#"{"b": 2, "aa": 1}"#,
     ];
     let vals: Vec<PgJsonb> = samples.iter().map(|s| PgJsonb::parse(s).unwrap()).collect();
     for i in 0..vals.len() {
@@ -48,7 +62,14 @@ fn cmp_pg_matches_pg18_jbv_type_order() {
             assert_eq!(
                 vals[i].cmp_pg(&vals[j]),
                 Ordering::Less,
-                "{} should sort before {}",
+                "{} should sort before {} in PG 18 jsonb B-tree",
+                vals[i].as_str(),
+                vals[j].as_str()
+            );
+            assert_eq!(
+                vals[i].cmp(&vals[j]),
+                Ordering::Less,
+                "Ord on {} vs {} must match cmp_pg",
                 vals[i].as_str(),
                 vals[j].as_str()
             );
@@ -60,11 +81,17 @@ fn cmp_pg_matches_pg18_jbv_type_order() {
 fn archived_pg_jsonb_ordering_matches_unarchived() {
     let mut vals = [
         PgJsonb::parse(r#"{"b": 2}"#).unwrap(),
+        PgJsonb::parse(r#"{"aa": 9}"#).unwrap(),
         PgJsonb::parse(r#"{"a": 1.0}"#).unwrap(),
         PgJsonb::parse(r#"{"a": 1.00}"#).unwrap(),
+        PgJsonb::parse("[[]]").unwrap(),
+        PgJsonb::parse("[null]").unwrap(),
         PgJsonb::parse("null").unwrap(),
+        PgJsonb::parse("[]").unwrap(),
     ];
     vals.sort();
+    assert_eq!(vals[0].as_str(), "[]");
+    assert_eq!(vals[1].as_str(), "null");
     let bytes: Vec<_> = vals
         .iter()
         .map(|v| rkyv::to_bytes::<_, 256>(v).unwrap())

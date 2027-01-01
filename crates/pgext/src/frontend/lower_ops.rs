@@ -9,7 +9,7 @@ use super::catalog_meta::pg_oid_to_type;
 use super::validate::{validate_function, validate_operator};
 
 fn is_text_oid(oid: u32) -> bool {
-    matches!(oid, 25 | 1042 | 1043)
+    matches!(oid, 25 | 1043)
 }
 
 pub(super) fn require_c_collation(label: &str, is_c: bool) -> Result<(), String> {
@@ -136,7 +136,7 @@ pub(super) fn jsonb_extract_path_fn(f: &PgFuncInfo) -> Option<ScalarFunc> {
 }
 
 pub(super) fn is_deterministic_concat_ws_oid(oid: u32) -> bool {
-    matches!(oid, 16 | 20 | 21 | 23 | 25 | 705 | 1042 | 1043 | 1700 | 2950)
+    matches!(oid, 16 | 20 | 21 | 23 | 25 | 705 | 1043 | 1700 | 2950)
 }
 
 pub(super) fn lower_minmax(
