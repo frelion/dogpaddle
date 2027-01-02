@@ -621,8 +621,8 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         }
         ins_view("st_upg_def", def_plan, "active")
         upg.sql("INSERT INTO dogpaddle.view_sources (view_id, source_relid) SELECT view_id, 'public.upg_def_src'::regclass::oid FROM dogpaddle.views WHERE view_name = 'st_upg_def';")
-        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.1.6';")
-        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.1.6"
+        upg.sql("ALTER EXTENSION dogpaddle UPDATE TO '0.2.0';")
+        assert upg.sql("SELECT extversion FROM pg_extension WHERE extname = 'dogpaddle'") == "0.2.0"
         assert upg.sql("SELECT status FROM dogpaddle.views WHERE view_name = 'st_upg_def'") == "invalid"
         assert "pg_read_all_stats" in upg.sql("SELECT pg_get_viewdef('dogpaddle.view_status'::regclass)")
         assert sorted(upg.sql("SELECT source_schema || '.' || source_table FROM dogpaddle.view_sources ORDER BY 1").splitlines()) == ["public.upg_def_src", "public.upg_src"]
@@ -635,12 +635,21 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-sync")
         assert upg.sql("SELECT bumped::text FROM public.st_upg WHERE id = 2") == "21.50"
-        assert (upg.db_storage / "view_1" / "dogpaddle_cp_format").read_text().strip() == "3"
+        assert (upg.db_storage / "view_1" / "dogpaddle_cp_format").read_text().strip() == "4"
         assert (upg.journal_dir / "journal_manifest").exists()
         assert not (upg.journal_dir / "trimmed_lsn").exists()
-        assert upg.sql("SELECT dogpaddle.pause_streaming_table('st_upg')") == "t"
-        assert upg.sql("SELECT dogpaddle.resume_streaming_table('st_upg')") == "t"
+        # Plant a v3 checkpoint format stamp and verify automatic cold-start resync upgrades it to v4.
+        (upg.db_storage / "view_1" / "dogpaddle_cp_format").write_text("3")
+        upg.sql("SELECT dogpaddle.pause_streaming_table('st_upg')")
+        upg.sql("SELECT dogpaddle.resume_streaming_table('st_upg')")
+        cp_fmt = upg.db_storage / "view_1" / "dogpaddle_cp_format"
+        upg.wait_until(
+            lambda: cp_fmt.exists() and cp_fmt.read_text().strip() == "4",
+            timeout=20.0,
+            err_msg="checkpoint format v3 did not cold-resync to v4",
+        )
         upg.catchup("st_upg")
+        upg.assert_equal("st_upg", src_sql, "t10-upg-cp-v4")
 
         ins_view("st_bad_ver", {**legacy_plan, "plan_version": 99}, "initializing")
         upg.sql("UPDATE dogpaddle.views SET status = 'active' WHERE view_name = 'st_bad_ver';")
@@ -654,7 +663,7 @@ def test_extension_upgrade_and_plan_version(c: PgCluster) -> None:
         upg.sql("INSERT INTO public.upg_src VALUES (5, 'c', 22.00);")
         assert upg.sql("SELECT dogpaddle.wait_for_sync('st_upg', 15000)") in ("t", "true")
         upg.assert_equal("st_upg", src_sql, "t10-upg-isolated")
-    print("  -> PASS (0.1.1->0.1.6 upgrade, legacy NUMERIC + legacy journal migrated, DEFERRABLE PK-map invalidated, plan_version=99 fail-closed)")
+    print("  -> PASS (0.1.1->0.2.0 upgrade, legacy NUMERIC + legacy journal + cp v3->v4 migrated, DEFERRABLE PK-map invalidated, plan_version=99 fail-closed)")
 
 
 def test_maintenance_mode_drain_and_db_ops() -> None:

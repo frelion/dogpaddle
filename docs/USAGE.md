@@ -1,6 +1,6 @@
 # DogPaddle 使用与运维手册（Human & AI Reference）
 
-> 本文档是 **DogPaddle `v0.1.6`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
+> 本文档是 **DogPaddle `v0.2.0`**（PostgreSQL 18 增量物化视图扩展）的唯一使用说明书。
 > 把本文件直接喂给任何 AI 编程助手，它即可正确建表、写 SQL、配参数、接监控和排障。
 > 架构与源码导读见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，开发规范见 [`../AGENTS.md`](../AGENTS.md)。
 
@@ -16,8 +16,9 @@
 3. 写后需要强一致读取时，先调用 SELECT dogpaddle.wait_for_sync('schema.name', 5000);（遇 error/invalid 会直接抛 ERROR，非 pg_read_all_stats 的 session_user 自动脱敏 last_error）。
 4. 支持全局 Top-K（ORDER BY ... LIMIT K [OFFSET M]）、分组 Top-K 快速路径（子查询/CTE 内 ROW_NUMBER() OVER (...) + 外层 WHERE 常量上界 <=/</=/BETWEEN，O(K) 状态）以及通用窗口函数（LAG/LEAD、FIRST_VALUE/LAST_VALUE、ROW_NUMBER/RANK/DENSE_RANK、全分区/累计/常量滑动聚合 COUNT/SUM/AVG/MIN/MAX/BOOL_OR/BOOL_AND/EVERY + FILTER，支持 ROWS 常量偏移与 RANGE UNBOUNDED/CURRENT ROW、多 OVER 叠加、GROUP BY + 窗口；建议在 ORDER BY 末尾加主键作确定性 tie-breaker）。禁止：无 LIMIT 的 ORDER BY、无 ORDER BY 的 LIMIT、FETCH ... WITH TIES、DISTINCT ON、GROUPS 帧、RANGE 偏移帧、EXCLUDE、NTILE/NTH_VALUE/PERCENT_RANK/CUME_DIST、无 ORDER BY 的 ROW_NUMBER/LAG/LEAD/FIRST_VALUE/LAST_VALUE/非全分区 ROWS、浮点 SUM/AVG（含窗口聚合）、子查询(EXISTS/IN SELECT/标量子查询)、WITH RECURSIVE、GROUPING SETS/ROLLUP/CUBE、非 C collation 的文本比较/排序/最值/LOWER/UPPER、易变函数(NOW/RANDOM)、FOR UPDATE。
 5. 目标表默认禁止直接 INSERT/UPDATE/DELETE/TRUNCATE；重建用 refresh_streaming_table，删除用 drop_streaming_table。
-6. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）、dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）和 dogpaddle.cluster_slots（跨库孤儿槽滞留排查，在 dogpaddle.database 内调用 dogpaddle.drop_orphan_slots() 清理）。
-7. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
+6. 表示敏感算子（GROUP BY / DISTINCT / SUM(DISTINCT) / AVG(DISTINCT) / 聚合或窗口 MIN/MAX 极值并列）若同组出现同值异物理表示（如 1.0 与 1.00 或 JSONB 内嵌同值异标度），视图会自动置为 status='invalid'（last_error 含 representation conflict:）；BYTEA 仅接受 hex 输出格式（全内部会话已强制 bytea_output=hex）。
+7. 监控告警查 dogpaddle.status()（关注 error_views > 0 / invalid_views > 0）、dogpaddle.view_status（看 phase / progress_pct / lag_seconds / last_error；非 pg_read_all_stats 角色对 query_sql / source_tables / last_error 会被脱敏为 NULL）和 dogpaddle.cluster_slots（跨库孤儿槽滞留排查，在 dogpaddle.database 内调用 dogpaddle.drop_orphan_slots() 清理）。
+8. dogpaddle.max_memory_mb 是每个 Pool Worker 的预算（总预算 = worker_pool_size * max_memory_mb）。
 ```
 
 ---
@@ -30,20 +31,20 @@
 docker run -d --name dogpaddle \
   -e POSTGRES_PASSWORD=postgres \
   -p 5432:5432 \
-  ghcr.io/frelion/dogpaddle:v0.1.6
+  ghcr.io/frelion/dogpaddle:v0.2.0
 ```
 
 镜像已自带 `shared_preload_libraries=dogpaddle` 和 `wal_level=logical`。
 
 ### 方式 B：已有 PG 18 预编译包（Linux x86_64）
 
-从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.1.6) 下载 `dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
+从 [Releases](https://github.com/frelion/dogpaddle/releases/tag/v0.2.0) 下载 `dogpaddle-v0.2.0-pg18-linux-x86_64.tar.gz` 与 `.sha256`：
 
 ```bash
-sha256sum -c dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz.sha256
-tar -xzf dogpaddle-v0.1.6-pg18-linux-x86_64.tar.gz
-sudo cp dogpaddle-v0.1.6-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
-sudo cp dogpaddle-v0.1.6-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
+sha256sum -c dogpaddle-v0.2.0-pg18-linux-x86_64.tar.gz.sha256
+tar -xzf dogpaddle-v0.2.0-pg18-linux-x86_64.tar.gz
+sudo cp dogpaddle-v0.2.0-pg18-linux-x86_64/lib/* "$(pg_config --pkglibdir)/"
+sudo cp dogpaddle-v0.2.0-pg18-linux-x86_64/share/extension/dogpaddle* "$(pg_config --sharedir)/extension/"
 ```
 
 修改 `postgresql.conf` 并**重启 PostgreSQL**：

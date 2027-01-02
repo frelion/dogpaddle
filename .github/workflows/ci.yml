@@ -8,7 +8,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +41,11 @@ jobs:
 
       - name: Run pure Rust unit tests
         run: cargo test --workspace --exclude dogpaddle
+
+      - name: Run deterministic simulation tests (release)
+        run: |
+          DST_SEEDS=100000 cargo test --release -p dogpaddle-core dst_
+          DST_SEEDS=5000 cargo test --release -p dogpaddle-engine dst_
 
       - name: Run PG 18 pgrx integration tests
         run: cargo pgrx test pg18

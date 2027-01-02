@@ -6,6 +6,7 @@ Only this module may invoke `initdb` or `pg_ctl` (enforced by `scripts/entropy.p
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,7 @@ def psql(
         "-X",
         "-v",
         "ON_ERROR_STOP=1",
-        "-At",
+        "-qAt",
         "-F",
         "|",
         "-c",
@@ -163,23 +164,26 @@ def assert_multiset_equal(
     dump_on_fail: bool = True,
 ) -> None:
     diff_sql = f"""
+    SET bytea_output = 'hex';
     WITH mv AS (SELECT * FROM {target_table}),
          ref AS ({ref_sql}),
-         extra AS (SELECT * FROM mv EXCEPT ALL SELECT * FROM ref),
-         missing AS (SELECT * FROM ref EXCEPT ALL SELECT * FROM mv)
-    SELECT 'EXTRA', row_to_json(extra)::text FROM extra
+         mv_txt AS (SELECT (mv.*)::text COLLATE "C" AS r FROM mv),
+         ref_txt AS (SELECT (ref.*)::text COLLATE "C" AS r FROM ref),
+         extra AS (SELECT r FROM mv_txt EXCEPT ALL SELECT r FROM ref_txt),
+         missing AS (SELECT r FROM ref_txt EXCEPT ALL SELECT r FROM mv_txt)
+    SELECT 'EXTRA', r FROM extra
     UNION ALL
-    SELECT 'MISSING', row_to_json(missing)::text FROM missing;
+    SELECT 'MISSING', r FROM missing;
     """
     diffs = psql(sock_dir, port, diff_sql)
     if diffs:
         extra = ""
         if dump_on_fail:
-            mv_dump = psql(sock_dir, port, f"SELECT row_to_json(t)::text FROM {target_table} t")
-            ref_dump = psql(sock_dir, port, f"SELECT row_to_json(t)::text FROM ({ref_sql}) t")
+            mv_dump = psql(sock_dir, port, f"SET bytea_output = 'hex'; SELECT (t.*)::text FROM {target_table} t")
+            ref_dump = psql(sock_dir, port, f"SET bytea_output = 'hex'; SELECT (t.*)::text FROM ({ref_sql}) t")
             extra = f"\nMV:\n{mv_dump}\nREF:\n{ref_dump}"
         raise AssertionError(
-            f"[{label}] MULTISET MISMATCH on {target_table}!\nDIFFS:\n{diffs}{extra}"
+            f"[{label}] BYTE-EXACT MULTISET MISMATCH on {target_table}!\nDIFFS:\n{diffs}{extra}"
         )
 
 
@@ -238,6 +242,19 @@ class PgCluster:
             ]
         )
         self._write_overrides(self.init_overrides)
+        guc_seed_raw = os.environ.get("DP_GUC_SEED")
+        guc_seed = int(guc_seed_raw) if guc_seed_raw is not None else 0
+        g_rng = random.Random(guc_seed)
+        hostile_gucs = {
+            "bytea_output": "'escape'" if (guc_seed % 4 != 0 or guc_seed == 0) else "'hex'",
+            "datestyle": f"'{g_rng.choice(['German, DMY', 'Postgres, MDY', 'SQL, DMY', 'ISO, YMD'])}'",
+            "intervalstyle": f"'{g_rng.choice(['sql_standard', 'postgres_verbose', 'iso_8601', 'postgres'])}'",
+            "timezone": f"'{g_rng.choice(['Asia/Kathmandu', 'America/New_York', 'UTC'])}'",
+            "extra_float_digits": str(g_rng.choice([-5, 0, 3])),
+            "synchronous_commit": "'off'" if g_rng.choice([True, False]) else "'on'",
+        }
+        hostile_lines = "".join(f"{k} = {v}\n" for k, v in hostile_gucs.items())
+        print(f"[harness] DP_GUC_SEED={guc_seed} gucs={hostile_gucs}")
         with (self.data / "postgresql.conf").open("a", encoding="utf-8") as f:
             f.write(
                 f"listen_addresses = ''\n"
@@ -251,6 +268,7 @@ class PgCluster:
                 "shared_preload_libraries = 'dogpaddle'\n"
                 f"dogpaddle.database = '{DBNAME}'\n"
                 f"dogpaddle.storage_dir = '{self.storage}'\n"
+                f"{hostile_lines}"
                 "include = 'dogpaddle_override.conf'\n"
                 f"{self.extra_conf}\n"
             )

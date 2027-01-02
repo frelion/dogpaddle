@@ -334,7 +334,7 @@ def test_live_dynamic_add_and_random_dml(c: PgCluster) -> None:
     statuses = ["NULL", "'paid'", "'pending'", "'refunded'"]
     tiers = ["NULL", "'free'", "'gold'", "'vip'"]
     amounts = [
-        "NULL", "0", "0.00", "1.5", "-1.50",
+        "NULL", "0", "1.5", "-1.50",
         "99999999999999999999999999.123456", "-99999999999999999999999999.123450", "42.99",
     ]
     active_oids = [11, 12, 13, 14, 15, 22, 23, 24, 25]
@@ -781,7 +781,7 @@ def _verify_exact_text(
 
 
 def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
-    print("[Correctness] Testing full PG 18 NUMERIC semantics (dscale, div, typmod, int cast, keys, bag delete)...")
+    print("[Correctness] Testing full PG 18 NUMERIC semantics (dscale, div, typmod, int cast, keys, conflict fuse)...")
     c.sql(
         """
         CREATE TABLE public.t_num_fin (
@@ -796,15 +796,15 @@ def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
         );
         INSERT INTO public.t_num_dim VALUES (1.0, 'one'), (2.00, 'two');
         INSERT INTO public.t_num_fin VALUES
-            (1, 1.0,    4000000000000.000000, 1.0),
+            (1, 1.0000, 4000000000000.000000, 1.0000),
             (2, 1.0000, 0.000000,             1.0000),
-            (3, 2.0,    -1.235000,            -1.235),
+            (3, 2.00,   -1.235000,            -1.235),
             (4, 2.00,   0.500000,             -125),
-            (5, 3.0,    2.500000,             -0.5),
+            (5, 3.00,   2.500000,             -0.5),
             (6, 3.00,   0.000000,             2.5);
         """
     )
-    exact_views = {
+    all_views = {
         "st_num_expr": (
             "SELECT id, amt / 3 AS q_div, (amt + 0.00::numeric) * 1.00::numeric AS chain_mul, "
             "(amt / 3)::numeric(20, 2) AS rounded, (amt / 3)::int8 AS rounded_i8, "
@@ -815,17 +815,6 @@ def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
             "SELECT grp, SUM(amt) AS s_amt, AVG(amt) AS a_amt, COUNT(*) AS cnt "
             "FROM public.t_num_fin GROUP BY grp"
         ),
-        "st_num_join": (
-            "SELECT f.id, f.raw_num, d.k, d.label "
-            "FROM public.t_num_fin f JOIN public.t_num_dim d ON f.raw_num = d.k"
-        ),
-        "st_num_bag": (
-            "SELECT raw_num FROM public.t_num_fin"
-        ),
-    }
-    # PG GROUP BY chooses an arbitrary representative dscale for the key column; DogPaddle deterministically picks max(dscale).
-    skip_cols = {"st_num_grp_exact": {"grp"}}
-    flex_views = {
         "st_num_grp_dist": (
             "SELECT grp, grp / 3 AS grp_div, COUNT(*) AS cnt, COUNT(DISTINCT raw_num) AS cd, "
             "SUM(DISTINCT raw_num) AS sd, AVG(DISTINCT raw_num) AS ad, "
@@ -833,49 +822,50 @@ def test_numeric_full_pg18_semantics(c: PgCluster) -> None:
             "FROM public.t_num_fin GROUP BY grp"
         ),
         "st_num_distinct": "SELECT DISTINCT raw_num FROM public.t_num_fin",
+        "st_num_join": (
+            "SELECT f.id, f.raw_num, d.k, d.label "
+            "FROM public.t_num_fin f JOIN public.t_num_dim d ON f.raw_num = d.k"
+        ),
+        "st_num_bag": "SELECT raw_num FROM public.t_num_fin",
     }
-    all_views = {**exact_views, **flex_views}
     names = _create_views(c, all_views)
     _verify_views(c, all_views, "num-init")
-    for name, qsql in exact_views.items():
-        _verify_exact_text(c, name, qsql, "num-init-text", skip_cols.get(name))
+    for name, qsql in all_views.items():
+        _verify_exact_text(c, name, qsql, "num-init-text", None)
     assert c.sql("SELECT q_div::text FROM public.st_num_expr WHERE id = 1") == "1333333333333.333333"
     assert c.sql("SELECT q_div::text FROM public.st_num_expr WHERE id = 2") == "0." + "0" * 20
     assert c.sql("SELECT count(*)::text FROM public.st_num_distinct WHERE raw_num = 1") == "1"
     assert c.sql("SELECT raw_num::text FROM public.st_num_distinct WHERE raw_num = 1") == "1.0000"
     assert c.sql("SELECT grp::text FROM public.st_num_grp_exact WHERE grp = 1") == "1.0000"
+    assert c.sql("SELECT k::text FROM public.st_num_join WHERE id = 1") == "1.0"
+    assert c.sql("SELECT raw_num::text FROM public.st_num_join WHERE id = 1") == "1.0000"
 
-    # In-place dscale-only update 1.0 -> 1.00 on id=1, plus delete of high-scale row id=2.
-    c.sql(
-        """
-        BEGIN;
-        UPDATE public.t_num_fin SET raw_num = 1.00 WHERE id = 1;
-        DELETE FROM public.t_num_fin WHERE id = 2;
-        COMMIT;
-        """
-    )
+    # Atomic scale change across all rows of group 1 keeps uniform representation without conflict.
+    c.sql("UPDATE public.t_num_fin SET grp = 1.00, raw_num = 1.00 WHERE id IN (1, 2);")
     _verify_views(c, all_views, "num-mut1")
-    for name, qsql in exact_views.items():
-        _verify_exact_text(c, name, qsql, "num-mut1-text", skip_cols.get(name))
+    for name, qsql in all_views.items():
+        _verify_exact_text(c, name, qsql, "num-mut1-text", None)
     assert c.sql("SELECT raw_num::text FROM public.st_num_distinct WHERE raw_num = 1") == "1.00"
     assert c.sql("SELECT raw_num::text FROM public.st_num_join WHERE id = 1") == "1.00"
     assert c.sql("SELECT k::text FROM public.st_num_join WHERE id = 1") == "1.0"
-    assert c.sql("SELECT grp::text FROM public.st_num_grp_exact WHERE grp = 1") == "1.0"
+    assert c.sql("SELECT grp::text FROM public.st_num_grp_exact WHERE grp = 1") == "1.00"
 
-    # Delete BOTH 1.0 and 1.00 in a single transaction to stress exact-scale bag DELETE & keyed UPSERT.
-    c.sql(
-        """
-        INSERT INTO public.t_num_fin VALUES (7, 1.0, 0.00, 1.0), (8, 1.00, 0.00, 1.00);
-        """
-    )
-    _verify_views(c, all_views, "num-mut2-ins")
-    c.sql("DELETE FROM public.t_num_fin WHERE id IN (7, 8);")
-    _verify_views(c, all_views, "num-mut2-del")
-    for name, qsql in exact_views.items():
-        _verify_exact_text(c, name, qsql, "num-mut2-del-text", skip_cols.get(name))
+    # Introducing a conflicting scale in the same live group fails closed to status='invalid'.
+    c.sql("INSERT INTO public.t_num_fin VALUES (7, 1.0, 0.00, 1.0);")
+    for vname in ("st_num_grp_exact", "st_num_grp_dist", "st_num_distinct"):
+        c.wait_until(
+            lambda vn=vname: c.sql(f"SELECT status FROM dogpaddle.views WHERE view_name = '{vn}'") == "invalid",
+            timeout=15.0,
+            err_msg=f"{vname} did not transition to invalid on representation conflict",
+        )
+        err = c.sql(f"SELECT last_error FROM dogpaddle.views WHERE view_name = '{vname}'")
+        assert "representation conflict" in err, f"{vname}: {err}"
+    c.catchup(["st_num_expr", "st_num_join", "st_num_bag"])
+    for vname in ("st_num_expr", "st_num_join", "st_num_bag"):
+        c.assert_equal(vname, all_views[vname], f"num-conflict-survive-{vname}")
 
     _drop_views(c, names, "NUMERIC")
-    print("  -> PASS (exact dscale, select_div_scale, numeric(p,s), ::int4/8, 1.0=1.00 keys, bag delete)")
+    print("  -> PASS (exact dscale, select_div_scale, numeric(p,s), ::int4/8, 1.0=1.00 join, repr conflict invalid)")
 
 
 def test_phase_c_financial_sql_and_topk(c: PgCluster) -> None:
@@ -1223,14 +1213,14 @@ def test_jsonb_semantics(c: PgCluster) -> None:
             note TEXT NOT NULL
         );
         INSERT INTO public.jb_events VALUES
-            (1, '{{"n": 1.0}}', '{{"amt": "12.50", "cnt": 3, "ok": true, "tags": ["a", "b"], "nested": {{"x": null, "y": "hi"}}, "pad": "{big_pad}"}}', 'init1'),
-            (2, '{{"n": 1.00}}', '{{"amt": "7.25", "cnt": 0, "ok": false, "tags": ["b", "c"], "nested": {{"x": 9, "y": "yo"}}}}', 'init2'),
+            (1, '{{"amount": 100000000000000000.00}}', '{{"amt": "12.50", "cnt": 3, "ok": true, "tags": ["a", "b"], "nested": {{"x": null, "y": "hi"}}, "pad": "{big_pad}"}}', 'init1'),
+            (2, '{{"amount": 100000000000000000.00}}', '{{"amt": "7.25", "cnt": 0, "ok": false, "tags": ["b", "c"], "nested": {{"x": 9, "y": "yo"}}}}', 'init2'),
             (3, NULL, '{{"amt": null, "tags": [], "z": null}}', 'init3');
         CREATE TABLE public.jb_bag (val JSONB NOT NULL);
         ALTER TABLE public.jb_bag REPLICA IDENTITY FULL;
         INSERT INTO public.jb_bag VALUES ('{{"n": 1.0}}'), ('{{"n": 1.00}}'), ('{{"n": 2}}');
         CREATE TABLE public.jb_dim (dk JSONB PRIMARY KEY, label TEXT NOT NULL);
-        INSERT INTO public.jb_dim VALUES ('{{"n": 1.00}}', 'one'), ('{{"n": 2}}', 'two');
+        INSERT INTO public.jb_dim VALUES ('{{"amount": 100000000000000000}}', 'big'), ('{{"n": 2}}', 'two');
         CREATE TABLE public.jb_old (id INT PRIMARY KEY, j JSON NOT NULL);
         """
     )
@@ -1272,7 +1262,8 @@ def test_jsonb_semantics(c: PgCluster) -> None:
             "(payload || '{\"extra\": 1}'::jsonb) - 'pad' - ARRAY['z', 'missing'] #- '{nested, x}' AS mutated "
             "FROM public.jb_events WHERE payload < '{\"z\": 9}'::jsonb"
         ),
-        "jb_grp": "SELECT k, COUNT(*) AS cnt FROM public.jb_events GROUP BY k",
+        "jb_grp": "SELECT k, (k->>'amount')::numeric / 3 AS q_div, COUNT(*) AS cnt FROM public.jb_events GROUP BY k",
+        "jb_distinct": "SELECT DISTINCT k FROM public.jb_events WHERE k IS NOT NULL",
         "jb_join": "SELECT e.id, d.label FROM public.jb_events e JOIN public.jb_dim d ON e.k = d.dk",
         "jb_bag_v": "SELECT val FROM public.jb_bag",
     }
@@ -1289,8 +1280,24 @@ def test_jsonb_semantics(c: PgCluster) -> None:
         "jb",
         bad_sqls,
     )
+    # Verify conflicting embedded JSONB numeric scale fails closed to invalid.
+    for vn, q in (
+        ("jb_grp_c", queries["jb_grp"]),
+        ("jb_dist_c", queries["jb_distinct"]),
+    ):
+        c.sql(f"SELECT dogpaddle.create_streaming_table('{vn}', $q${q}$q$)")
+        c.wait_active(vn)
+    c.sql("""INSERT INTO public.jb_events VALUES (5, '{"amount": 100000000000000000}', '{"amt": "1.00", "tags": []}', 'conflict');""")
+    for vn in ("jb_grp_c", "jb_dist_c"):
+        c.wait_until(
+            lambda v=vn: c.sql(f"SELECT status FROM dogpaddle.views WHERE view_name = '{v}'") == "invalid",
+            timeout=15.0,
+            err_msg=f"{vn} did not trip invalid on JSONB numeric representation conflict",
+        )
+        assert "representation conflict" in c.sql(f"SELECT last_error FROM dogpaddle.views WHERE view_name = '{vn}'")
+    _drop_views(c, ["jb_grp_c", "jb_dist_c"], "jb conflict cleanup")
     c.sql("DROP TABLE public.jb_events, public.jb_bag, public.jb_dim, public.jb_old;")
-    print("  -> PASS (extraction, ops, casts, strip_nulls, TOAST patch, 1.0=1.00 GROUP BY/JOIN/bag, fail-closed)")
+    print("  -> PASS (extraction, ops, casts, strip_nulls, TOAST patch, exact nested scale + conflict fuse, fail-closed)")
 
 
 def test_window_lag_lead_and_running(c: PgCluster) -> None:
@@ -1614,6 +1621,115 @@ def test_deferrable_primary_key_contracts(c: PgCluster) -> None:
     print("  -> PASS (DEFERRABLE PK fail-closed without RI FULL, 2-way/3-way PK swaps + dup-insert lossless with RI FULL, PK/RI DDL fuses)")
 
 
+def test_session_gucs_and_repr_contracts(c: PgCluster) -> None:
+    print("[Contract] BYTEA under bytea_output=escape, async commit barrier, and MIN/MAX tie fuses...")
+    c.sql("ALTER SYSTEM SET bytea_output = 'escape';")
+    c.sql("SELECT pg_reload_conf();")
+    try:
+        c.sql(
+            """
+            CREATE TABLE public.sc_bytes (id INT PRIMARY KEY, payload BYTEA NOT NULL);
+            INSERT INTO public.sc_bytes VALUES
+                (1, '\\x00ff'::bytea),
+                (2, '\\x5c303030'::bytea),
+                (3, '\\x'::bytea),
+                (4, (SELECT decode(string_agg(lpad(to_hex(i), 2, '0'), ''), 'hex') FROM generate_series(0, 255) i));
+            CREATE TABLE public.sc_bytes_dim (k BYTEA PRIMARY KEY, label TEXT NOT NULL);
+            INSERT INTO public.sc_bytes_dim VALUES ('\\x00ff'::bytea, 'nul-ff'), ('\\x'::bytea, 'empty');
+            CREATE TABLE public.sc_async (id INT PRIMARY KEY, v INT NOT NULL);
+            CREATE TABLE public.sc_ext (id INT PRIMARY KEY, grp TEXT NOT NULL, amt NUMERIC NOT NULL);
+            INSERT INTO public.sc_ext VALUES
+                (1, 'g1', 100000000000000000.00),
+                (2, 'g1', 100000000000000000.00),
+                (3, 'g2', 0.50),
+                (4, 'g2', 1.0),
+                (5, 'g2', 1.00);
+            """
+        )
+        byte_q = {
+            "st_sc_bgrp": "SELECT payload, COUNT(*) AS cnt FROM public.sc_bytes GROUP BY payload",
+            "st_sc_bjoin": "SELECT b.id, b.payload, d.label FROM public.sc_bytes b JOIN public.sc_bytes_dim d ON b.payload = d.k",
+        }
+        async_q = "SELECT id, v FROM public.sc_async"
+        ext_q = {
+            "st_sc_agg": "SELECT grp, MAX(amt) / 3 - MIN(amt) / 3 AS spread FROM public.sc_ext WHERE grp = 'g1' GROUP BY grp",
+            "st_sc_win": (
+                "SELECT id, MAX(amt) OVER (PARTITION BY grp) AS mx, "
+                "MIN(amt) OVER (PARTITION BY grp) AS mn "
+                "FROM public.sc_ext WHERE grp = 'g1'"
+            ),
+            "st_sc_nonext": "SELECT grp, MIN(amt) AS mn FROM public.sc_ext WHERE grp = 'g2' GROUP BY grp",
+        }
+        all_q = {**byte_q, "st_sc_async": async_q, **ext_q}
+        names = _create_views(c, all_q)
+        _verify_views(c, all_q, "sc-init")
+
+        # Live BYTEA DML under escape output.
+        c.sql(
+            """
+            INSERT INTO public.sc_bytes VALUES (5, '\\x00ff'::bytea), (6, '\\xdeadbeef'::bytea);
+            UPDATE public.sc_bytes SET payload = '\\x01020300'::bytea WHERE id = 2;
+            DELETE FROM public.sc_bytes WHERE id = 3;
+            """
+        )
+        c.catchup(list(byte_q))
+        for vn, q in byte_q.items():
+            c.assert_equal(f"public.{vn}", q, f"sc-dml-{vn}")
+
+        # Tight synchronous_commit=off commits + wait_for_sync barrier must never return stale data.
+        for i in range(1, 31):
+            c.sql(f"SET synchronous_commit = off; INSERT INTO public.sc_async VALUES ({i}, {i * 10});")
+            assert c.sql("SELECT dogpaddle.wait_for_sync('st_sc_async', 15000)") in ("t", "true")
+            got = c.sql(f"SELECT COALESCE(v::text, '') FROM public.st_sc_async WHERE id = {i}")
+            assert got == str(i * 10), f"stale read after wait_for_sync on async commit {i}: got={got!r}"
+
+        # Non-extremum tie (0.50 < 1.0 == 1.00) stays active and exact.
+        assert c.sql("SELECT mn::text FROM public.st_sc_nonext WHERE grp = 'g2'") == "0.50"
+
+        # Extremum tie on both aggregate and window MIN/MAX fails closed to status='invalid'.
+        c.sql("INSERT INTO public.sc_ext VALUES (6, 'g1', 100000000000000000);")
+        for vn in ("st_sc_agg", "st_sc_win"):
+            c.wait_until(
+                lambda v=vn: c.sql(f"SELECT status FROM dogpaddle.views WHERE view_name = '{v}'") == "invalid",
+                timeout=15.0,
+                err_msg=f"{vn} did not mark invalid on MIN/MAX tie conflict",
+            )
+            assert "representation conflict" in c.sql(f"SELECT last_error FROM dogpaddle.views WHERE view_name = '{vn}'")
+
+        # AST constant extraction must preserve caller literal parsing & session GUCs
+        # while emitting canonical values for DATE, TIMESTAMPTZ, BYTEA, and IN (...).
+        ast_q = (
+            "SELECT id, payload, '02/03/2026'::date AS d, "
+            "'2026-03-01 08:00:00'::timestamptz AS ts "
+            "FROM public.sc_bytes "
+            "WHERE payload IN ('\\x00ff'::bytea, '\\x5c303030'::bytea)"
+        )
+        ast_ref = (
+            "SELECT id, payload, DATE '2026-03-02' AS d, "
+            "TIMESTAMPTZ '2026-03-01 00:00:00+00' AS ts "
+            "FROM public.sc_bytes "
+            "WHERE payload IN ('\\x00ff'::bytea, '\\x5c303030'::bytea)"
+        )
+        preserved = c.sql(
+            f"SET DateStyle = 'SQL, DMY'; SET TimeZone = 'Asia/Shanghai'; SET bytea_output = 'escape'; "
+            f"SELECT dogpaddle.create_streaming_table('st_sc_ast', $q${ast_q}$q$)::text "
+            f"|| '|' || current_setting('DateStyle') || '|' || current_setting('TimeZone') "
+            f"|| '|' || current_setting('bytea_output');"
+        )
+        parts = preserved.split("|")
+        assert parts[1:] == ["SQL, DMY", "Asia/Shanghai", "escape"], f"caller GUCs mutated: {preserved!r}"
+        c.catchup(["st_sc_ast"])
+        c.assert_equal("public.st_sc_ast", ast_ref, "sc-ast-const-gucs")
+        _drop_views(c, ["st_sc_ast"], "sc-ast cleanup")
+
+        _drop_views(c, names, "session/repr contract cleanup")
+        c.sql("DROP TABLE public.sc_bytes, public.sc_bytes_dim, public.sc_async, public.sc_ext;")
+    finally:
+        c.sql("ALTER SYSTEM RESET bytea_output;")
+        c.sql("SELECT pg_reload_conf();")
+    print("  -> PASS (bytea_output=escape snapshot+WAL, AST const GUCs, 30x async barrier, window/agg MIN/MAX tie fuses)")
+
+
 def main() -> None:
     conf = "dogpaddle.worker_pool_size = 2\n"
     with PgCluster("dogpaddle-correctness-", PORT, conf) as c:
@@ -1633,6 +1749,7 @@ def main() -> None:
         test_mixed_small_and_chunked_large_tx(c)
         test_self_join_jsonb_btree_and_ddl_fuses(c)
         test_deferrable_primary_key_contracts(c)
+        test_session_gucs_and_repr_contracts(c)
         test_drop_lifecycle_and_fast_stop(c)
     print("\nALL E2E CORRECTNESS TESTS PASSED!")
 

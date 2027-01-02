@@ -75,6 +75,7 @@ flowchart TB
    - 崩溃热恢复时，`(checkpoint_lsn, applied_lsn]` 区间直接从本地日志喂给 DBSP 恢复状态（**静默重放**），绝不重复写入 PG 目标表，也无需回溯 PG WAL。
 5. **Fail-Closed 白名单原则**：
    - 不支持的 SQL 语法、非 `IMMUTABLE` 函数、浮点 `SUM`/`AVG`、`CHAR(n)`/`BPCHAR`、非确定性 Collation、非 `C`/`POSIX` Collation 的文本排序/最值、非普通表（分区/传统继承父表/外部/UNLOGGED/TEMP/视图）、无主键且未开 `REPLICA IDENTITY FULL` 的源表、以及带 `DEFERRABLE` 主键但未开 `REPLICA IDENTITY FULL` 的源表，一律在创建时明确报错拒绝；
+   - 表示敏感算子（`GROUP BY`/`DISTINCT`/`SUM(DISTINCT)`/`AVG(DISTINCT)`/`MIN`/`MAX` 极值并列）检测到同值异物理表示时，自动将视图置为 `invalid`；内部会话统一通过 `SessionContract` 固定规范化输出格式，`BYTEA` 解析拒绝非 `\x` 输入；
    - 源表发生破坏性 `ALTER`/`DROP`、主键删除/变更/改为 `DEFERRABLE`、表重写（`ON table_rewrite`）或新增继承子表时，通过 Event Trigger 自动将关联视图置为 `invalid` 并级联停止其 Worker。
 6. **防 OOM 与防撑爆磁盘**：
    - 所有视图 DBSP 实例必须启用磁盘溢写并受 Pool Worker 进程级 `dogpaddle.max_memory_mb` 软上限均摊约束；
@@ -99,18 +100,23 @@ python3 scripts/entropy.py check
 # 1. 纯 Rust 单测（核心语义、协议、状态机、DBSP 差分与 Checkpoint）
 cargo test --workspace --exclude dogpaddle
 
-# 2. PG 18 扩展集成测试
+# 2. 确定性模拟测试（DST：Journal / Pool Worker / 语义差分）
+DST_SEEDS=100000 cargo test --release -p dogpaddle-core dst_
+DST_SEEDS=5000 cargo test --release -p dogpaddle-engine dst_
+
+# 3. PG 18 扩展集成测试
 cargo pgrx test pg18
 
-# 3. 重新安装非测试版扩展（重要：cargo pgrx test 会覆盖写入含 tests schema 的 sql，
+# 4. 重新安装非测试版扩展（重要：cargo pgrx test 会覆盖写入含 tests schema 的 sql，
 #    跑 E2E 前必须重新执行 install！）
-cargo pgrx install --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
+cargo pgrx install --release --pg-config /home/antigravity/.pgrx/18.7/pgrx-install/bin/pg_config
+cp crates/pgext/sql/dogpaddle--*--*.sql /home/antigravity/.pgrx/18.7/pgrx-install/share/postgresql/extension/
 
-# 4. 正交 PG 18 端到端日常门禁（2 次 initdb，覆盖语义/DDL 熔断/热恢复/滚动 GC/WAL 熔断）
+# 5. 正交 PG 18 端到端日常门禁（逐字节差分 + DP_GUC_SEED 恶劣 GUC 随机化）
 python3 tests/e2e_correctness.py
 python3 tests/e2e_resilience.py
 
-# 5. 按需性能基线与极限边界 / 模糊混沌与 soak（性能优化或 --release 验收时运行）
+# 6. 按需性能基线与极限边界 / 模糊混沌与 soak（性能优化或 --release 验收时运行）
 python3 tests/e2e_bench.py
 python3 tests/e2e_chaos_fuzz.py
 ```
