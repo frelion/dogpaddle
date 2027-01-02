@@ -80,28 +80,73 @@ fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
-/// Run a simulation over `DST_SEED` (single replay) or `DST_SEEDS` (count, default
-/// `default_count`), failing with every reproducing seed.
-pub(crate) fn run_seeds(name: &str, default_count: u64, sim: impl Fn(u64) -> Result<(), String>) {
-    let seeds: Vec<u64> = match env_u64("DST_SEED") {
-        Some(seed) => vec![seed],
-        None => (0..env_u64("DST_SEEDS").unwrap_or(default_count)).collect(),
-    };
-    let mut failures = Vec::new();
-    for seed in seeds {
+fn run_seed_worker(
+    start: u64,
+    total: u64,
+    next_idx: &std::sync::atomic::AtomicU64,
+    stop: &std::sync::atomic::AtomicBool,
+    failures: &std::sync::Mutex<Vec<(u64, String)>>,
+    sim: &(impl Fn(u64) -> Result<(), String> + Sync),
+) {
+    use std::sync::atomic::Ordering;
+
+    while !stop.load(Ordering::Relaxed) {
+        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= total {
+            break;
+        }
+        let seed = start + idx;
         let outcome = catch_unwind(AssertUnwindSafe(|| sim(seed)))
             .unwrap_or_else(|p| Err(format!("panic: {}", panic_text(p.as_ref()))));
-        if let Err(err) = outcome {
-            failures.push(format!("seed {seed}: {err}"));
-            if failures.len() >= 5 {
-                break;
-            }
+        let Err(err) = outcome else {
+            continue;
+        };
+        let mut guard = failures.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push((seed, err));
+        if guard.len() >= 5 {
+            stop.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Run a simulation over `DST_SEED` (single replay) or `DST_SEEDS` (count, default
+/// `default_count`), sharded deterministically across CPU cores.
+pub(crate) fn run_seeds(
+    name: &str,
+    default_count: u64,
+    sim: impl Fn(u64) -> Result<(), String> + Sync,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let (start, total) = match env_u64("DST_SEED") {
+        Some(seed) => (seed, 1u64),
+        None => (0u64, env_u64("DST_SEEDS").unwrap_or(default_count)),
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(total.max(1) as usize);
+    let next_idx = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let failures: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| run_seed_worker(start, total, &next_idx, &stop, &failures, &sim));
+        }
+    });
+
+    let mut failed = failures.into_inner().unwrap_or_else(|e| e.into_inner());
+    failed.sort_by_key(|(s, _)| *s);
+    failed.truncate(5);
     assert!(
-        failures.is_empty(),
+        failed.is_empty(),
         "DST '{name}' violated invariants (replay with DST_SEED=<seed>):\n{}",
-        failures.join("\n")
+        failed
+            .into_iter()
+            .map(|(seed, err)| format!("seed {seed}: {err}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 

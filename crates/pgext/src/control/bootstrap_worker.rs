@@ -113,11 +113,16 @@ pub extern "C-unwind" fn dogpaddle_bootstrap_worker_main(arg: pg_sys::Datum) {
     };
 
     if let Err(err) = run_bootstrap_view(&view, &deps) {
+        let (status, detail) = match dogpaddle_core::types::strip_repr_conflict(&err) {
+            Some(reason) => (ViewStatus::Invalid, reason),
+            None => (ViewStatus::Error, err.as_str()),
+        };
         pgrx::warning!(
-            "dogpaddle[bootstrap={}]: cold-start failed (marking status='error'): {err}",
-            view.view_name
+            "dogpaddle[bootstrap={}]: cold-start failed (marking status='{}'): {detail}",
+            view.view_name,
+            status.as_str()
         );
-        let _ =
-            SupervisorCatalog::set_view_status(&catalog, view.view_id, ViewStatus::Error, Some(&err));
+        // Best-effort status persistence right before one-shot bootstrap worker exits.
+        let _ = SupervisorCatalog::set_view_status(&catalog, view.view_id, status, Some(detail));
     }
 }

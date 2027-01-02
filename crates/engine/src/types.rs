@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 
 use dbsp::dynamic::OrdRepr;
 use dogpaddle_core::types::{
-    PgNumeric, Row, RowPatch, Value, cmp_archived_patch, cmp_archived_row, cmp_archived_value,
+    PgNumeric, Row, RowPatch, SqlKey, SqlKeyRow, Value, cmp_archived_patch, cmp_archived_row,
+    cmp_archived_sql_key, cmp_archived_sql_key_row, cmp_archived_value,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
@@ -122,5 +123,57 @@ pub struct DbspPatch(pub RowPatch);
 impl OrdRepr<DbspPatch> for ArchivedDbspPatch {
     fn ord_cmp(&self, other: &DbspPatch) -> Ordering {
         cmp_archived_patch(&self.0, &other.0)
+    }
+}
+
+/// DBSP-compatible wrapper around one-way [`SqlKey`].
+#[repr(transparent)]
+#[derive(
+    Clone,
+    Default,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    SizeOf,
+    Archive,
+    Serialize,
+    Deserialize,
+    feldera_macros::IsNone,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+pub struct DbspKey(pub SqlKey);
+
+impl OrdRepr<DbspKey> for ArchivedDbspKey {
+    fn ord_cmp(&self, other: &DbspKey) -> Ordering {
+        cmp_archived_sql_key(&self.0, &other.0)
+    }
+}
+
+/// DBSP-compatible wrapper around one-way [`SqlKeyRow`].
+#[repr(transparent)]
+#[derive(
+    Clone,
+    Default,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    SizeOf,
+    Archive,
+    Serialize,
+    Deserialize,
+    feldera_macros::IsNone,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+pub struct DbspKeyRow(pub SqlKeyRow);
+
+impl OrdRepr<DbspKeyRow> for ArchivedDbspKeyRow {
+    fn ord_cmp(&self, other: &DbspKeyRow) -> Ordering {
+        cmp_archived_sql_key_row(&self.0, &other.0)
     }
 }

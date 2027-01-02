@@ -126,12 +126,17 @@ fn run_commit_stream(
     evt_tx: &Sender<EngineEvent>,
     always_trim: bool,
 ) -> bool {
+    handles.clear_conflict();
     if let Err(err) = dbsp_handle.transaction() {
         return evt_tx
             .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
             .is_ok();
     }
-    let (ok, emitted) = send_output_stream(handles.take_output_snapshot(), chunk_mode, evt_tx);
+    let snapshot = handles.take_output_snapshot();
+    if let Some(conflict) = handles.take_conflict() {
+        return evt_tx.send(EngineEvent::Error(conflict)).is_ok();
+    }
+    let (ok, emitted) = send_output_stream(snapshot, chunk_mode, evt_tx);
     if !ok {
         return false;
     }
@@ -183,6 +188,7 @@ pub(super) fn worker_main(
                     }
                     continue;
                 }
+                handles.clear_conflict();
                 if let Err(err) = dbsp_handle.transaction() {
                     if evt_tx
                         .send(EngineEvent::Error(format!("dbsp transaction error: {err}")))
@@ -193,7 +199,11 @@ pub(super) fn worker_main(
                     continue;
                 }
                 let deltas = handles.take_output_deltas();
-                if evt_tx.send(EngineEvent::StepOutput { deltas }).is_err() {
+                let evt = match handles.take_conflict() {
+                    Some(conflict) => EngineEvent::Error(conflict),
+                    None => EngineEvent::StepOutput { deltas },
+                };
+                if evt_tx.send(evt).is_err() {
                     break;
                 }
             }
@@ -218,10 +228,15 @@ pub(super) fn worker_main(
                 }
             }
             EngineCommand::CommitStep => {
+                handles.clear_conflict();
                 let evt = match dbsp_handle.transaction() {
-                    Ok(()) => EngineEvent::StepOutput {
-                        deltas: handles.take_output_deltas(),
-                    },
+                    Ok(()) => {
+                        let deltas = handles.take_output_deltas();
+                        match handles.take_conflict() {
+                            Some(conflict) => EngineEvent::Error(conflict),
+                            None => EngineEvent::StepOutput { deltas },
+                        }
+                    }
                     Err(err) => EngineEvent::Error(format!("dbsp transaction error: {err}")),
                 };
                 if evt_tx.send(evt).is_err() {
@@ -278,7 +293,7 @@ const MIN_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const FBUF_SLAB_BYTES_PER_CLASS: u64 = 512 * 1024;
-const CHECKPOINT_FORMAT_VERSION: u32 = 3;
+const CHECKPOINT_FORMAT_VERSION: u32 = 4;
 pub(super) const CP_FORMAT_FILE: &str = "dogpaddle_cp_format";
 
 fn write_cp_format_stamp(dir: &std::path::Path) -> Result<(), String> {

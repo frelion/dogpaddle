@@ -16,6 +16,7 @@ use size_of::SizeOf;
 use crate::types::DbspRow;
 
 use super::agg_state::{finalize_agg_slot, init_agg_slot, step_agg_slot};
+use super::repr::ConflictTracker;
 use super::topk::{TopKItem, index_partition_and_sort, insert_weighted_item};
 
 #[derive(
@@ -38,6 +39,25 @@ use super::topk::{TopKItem, index_partition_and_sort, insert_weighted_item};
 struct WindowPartitionAcc {
     items: Vec<(TopKItem, i64)>,
 }
+
+#[derive(
+    Clone,
+    Default,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    SizeOf,
+    Archive,
+    Serialize,
+    Deserialize,
+    feldera_macros::IsNone,
+    feldera_macros::OrdRepr,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+struct WindowOut(Vec<DbspRow>);
 
 #[derive(Clone, Default)]
 struct WindowPartitionSemigroup;
@@ -202,6 +222,7 @@ fn compute_window_agg(
     peer_end: &[usize],
     frame: WindowFrame,
     spec: &AggSpec,
+    conflict: &ConflictTracker,
 ) -> Vec<Value> {
     let n = rows.len();
     let inputs = precompute_agg_inputs(rows, spec);
@@ -214,7 +235,7 @@ fn compute_window_agg(
         for v in inputs.iter().flatten() {
             step_agg_slot(&mut slot, spec, v, 1);
         }
-        return vec![finalize_agg_slot(slot, spec); n];
+        return vec![finalize_agg_slot(slot, spec, conflict); n];
     }
 
     // O(N) fast path: running prefix (`UNBOUNDED PRECEDING` .. `CURRENT ROW`).
@@ -229,14 +250,14 @@ fn compute_window_agg(
                 if let Some(v) = &inputs[i] {
                     step_agg_slot(&mut slot, spec, v, 1);
                 }
-                out.push(finalize_agg_slot(slot.clone(), spec));
+                out.push(finalize_agg_slot(slot.clone(), spec, conflict));
                 i += 1;
             } else {
                 let end = peer_end[i];
                 for v in inputs[i..=end].iter().flatten() {
                     step_agg_slot(&mut slot, spec, v, 1);
                 }
-                let val = finalize_agg_slot(slot.clone(), spec);
+                let val = finalize_agg_slot(slot.clone(), spec, conflict);
                 out.resize(out.len() + (end - i + 1), val);
                 i = end + 1;
             }
@@ -253,7 +274,7 @@ fn compute_window_agg(
                 step_agg_slot(&mut slot, spec, v, 1);
             }
         }
-        out.push(finalize_agg_slot(slot, spec));
+        out.push(finalize_agg_slot(slot, spec, conflict));
     }
     out
 }
@@ -263,6 +284,7 @@ fn eval_partition(
     frame: WindowFrame,
     funcs: &[WindowFuncSpec],
     has_order: bool,
+    conflict: &ConflictTracker,
 ) -> Vec<DbspRow> {
     let mut rows: Vec<(&TopKItem, &Row)> = Vec::new();
     for (item, cnt) in items {
@@ -303,16 +325,12 @@ fn eval_partition(
                     })
                     .collect()
             }
-            WindowFuncSpec::Lag {
-                expr,
-                offset,
-                default,
-            } => compute_lag_lead(&rows, expr, offset.as_ref(), default.as_ref(), false),
-            WindowFuncSpec::Lead {
-                expr,
-                offset,
-                default,
-            } => compute_lag_lead(&rows, expr, offset.as_ref(), default.as_ref(), true),
+            WindowFuncSpec::Lag { expr, offset, default } => {
+                compute_lag_lead(&rows, expr, offset.as_ref(), default.as_ref(), false)
+            }
+            WindowFuncSpec::Lead { expr, offset, default } => {
+                compute_lag_lead(&rows, expr, offset.as_ref(), default.as_ref(), true)
+            }
             WindowFuncSpec::FirstValue { expr } => {
                 compute_first_last_value(&rows, &peer_start, &peer_end, frame, expr, false)
             }
@@ -320,7 +338,7 @@ fn eval_partition(
                 compute_first_last_value(&rows, &peer_start, &peer_end, frame, expr, true)
             }
             WindowFuncSpec::Agg(spec) => {
-                compute_window_agg(&rows, &peer_start, &peer_end, frame, spec)
+                compute_window_agg(&rows, &peer_start, &peer_end, frame, spec, conflict)
             }
         };
         cols.push(vals);
@@ -345,17 +363,21 @@ pub(super) fn build_window(
     order_by: &[SortKeySpec],
     frame: WindowFrame,
     funcs: &[WindowFuncSpec],
+    conflict: ConflictTracker,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     let has_order = !order_by.is_empty();
     let funcs_owned = funcs.to_vec();
     let indexed = index_partition_and_sort(stream, partition_by, order_by);
-    let fold = Fold::<TopKItem, WindowPartitionAcc, WindowPartitionSemigroup, _, _>::new(
+    let fold = Fold::<TopKItem, WindowPartitionAcc, WindowPartitionSemigroup, _, _>::with_output(
         WindowPartitionAcc { items: Vec::new() },
         move |acc: &mut WindowPartitionAcc, item: &TopKItem, weight: ZWeight| {
             insert_weighted_item(&mut acc.items, item.clone(), weight);
         },
+        move |acc: WindowPartitionAcc| {
+            WindowOut(eval_partition(&acc.items, frame, &funcs_owned, has_order, &conflict))
+        },
     );
     Ok(indexed
         .aggregate(fold)
-        .flat_map(move |(_k, acc)| eval_partition(&acc.items, frame, &funcs_owned, has_order)))
+        .flat_map(|(_k, out)| out.0.clone()))
 }

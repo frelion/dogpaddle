@@ -6,12 +6,12 @@ use dogpaddle_core::eval::eval_row;
 use dogpaddle_core::plan::{Expr, JoinKind};
 use dogpaddle_core::types::Value;
 
-use crate::types::DbspRow;
+use crate::types::{DbspKeyRow, DbspRow};
 
 fn unmatched_side(
     stream: &Stream<RootCircuit, OrdZSet<DbspRow>>,
-    indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>>,
-    other_indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>>,
+    indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, DbspRow>>,
+    other_indexed: &Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, DbspRow>>,
     keys: &[Expr],
     pad_arity: usize,
     pad_left: bool,
@@ -58,26 +58,26 @@ pub(super) fn build_join(
     }
 
     let lkeys_non_null = left_keys.to_vec();
-    let left_indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>> =
+    let left_indexed: Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, DbspRow>> =
         left_stream.flat_map_index(move |row| {
             let k = eval_row(&lkeys_non_null, &row.0)
                 .unwrap_or_else(|e| panic!("join left key eval error: {e}"));
             if k.0.iter().any(Value::is_null) {
                 None
             } else {
-                Some((DbspRow(k.canonicalize_keys()), row.clone()))
+                Some((DbspKeyRow(k.to_sql_key_row()), row.clone()))
             }
         });
 
     let rkeys = right_keys.to_vec();
-    let right_indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>> =
+    let right_indexed: Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, DbspRow>> =
         right_stream.flat_map_index(move |row| {
             let k = eval_row(&rkeys, &row.0)
                 .unwrap_or_else(|e| panic!("join right key eval error: {e}"));
             if k.0.iter().any(Value::is_null) {
                 None
             } else {
-                Some((DbspRow(k.canonicalize_keys()), row.clone()))
+                Some((DbspKeyRow(k.to_sql_key_row()), row.clone()))
             }
         });
 

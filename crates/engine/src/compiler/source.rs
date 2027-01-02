@@ -12,6 +12,8 @@ use dogpaddle_core::types::Row;
 
 use crate::types::{DbspPatch, DbspRow};
 
+use super::repr::ConflictTracker;
+
 /// Per-source DBSP input handle (either PK-indexed map or bag Z-set).
 pub enum SourceHandle {
     Map(MapHandle<DbspRow, DbspRow, DbspPatch>),
@@ -22,14 +24,24 @@ pub enum SourceHandle {
 pub struct DynamicCircuitHandles {
     sources: Vec<SourceHandle>,
     output: OutputHandle<SpineSnapshot<OrdZSet<DbspRow>>>,
+    conflict: ConflictTracker,
 }
 
 impl DynamicCircuitHandles {
     pub(crate) fn new(
         sources: Vec<SourceHandle>,
         output: OutputHandle<SpineSnapshot<OrdZSet<DbspRow>>>,
+        conflict: ConflictTracker,
     ) -> Self {
-        Self { sources, output }
+        Self { sources, output, conflict }
+    }
+
+    pub fn clear_conflict(&self) {
+        self.conflict.clear();
+    }
+
+    pub fn take_conflict(&self) -> Option<String> {
+        self.conflict.take()
     }
 
     /// Push a batch of `(source_id, SourceMutation)` updates into the DBSP inputs.

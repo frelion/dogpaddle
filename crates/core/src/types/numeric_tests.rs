@@ -50,7 +50,7 @@ fn numeric_storage_identity_vs_sql_value_equality() {
     assert_eq!(value_hash_of(&a), value_hash_of(&b));
     assert_ne!(a, b);
     assert_eq!(a.cmp(&b), Ordering::Less);
-    assert_eq!(a.canonical_key(), b.canonical_key());
+    assert_eq!(a.to_sql_key(), b.to_sql_key());
 
     let mut vals: Vec<PgNumeric> = [
         "100",

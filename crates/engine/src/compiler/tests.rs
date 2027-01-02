@@ -824,8 +824,8 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     assert_eq!(row1.get(2).to_pg_text().as_deref(), Some("1333333333333.333333"));
     dbsp.kill().unwrap();
 
-    // 2. GROUP BY coalesces 1.0 & 1.00, keeps max_dscale, retracts dscale cleanly,
-    //    and deduplicates COUNT/SUM/AVG(DISTINCT).
+    // 2. GROUP BY preserves single-representation dscale, allows single-row scale updates,
+    //    and reports a fail-closed conflict when distinct representations collide in a group.
     let agg_plan = LogicalPlan {
         plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src_spec(
@@ -895,35 +895,53 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     let mut mv = BTreeMap::new();
     handles
         .push_mutations(vec![
-            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0")]) }),
-            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.0000")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.00")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.00")]) }),
         ])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
+    assert!(handles.take_conflict().is_none());
     apply_deltas(&mut mv, handles.take_output_deltas());
     assert_eq!(mv.len(), 1);
     let r = mv.keys().next().unwrap();
-    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0000"));
+    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.00"));
     assert_eq!(r.get(1), &Value::Int64(2));
     assert_eq!(r.get(2), &Value::Int64(1));
-    assert_eq!(r.get(3).to_pg_text().as_deref(), Some("1.0000"));
+    assert_eq!(r.get(3).to_pg_text().as_deref(), Some("1.00"));
     assert_eq!(r.get(4).to_pg_text().as_deref(), Some("1.00000000000000000000"));
 
+    // Replacing both rows with a uniform new scale in one transaction succeeds without conflict.
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapUpdate { pk: Row::new(vec![Value::Int64(1)]), patch: RowPatch::new(vec![None, Some(num("1.0000"))]) }),
+            (0, SourceMutation::MapUpdate { pk: Row::new(vec![Value::Int64(2)]), patch: RowPatch::new(vec![None, Some(num("1.0000"))]) }),
+        ])
+        .unwrap();
+    handles.clear_conflict();
+    dbsp.transaction().unwrap();
+    assert!(handles.take_conflict().is_none());
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    assert_eq!(mv.keys().next().unwrap().get(0).to_pg_text().as_deref(), Some("1.0000"));
+
+    // Coexisting 1.0 and 1.0000 in the same group triggers a fail-closed conflict.
     handles
         .push_mutations(vec![(
             0,
-            SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) },
+            SourceMutation::MapUpdate { pk: Row::new(vec![Value::Int64(2)]), patch: RowPatch::new(vec![None, Some(num("1.0"))]) },
         )])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
-    apply_deltas(&mut mv, handles.take_output_deltas());
-    assert_eq!(mv.len(), 1);
-    let r = mv.keys().next().unwrap();
-    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0"));
-    assert_eq!(r.get(1), &Value::Int64(1));
+    assert!(
+        handles
+            .take_conflict()
+            .as_deref()
+            .is_some_and(|e| e.starts_with(dogpaddle_core::types::REPR_CONFLICT_PREFIX))
+    );
     dbsp.kill().unwrap();
 
-    // 3. DISTINCT deduplicates 1.0 and 1.0000, shrinks back to 1.0 on delete.
+    // 3. DISTINCT preserves exact scale for identical representations and rejects conflicts.
     let dist_plan = LogicalPlan {
         plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
         sources: vec![src_spec(
@@ -947,21 +965,30 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     let mut mv = BTreeMap::new();
     handles
         .push_mutations(vec![
-            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("1.0000")]) }),
             (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.0000")]) }),
         ])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
+    assert!(handles.take_conflict().is_none());
     apply_deltas(&mut mv, handles.take_output_deltas());
     assert_eq!(mv.len(), 1);
     assert_eq!(mv.keys().next().unwrap().get(0).to_pg_text().as_deref(), Some("1.0000"));
     handles
-        .push_mutations(vec![(0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) })])
+        .push_mutations(vec![(
+            0,
+            SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), num("1.0")]) },
+        )])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
-    apply_deltas(&mut mv, handles.take_output_deltas());
-    assert_eq!(mv.len(), 1);
-    assert_eq!(mv.keys().next().unwrap().get(0).to_pg_text().as_deref(), Some("1.0"));
+    assert!(
+        handles
+            .take_conflict()
+            .as_deref()
+            .is_some_and(|e| e.starts_with(dogpaddle_core::types::REPR_CONFLICT_PREFIX))
+    );
     dbsp.kill().unwrap();
 
     // 4. JOIN matches 1.0 with 1.00 while preserving both payload dscales.
@@ -1006,6 +1033,72 @@ fn numeric_dscale_update_join_group_distinct_semantics() {
     let r = mv.keys().next().unwrap();
     assert_eq!(r.get(0).to_pg_text().as_deref(), Some("1.0"));
     assert_eq!(r.get(1).to_pg_text().as_deref(), Some("1.000"));
+    dbsp.kill().unwrap();
+}
+
+#[test]
+fn numeric_extrema_tie_and_count_distinct_semantics() {
+    let num = |s: &str| Value::Numeric(PgNumeric::parse(s).unwrap());
+    let src_spec = |source_id: usize, table: &str, cols: Vec<(&str, PgType)>| SourceTableSpec {
+        source_id,
+        schema: "public".into(),
+        table: table.into(),
+        columns: cols
+            .into_iter()
+            .map(|(n, ty)| ColumnSpec { name: n.into(), pg_type: ty })
+            .collect(),
+        pk_col_indices: Some(vec![0]),
+        non_null_col_indices: Vec::new(),
+    };
+    let min_plan = LogicalPlan {
+        plan_version: dogpaddle_core::plan::CURRENT_PLAN_VERSION,
+        sources: vec![src_spec(0, "t_min", vec![("id", PgType::Int8), ("v", PgType::Numeric)])],
+        output_columns: vec![
+            ColumnSpec { name: "mn".into(), pg_type: PgType::Numeric },
+            ColumnSpec { name: "cd".into(), pg_type: PgType::Int8 },
+        ],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan { source_id: 0 }),
+            group_by: vec![],
+            aggs: vec![
+                AggSpec { func: AggFunc::Min, arg: Some(Expr::Column(1)), input_type: Some(PgType::Numeric), output_type: PgType::Numeric, distinct: false, filter: None },
+                AggSpec { func: AggFunc::Count, arg: Some(Expr::Column(1)), input_type: Some(PgType::Numeric), output_type: PgType::Int8, distinct: true, filter: None },
+            ],
+            output_exprs: vec![Expr::Column(0), Expr::Column(1)],
+            having: None,
+        },
+    };
+    let (mut dbsp, mut handles) =
+        Runtime::init_circuit(CircuitConfig::with_workers(1), move |c| {
+            Ok(build_dynamic_circuit(c, &min_plan).unwrap())
+        })
+        .unwrap();
+    let mut mv = BTreeMap::new();
+    handles
+        .push_mutations(vec![
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), num("0.50")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), num("1.0")]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), num("1.00")]) }),
+        ])
+        .unwrap();
+    handles.clear_conflict();
+    dbsp.transaction().unwrap();
+    assert!(handles.take_conflict().is_none());
+    apply_deltas(&mut mv, handles.take_output_deltas());
+    let r = mv.keys().next().unwrap();
+    assert_eq!(r.get(0).to_pg_text().as_deref(), Some("0.50"));
+    assert_eq!(r.get(1), &Value::Int64(2));
+    handles
+        .push_mutations(vec![(0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(1)]) })])
+        .unwrap();
+    handles.clear_conflict();
+    dbsp.transaction().unwrap();
+    assert!(
+        handles
+            .take_conflict()
+            .as_deref()
+            .is_some_and(|e| e.starts_with(dogpaddle_core::types::REPR_CONFLICT_PREFIX))
+    );
     dbsp.kill().unwrap();
 }
 
@@ -1392,27 +1485,33 @@ fn jsonb_grouping_join_and_scale_semantics() {
     let mut mv = BTreeMap::new();
     handles
         .push_mutations(vec![
-            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), jb(r#"{"n": 1.0}"#)]) }),
-            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), jb(r#"{"n": 1.00}"#)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(1)]), row: Row::new(vec![Value::Int64(1), jb(r#"{"amount": 100000000000000000.00}"#)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(2)]), row: Row::new(vec![Value::Int64(2), jb(r#"{"amount": 100000000000000000.00}"#)]) }),
             (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(3)]), row: Row::new(vec![Value::Int64(3), jb(r#"{"n": 2}"#)]) }),
         ])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
+    assert!(handles.take_conflict().is_none());
     apply_deltas(&mut mv, handles.take_output_deltas());
     assert_eq!(mv.len(), 2);
-    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 1}"#), Value::Int64(2)])), Some(&1));
+    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"amount": 100000000000000000.00}"#), Value::Int64(2)])), Some(&1));
     assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 2}"#), Value::Int64(1)])), Some(&1));
 
+    // Inserting a numerically equal JSONB with a different embedded scale fails closed.
     handles
         .push_mutations(vec![
-            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(1)]) }),
-            (0, SourceMutation::MapDelete { pk: Row::new(vec![Value::Int64(2)]) }),
+            (0, SourceMutation::MapInsert { pk: Row::new(vec![Value::Int64(4)]), row: Row::new(vec![Value::Int64(4), jb(r#"{"amount": 100000000000000000}"#)]) }),
         ])
         .unwrap();
+    handles.clear_conflict();
     dbsp.transaction().unwrap();
-    apply_deltas(&mut mv, handles.take_output_deltas());
-    assert_eq!(mv.len(), 1);
-    assert_eq!(mv.get(&Row::new(vec![jb(r#"{"n": 2}"#), Value::Int64(1)])), Some(&1));
+    assert!(
+        handles
+            .take_conflict()
+            .as_deref()
+            .is_some_and(|e| e.starts_with(dogpaddle_core::types::REPR_CONFLICT_PREFIX))
+    );
     dbsp.kill().unwrap();
 }
 

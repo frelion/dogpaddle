@@ -19,11 +19,11 @@ fn surrogate_pair_and_nul_rejection() {
 }
 
 #[test]
-fn numeric_precision_and_canonical_key() {
+fn numeric_precision_and_sql_key() {
     let a = PgJsonb::parse(r#"{"n": 1.0, "big": 123456789012345678901234567890.00}"#).unwrap();
     let b = PgJsonb::parse(r#"{"big": 123456789012345678901234567890, "n": 1.00}"#).unwrap();
     assert_ne!(a, b);
-    assert_eq!(a.canonical_key(), b.canonical_key());
+    assert_eq!(a.to_sql_key(), b.to_sql_key());
     assert_eq!(a.cmp_pg(&b), Ordering::Equal);
 }
 

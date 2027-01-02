@@ -70,7 +70,7 @@ impl<'de> serde::Deserialize<'de> for PgNumeric {
     }
 }
 
-fn cmp_canonical(
+pub(super) fn cmp_canonical(
     a_sign: i8,
     a_msb: i32,
     a_digits: &[u8],
@@ -198,7 +198,7 @@ impl PgNumeric {
         }
     }
 
-    pub fn canonical_key(&self) -> Self {
+    pub(super) fn strip_trailing_scale(&self) -> Self {
         Self {
             sign: self.sign,
             msb_exp: self.msb_exp,

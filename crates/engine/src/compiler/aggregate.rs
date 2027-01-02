@@ -5,12 +5,12 @@ use dbsp::utils::Tup2;
 use dbsp::{Circuit, OrdIndexedZSet, OrdZSet, RootCircuit, Stream, ZWeight};
 use dogpaddle_core::eval::{eval_expr, eval_predicate, eval_row};
 use dogpaddle_core::plan::{AggSpec, Expr};
-use dogpaddle_core::types::{Row, Value};
+use dogpaddle_core::types::{Row, SqlKeyRow, Value};
 
-use crate::types::DbspRow;
+use crate::types::{DbspKeyRow, DbspRow};
 
 use super::agg_state::{AggInput, AggOutput, GroupAggSemigroup, GroupAggState};
-use super::setop::MaxDscales;
+use super::repr::{ConflictTracker, RowReprSlot};
 
 pub(super) fn build_aggregate(
     circuit: &mut RootCircuit,
@@ -19,6 +19,7 @@ pub(super) fn build_aggregate(
     aggs: &[AggSpec],
     output_exprs: &[Expr],
     having: Option<&Expr>,
+    conflict: ConflictTracker,
 ) -> Result<Stream<RootCircuit, OrdZSet<DbspRow>>, String> {
     let gb_exprs = group_by.to_vec();
     let agg_specs_in: Vec<(Option<Expr>, Option<Expr>)> = aggs
@@ -27,7 +28,7 @@ pub(super) fn build_aggregate(
         .collect();
     let has_any_filter = aggs.iter().any(|a| a.filter.is_some());
 
-    let indexed: Stream<RootCircuit, OrdIndexedZSet<DbspRow, AggInput>> =
+    let indexed: Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, AggInput>> =
         stream.map_index(move |row| {
             let raw_gk = eval_row(&gb_exprs, &row.0)
                 .unwrap_or_else(|e| panic!("group by eval error: {e}"));
@@ -58,36 +59,37 @@ pub(super) fn build_aggregate(
                     None => args.push(Value::Null),
                 }
             }
+            let key = DbspKeyRow(raw_gk.to_sql_key_row());
             let input = AggInput {
-                key_dscales: MaxDscales(raw_gk.extract_numeric_dscales()),
+                key_repr: RowReprSlot::Unique(DbspRow(raw_gk)),
                 filter_mask,
                 args: DbspRow::new(args),
             };
-            (DbspRow(raw_gk.canonicalize_keys()), input)
+            (key, input)
         });
 
     let init_state = GroupAggState::empty(aggs);
     let specs_step = aggs.to_vec();
     let specs_out = aggs.to_vec();
+    let conflict_out = conflict.clone();
 
     let fold = Fold::<AggInput, GroupAggState, GroupAggSemigroup, _, _>::with_output(
         init_state,
         move |acc: &mut GroupAggState, input: &AggInput, weight: ZWeight| {
             acc.step(&specs_step, input, weight);
         },
-        move |acc: GroupAggState| acc.finalize(&specs_out),
+        move |acc: GroupAggState| acc.finalize(&specs_out, &conflict_out),
     );
 
-    let aggregated: Stream<RootCircuit, OrdIndexedZSet<DbspRow, AggOutput>> =
+    let aggregated: Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, AggOutput>> =
         indexed.aggregate(fold);
 
     let out_exprs_non_empty = output_exprs.to_vec();
     let having_pred = having.cloned();
     let non_empty_rows: Stream<RootCircuit, OrdZSet<DbspRow>> =
-        aggregated.flat_map(move |(gk, agg_out)| {
-            let restored_gk = gk.0.restore_numeric_dscales(&agg_out.key_dscales.0);
-            let mut synth = Vec::with_capacity(restored_gk.len() + agg_out.vals.0.len());
-            synth.extend_from_slice(&restored_gk.0);
+        aggregated.flat_map(move |(_gk, agg_out)| {
+            let mut synth = Vec::with_capacity(agg_out.group_row.0.len() + agg_out.vals.0.len());
+            synth.extend_from_slice(&agg_out.group_row.0.0);
             synth.extend_from_slice(&agg_out.vals.0.0);
             let synth_row = Row::new(synth);
             if let Some(ref h) = having_pred
@@ -103,7 +105,10 @@ pub(super) fn build_aggregate(
         });
 
     if group_by.is_empty() {
-        let empty_agg_row = GroupAggState::empty(aggs).finalize(aggs).vals.0;
+        let empty_agg_row = GroupAggState::empty(aggs)
+            .finalize(aggs, &ConflictTracker::default())
+            .vals
+            .0;
         let emit_empty = match having {
             Some(h) => eval_predicate(h, &empty_agg_row)
                 .map_err(|e| format!("failed to evaluate empty global HAVING: {e}"))?,
@@ -117,11 +122,14 @@ pub(super) fn build_aggregate(
                 .map_err(|e| format!("failed to compute empty global aggregate row: {e}"))?,
         );
 
-        let unit_batch: OrdIndexedZSet<DbspRow, DbspRow> = OrdIndexedZSet::from_tuples(
+        let unit_batch: OrdIndexedZSet<DbspKeyRow, DbspRow> = OrdIndexedZSet::from_tuples(
             (),
-            vec![Tup2(Tup2(DbspRow::new(vec![]), DbspRow::new(vec![])), 1)],
+            vec![Tup2(
+                Tup2(DbspKeyRow(SqlKeyRow(vec![])), DbspRow::new(vec![])),
+                1,
+            )],
         );
-        let unit_stream: Stream<RootCircuit, OrdIndexedZSet<DbspRow, DbspRow>> =
+        let unit_stream: Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, DbspRow>> =
             circuit.add_source(IncrementalConstantGenerator::new(unit_batch));
 
         let empty_fallback: Stream<RootCircuit, OrdZSet<DbspRow>> = unit_stream

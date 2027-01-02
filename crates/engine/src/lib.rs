@@ -10,3 +10,7 @@ pub mod types;
 pub use compiler::{DynamicCircuitHandles, build_dynamic_circuit};
 pub use dogpaddle_core;
 pub use runtime::{DbspEngineFactory, EngineError, EngineHandle};
+
+#[cfg(test)]
+#[path = "dst_semantics_tests.rs"]
+mod dst_semantics;

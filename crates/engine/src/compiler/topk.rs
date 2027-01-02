@@ -9,11 +9,11 @@ use dbsp::operator::{Fold, IncrementalConstantGenerator};
 use dbsp::{Circuit, OrdIndexedZSet, OrdZSet, RootCircuit, Stream, ZWeight};
 use dogpaddle_core::eval::eval_expr;
 use dogpaddle_core::plan::{Expr, SortKeySpec};
-use dogpaddle_core::types::{ArchivedValue, Value, cmp_archived_value};
+use dogpaddle_core::types::{ArchivedSqlKey, SqlKey, cmp_archived_sql_key};
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
 
-use crate::types::DbspRow;
+use crate::types::{DbspKeyRow, DbspRow};
 
 fn compare_sort_flags(
     a_null: bool,
@@ -45,7 +45,7 @@ fn compare_sort_flags(
     }
 }
 
-/// Canonicalized single sort key carrying direction and NULL placement.
+/// One-way single sort key carrying direction and NULL placement.
 #[derive(
     Clone,
     Default,
@@ -60,7 +60,7 @@ fn compare_sort_flags(
     feldera_macros::IsNone,
 )]
 pub struct SortValue {
-    pub value: Value,
+    pub key: SqlKey,
     pub desc: bool,
     pub nulls_first: bool,
 }
@@ -68,11 +68,11 @@ pub struct SortValue {
 impl Ord for SortValue {
     fn cmp(&self, other: &Self) -> Ordering {
         compare_sort_flags(
-            self.value.is_null(),
-            other.value.is_null(),
+            self.key.is_null(),
+            other.key.is_null(),
             self.desc,
             self.nulls_first,
-            || self.value.cmp(&other.value),
+            || self.key.cmp(&other.key),
         )
     }
 }
@@ -85,7 +85,7 @@ impl PartialOrd for SortValue {
 
 impl PartialEq for ArchivedSortValue {
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value
+        self.key == other.key
             && self.desc == other.desc
             && self.nulls_first == other.nulls_first
     }
@@ -95,10 +95,10 @@ impl Eq for ArchivedSortValue {}
 
 impl Ord for ArchivedSortValue {
     fn cmp(&self, other: &Self) -> Ordering {
-        let a_null = matches!(self.value, ArchivedValue::Null);
-        let b_null = matches!(other.value, ArchivedValue::Null);
+        let a_null = matches!(self.key, ArchivedSqlKey::Null);
+        let b_null = matches!(other.key, ArchivedSqlKey::Null);
         compare_sort_flags(a_null, b_null, self.desc, self.nulls_first, || {
-            self.value.cmp(&other.value)
+            self.key.cmp(&other.key)
         })
     }
 }
@@ -111,10 +111,10 @@ impl PartialOrd for ArchivedSortValue {
 
 impl ArchivedSortValue {
     fn cmp_unarchived(&self, other: &SortValue) -> Ordering {
-        let a_null = matches!(self.value, ArchivedValue::Null);
-        let b_null = other.value.is_null();
+        let a_null = matches!(self.key, ArchivedSqlKey::Null);
+        let b_null = other.key.is_null();
         compare_sort_flags(a_null, b_null, self.desc, self.nulls_first, || {
-            cmp_archived_value(&self.value, &other.value)
+            cmp_archived_sql_key(&self.key, &other.key)
         })
     }
 }
@@ -293,7 +293,7 @@ fn slice_window(
         for _ in 0..emit {
             if emit_rank {
                 let mut cols = item.row.0.0.clone();
-                cols.push(Value::Int64(next_rank));
+                cols.push(dogpaddle_core::types::Value::Int64(next_rank));
                 next_rank += 1;
                 out.push(DbspRow::new(cols));
             } else {
@@ -309,7 +309,7 @@ pub(super) fn index_partition_and_sort(
     stream: Stream<RootCircuit, OrdZSet<DbspRow>>,
     partition_by: &[Expr],
     order_by: &[SortKeySpec],
-) -> Stream<RootCircuit, OrdIndexedZSet<DbspRow, TopKItem>> {
+) -> Stream<RootCircuit, OrdIndexedZSet<DbspKeyRow, TopKItem>> {
     let part_exprs = partition_by.to_vec();
     let specs = order_by.to_vec();
     stream.map_index(move |row| {
@@ -317,19 +317,22 @@ pub(super) fn index_partition_and_sort(
         for pe in &part_exprs {
             let pv = eval_expr(pe, &row.0)
                 .unwrap_or_else(|e| panic!("PARTITION BY eval error: {e}"));
-            pkeys.push(pv.canonicalize_key());
+            pkeys.push(pv.to_sql_key());
         }
         let mut keys = Vec::with_capacity(specs.len());
         for spec in &specs {
             let v = eval_expr(&spec.expr, &row.0)
                 .unwrap_or_else(|e| panic!("ORDER BY eval error: {e}"));
             keys.push(SortValue {
-                value: v.canonicalize_key(),
+                key: v.to_sql_key(),
                 desc: spec.desc,
                 nulls_first: spec.nulls_first,
             });
         }
-        (DbspRow::new(pkeys), TopKItem { keys, row: row.clone() })
+        (
+            DbspKeyRow(dogpaddle_core::types::SqlKeyRow(pkeys)),
+            TopKItem { keys, row: row.clone() },
+        )
     })
 }
 
@@ -380,13 +383,13 @@ pub(super) fn build_topk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dogpaddle_core::types::PgNumeric;
+    use dogpaddle_core::types::{PgNumeric, Value};
 
     #[test]
     fn topk_item_archived_ordering_matches_unarchived() {
         let mk = |v: Value, desc: bool, nulls_first: bool, id: i64| TopKItem {
             keys: vec![SortValue {
-                value: v.canonicalize_key(),
+                key: v.to_sql_key(),
                 desc,
                 nulls_first,
             }],

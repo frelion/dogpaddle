@@ -286,13 +286,25 @@ where
                 true
             }
             Err(err) => {
-                deps.observer.warn(&format!(
-                    "dogpaddle[view={}]: fatal view error (marking status='error'): {err}",
-                    mv.view.view_name
-                ));
-                let _ = deps
-                    .catalog
-                    .set_view_status(view_id, ViewStatus::Error, Some(&err));
+                if let Some(reason) = crate::types::strip_repr_conflict(&err) {
+                    deps.observer.warn(&format!(
+                        "dogpaddle[view={}]: representation conflict detected, marking invalid: {reason}",
+                        mv.view.view_name
+                    ));
+                    // Status update failure is logged by catalog adapter; view is unmounted immediately.
+                    let _ = deps
+                        .catalog
+                        .set_view_status(view_id, ViewStatus::Invalid, Some(reason));
+                } else {
+                    deps.observer.warn(&format!(
+                        "dogpaddle[view={}]: fatal view error (marking status='error'): {err}",
+                        mv.view.view_name
+                    ));
+                    // Status update failure cannot recover an already-faulted engine; unmount proceeds.
+                    let _ = deps
+                        .catalog
+                        .set_view_status(view_id, ViewStatus::Error, Some(&err));
+                }
                 true
             }
         };

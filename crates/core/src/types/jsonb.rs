@@ -4,7 +4,7 @@
 //! UTF-8 text (object keys sorted by `(len, bytes)` with duplicates resolved
 //! last-wins; numbers formatted with exact `PgNumeric` display scale).
 //! SQL comparisons, `GROUP BY`, `DISTINCT`, and `JOIN` keys MUST use
-//! [`PgJsonb::cmp_pg`] / [`PgJsonb::canonical_key`] so `1.0` equals `1.00`.
+//! [`PgJsonb::cmp_pg`] / [`PgJsonb::to_sql_key`] so `1.0` equals `1.00`.
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -24,7 +24,7 @@ const MAX_JSONB_DEPTH: usize = 128;
 #[archive_attr(derive(Eq, PartialEq))]
 pub struct PgJsonb(String);
 
-fn cmp_jsonb_text_total(a: &str, b: &str) -> Ordering {
+pub(super) fn cmp_jsonb_text_total(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
@@ -47,13 +47,6 @@ impl PgJsonb {
     /// Parse back into the internal structured AST (guaranteed valid by invariant).
     pub(crate) fn to_val(&self) -> JsonbVal {
         JsonbVal::parse(&self.0).expect("PgJsonb invariant guarantees valid JSON")
-    }
-
-    /// Normalize all embedded numbers to canonical keys (`1.0` == `1.00`).
-    pub fn canonical_key(&self) -> Self {
-        let mut val = self.to_val();
-        val.canonicalize_numbers();
-        val.to_pg_jsonb()
     }
 
     /// Exact PostgreSQL 18 `compareJsonbContainers` B-tree ordering.
@@ -118,9 +111,9 @@ impl JsonbVal {
         PgJsonb(out)
     }
 
-    pub(crate) fn canonicalize_numbers(&mut self) {
+    pub(super) fn canonicalize_numbers(&mut self) {
         match self {
-            Self::Number(n) => *n = n.canonical_key(),
+            Self::Number(n) => *n = n.strip_trailing_scale(),
             Self::Array(elems) => elems.iter_mut().for_each(Self::canonicalize_numbers),
             Self::Object(pairs) => pairs.iter_mut().for_each(|(_, v)| v.canonicalize_numbers()),
             Self::Null | Self::Bool(_) | Self::String(_) => {}

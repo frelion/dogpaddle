@@ -1,20 +1,17 @@
 //! Semigroup accumulator state for DBSP `GROUP BY` and global aggregates.
 
-use std::cmp::Ordering;
-
-use dbsp::algebra::Semigroup;
 use dbsp::ZWeight;
-use dogpaddle_core::eval::cmp_non_null;
+use dbsp::algebra::Semigroup;
 use dogpaddle_core::plan::{AggFunc, AggSpec};
 use dogpaddle_core::types::{PgNumeric, PgType, Value};
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
 
-use crate::types::{DbspNumeric, DbspRow, DbspValue};
+use crate::types::{DbspKey, DbspNumeric, DbspRow, DbspValue};
 
-use super::setop::MaxDscales;
+use super::repr::{ConflictTracker, ExtremaState, RowReprSlot, ValReprSlot};
 
-/// Per-row input carried into DBSP `Fold`: canonical group-key `dscale`s plus aggregate args.
+/// Per-row input carried into DBSP `Fold`: original group-key row representation plus aggregate args.
 #[derive(
     Clone,
     Default,
@@ -33,12 +30,12 @@ use super::setop::MaxDscales;
 )]
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub(super) struct AggInput {
-    pub(super) key_dscales: MaxDscales,
+    pub(super) key_repr: RowReprSlot,
     pub(super) filter_mask: Vec<bool>,
     pub(super) args: DbspRow,
 }
 
-/// Finalized per-group output: restored max `dscale`s for group-key columns plus aggregate values.
+/// Finalized per-group output: resolved original group-key row plus aggregate values.
 #[derive(
     Clone,
     Default,
@@ -57,7 +54,7 @@ pub(super) struct AggInput {
 )]
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub(super) struct AggOutput {
-    pub(super) key_dscales: MaxDscales,
+    pub(super) group_row: DbspRow,
     pub(super) vals: DbspRow,
 }
 
@@ -80,14 +77,14 @@ pub(super) struct AggOutput {
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub(super) enum AggSlot {
     Count(i64),
-    CountDistinct(Vec<DbspValue>),
+    CountDistinct(Vec<DbspKey>),
     SumInt { sum: i64, seen: bool },
     SumNumeric { sum: DbspNumeric, non_null_cnt: i64 },
-    SumDistinct(Vec<DbspValue>),
-    Min(Option<DbspValue>),
-    Max(Option<DbspValue>),
+    SumDistinct(Vec<(DbspKey, ValReprSlot)>),
+    Min(ExtremaState),
+    Max(ExtremaState),
     Avg { sum: DbspNumeric, non_null_cnt: i64 },
-    AvgDistinct(Vec<DbspValue>),
+    AvgDistinct(Vec<(DbspKey, ValReprSlot)>),
     BoolAgg { true_cnt: i64, false_cnt: i64 },
 }
 
@@ -116,7 +113,7 @@ impl Default for AggSlot {
 )]
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub(super) struct GroupAggState {
-    pub(super) key_dscales: MaxDscales,
+    pub(super) key_repr: RowReprSlot,
     pub(super) slots: Vec<AggSlot>,
 }
 
@@ -125,71 +122,46 @@ pub(super) struct GroupAggSemigroup;
 
 impl Semigroup<GroupAggState> for GroupAggSemigroup {
     fn combine(left: &GroupAggState, right: &GroupAggState) -> GroupAggState {
-        let mut key_dscales = left.key_dscales.clone();
-        key_dscales.merge_in_place(&right.key_dscales.0);
+        let key_repr = left.key_repr.merge(&right.key_repr);
         let mut slots = Vec::with_capacity(left.slots.len());
         for (l, r) in left.slots.iter().zip(right.slots.iter()) {
             let merged = match (l, r) {
                 (AggSlot::Count(a), AggSlot::Count(b)) => AggSlot::Count(a + b),
                 (AggSlot::CountDistinct(a), AggSlot::CountDistinct(b)) => {
-                    AggSlot::CountDistinct(merge_sorted_unique(a, b))
+                    AggSlot::CountDistinct(merge_sorted_keys(a, b))
                 }
                 (
-                    AggSlot::SumInt {
-                        sum: sa,
-                        seen: seen_a,
-                    },
-                    AggSlot::SumInt {
-                        sum: sb,
-                        seen: seen_b,
-                    },
+                    AggSlot::SumInt { sum: sa, seen: seen_a },
+                    AggSlot::SumInt { sum: sb, seen: seen_b },
                 ) => AggSlot::SumInt {
                     sum: sa + sb,
                     seen: *seen_a || *seen_b,
                 },
                 (
-                    AggSlot::SumNumeric {
-                        sum: sa,
-                        non_null_cnt: ca,
-                    },
-                    AggSlot::SumNumeric {
-                        sum: sb,
-                        non_null_cnt: cb,
-                    },
+                    AggSlot::SumNumeric { sum: sa, non_null_cnt: ca },
+                    AggSlot::SumNumeric { sum: sb, non_null_cnt: cb },
                 ) => AggSlot::SumNumeric {
                     sum: DbspNumeric(sa.0.checked_add(&sb.0)),
                     non_null_cnt: ca + cb,
                 },
                 (AggSlot::SumDistinct(a), AggSlot::SumDistinct(b)) => {
-                    AggSlot::SumDistinct(merge_sorted_unique(a, b))
+                    AggSlot::SumDistinct(merge_sorted_distinct_repr(a, b))
                 }
-                (AggSlot::Min(a), AggSlot::Min(b)) => AggSlot::Min(merge_min(a, b)),
-                (AggSlot::Max(a), AggSlot::Max(b)) => AggSlot::Max(merge_max(a, b)),
+                (AggSlot::Min(a), AggSlot::Min(b)) => AggSlot::Min(a.merge(b, false)),
+                (AggSlot::Max(a), AggSlot::Max(b)) => AggSlot::Max(a.merge(b, true)),
                 (
-                    AggSlot::Avg {
-                        sum: sa,
-                        non_null_cnt: ca,
-                    },
-                    AggSlot::Avg {
-                        sum: sb,
-                        non_null_cnt: cb,
-                    },
+                    AggSlot::Avg { sum: sa, non_null_cnt: ca },
+                    AggSlot::Avg { sum: sb, non_null_cnt: cb },
                 ) => AggSlot::Avg {
                     sum: DbspNumeric(sa.0.checked_add(&sb.0)),
                     non_null_cnt: ca + cb,
                 },
                 (AggSlot::AvgDistinct(a), AggSlot::AvgDistinct(b)) => {
-                    AggSlot::AvgDistinct(merge_sorted_unique(a, b))
+                    AggSlot::AvgDistinct(merge_sorted_distinct_repr(a, b))
                 }
                 (
-                    AggSlot::BoolAgg {
-                        true_cnt: ta,
-                        false_cnt: fa,
-                    },
-                    AggSlot::BoolAgg {
-                        true_cnt: tb,
-                        false_cnt: fb,
-                    },
+                    AggSlot::BoolAgg { true_cnt: ta, false_cnt: fa },
+                    AggSlot::BoolAgg { true_cnt: tb, false_cnt: fb },
                 ) => AggSlot::BoolAgg {
                     true_cnt: ta + tb,
                     false_cnt: fa + fb,
@@ -198,7 +170,7 @@ impl Semigroup<GroupAggState> for GroupAggSemigroup {
             };
             slots.push(merged);
         }
-        GroupAggState { key_dscales, slots }
+        GroupAggState { key_repr, slots }
     }
 }
 
@@ -207,16 +179,13 @@ pub(super) fn init_agg_slot(spec: &AggSpec) -> AggSlot {
         (AggFunc::CountStar, _, _) | (AggFunc::Count, false, _) => AggSlot::Count(0),
         (AggFunc::Count, true, _) => AggSlot::CountDistinct(Vec::new()),
         (AggFunc::Sum, true, _) => AggSlot::SumDistinct(Vec::new()),
-        (AggFunc::Sum, false, PgType::Int8) => AggSlot::SumInt {
-            sum: 0,
-            seen: false,
-        },
+        (AggFunc::Sum, false, PgType::Int8) => AggSlot::SumInt { sum: 0, seen: false },
         (AggFunc::Sum, false, PgType::Numeric) => AggSlot::SumNumeric {
             sum: DbspNumeric(PgNumeric::zero()),
             non_null_cnt: 0,
         },
-        (AggFunc::Min, _, _) => AggSlot::Min(None),
-        (AggFunc::Max, _, _) => AggSlot::Max(None),
+        (AggFunc::Min, _, _) => AggSlot::Min(ExtremaState::Empty),
+        (AggFunc::Max, _, _) => AggSlot::Max(ExtremaState::Empty),
         (AggFunc::Avg, false, _) => AggSlot::Avg {
             sum: DbspNumeric(PgNumeric::zero()),
             non_null_cnt: 0,
@@ -235,11 +204,19 @@ pub(super) fn step_agg_slot(slot: &mut AggSlot, spec: &AggSpec, val: &Value, wei
         (AggSlot::Count(c), AggFunc::CountStar) => *c += weight,
         (AggSlot::Count(c), AggFunc::Count) if !val.is_null() => *c += weight,
         (AggSlot::Count(_), AggFunc::Count) => {}
-        (AggSlot::CountDistinct(set), AggFunc::Count)
-        | (AggSlot::SumDistinct(set), AggFunc::Sum)
+        (AggSlot::CountDistinct(set), AggFunc::Count) => {
+            if !val.is_null() {
+                insert_sorted_key(set, DbspKey(val.to_sql_key()));
+            }
+        }
+        (AggSlot::SumDistinct(set), AggFunc::Sum)
         | (AggSlot::AvgDistinct(set), AggFunc::Avg) => {
             if !val.is_null() {
-                insert_sorted_unique(set, DbspValue(val.clone()));
+                insert_sorted_distinct_repr(
+                    set,
+                    DbspKey(val.to_sql_key()),
+                    &ValReprSlot::Unique(DbspValue(val.clone())),
+                );
             }
         }
         (AggSlot::SumInt { sum, seen }, AggFunc::Sum) => {
@@ -258,12 +235,12 @@ pub(super) fn step_agg_slot(slot: &mut AggSlot, spec: &AggSpec, val: &Value, wei
         }
         (AggSlot::Min(cur), AggFunc::Min) => {
             if !val.is_null() {
-                *cur = merge_min(cur, &Some(DbspValue(val.clone())));
+                *cur = cur.merge(&ExtremaState::single(val.clone()), false);
             }
         }
         (AggSlot::Max(cur), AggFunc::Max) => {
             if !val.is_null() {
-                *cur = merge_max(cur, &Some(DbspValue(val.clone())));
+                *cur = cur.merge(&ExtremaState::single(val.clone()), true);
             }
         }
         (AggSlot::BoolAgg { true_cnt, false_cnt }, AggFunc::BoolOr | AggFunc::BoolAnd) => {
@@ -281,7 +258,7 @@ pub(super) fn step_agg_slot(slot: &mut AggSlot, spec: &AggSpec, val: &Value, wei
 impl GroupAggState {
     pub fn empty(specs: &[AggSpec]) -> Self {
         Self {
-            key_dscales: MaxDscales::default(),
+            key_repr: RowReprSlot::Empty,
             slots: specs.iter().map(init_agg_slot).collect(),
         }
     }
@@ -290,7 +267,7 @@ impl GroupAggState {
         if weight <= 0 {
             return;
         }
-        self.key_dscales.merge_in_place(&input.key_dscales.0);
+        self.key_repr.merge_in_place(&input.key_repr);
         for (idx, ((slot, spec), val)) in self
             .slots
             .iter_mut()
@@ -305,50 +282,51 @@ impl GroupAggState {
         }
     }
 
-    pub fn finalize(self, specs: &[AggSpec]) -> AggOutput {
+    pub fn finalize(self, specs: &[AggSpec], conflict: &ConflictTracker) -> AggOutput {
+        let group_row = self.key_repr.resolve(conflict, "GROUP BY");
         let mut out = Vec::with_capacity(self.slots.len());
         for (slot, spec) in self.slots.into_iter().zip(specs.iter()) {
-            out.push(finalize_agg_slot(slot, spec));
+            out.push(finalize_agg_slot(slot, spec, conflict));
         }
         AggOutput {
-            key_dscales: self.key_dscales,
+            group_row,
             vals: DbspRow::new(out),
         }
     }
 }
 
-pub(super) fn finalize_agg_slot(slot: AggSlot, spec: &AggSpec) -> Value {
+pub(super) fn finalize_agg_slot(
+    slot: AggSlot,
+    spec: &AggSpec,
+    conflict: &ConflictTracker,
+) -> Value {
     match slot {
         AggSlot::Count(c) => Value::Int64(c),
         AggSlot::CountDistinct(set) => Value::Int64(set.len() as i64),
-        AggSlot::SumInt { sum, seen } => {
-            if seen {
-                Value::Int64(sum)
-            } else {
-                Value::Null
-            }
-        }
+        AggSlot::SumInt { sum, seen } => if seen { Value::Int64(sum) } else { Value::Null },
         AggSlot::SumNumeric { sum, non_null_cnt } => {
-            if non_null_cnt == 0 {
-                Value::Null
-            } else {
-                Value::Numeric(sum.0)
-            }
+            if non_null_cnt == 0 { Value::Null } else { Value::Numeric(sum.0) }
         }
         AggSlot::SumDistinct(set) => {
             if set.is_empty() {
                 Value::Null
             } else if spec.output_type == PgType::Int8 {
-                Value::Int64(set.iter().map(|v| value_to_i64(&v.0)).sum())
+                Value::Int64(
+                    set.iter()
+                        .map(|(_, repr)| value_to_i64(&repr.resolve(conflict, "SUM(DISTINCT)").0))
+                        .sum(),
+                )
             } else {
                 let mut sum = PgNumeric::zero();
-                for v in &set {
+                for (_, repr) in &set {
+                    let v = repr.resolve(conflict, "SUM(DISTINCT)");
                     sum = sum.checked_add(&value_to_numeric(&v.0));
                 }
                 Value::Numeric(sum)
             }
         }
-        AggSlot::Min(v) | AggSlot::Max(v) => v.map(|dv| dv.0).unwrap_or(Value::Null),
+        AggSlot::Min(state) => state.resolve(conflict, "MIN"),
+        AggSlot::Max(state) => state.resolve(conflict, "MAX"),
         AggSlot::Avg { sum, non_null_cnt } => {
             if non_null_cnt == 0 {
                 Value::Null
@@ -365,7 +343,8 @@ pub(super) fn finalize_agg_slot(slot: AggSlot, spec: &AggSpec) -> Value {
                 Value::Null
             } else {
                 let mut sum = PgNumeric::zero();
-                for v in &set {
+                for (_, repr) in &set {
+                    let v = repr.resolve(conflict, "AVG(DISTINCT)");
                     sum = sum.checked_add(&value_to_numeric(&v.0));
                 }
                 Value::Numeric(
@@ -374,10 +353,7 @@ pub(super) fn finalize_agg_slot(slot: AggSlot, spec: &AggSpec) -> Value {
                 )
             }
         }
-        AggSlot::BoolAgg {
-            true_cnt,
-            false_cnt,
-        } => {
+        AggSlot::BoolAgg { true_cnt, false_cnt } => {
             if true_cnt == 0 && false_cnt == 0 {
                 Value::Null
             } else if spec.func == AggFunc::BoolOr {
@@ -408,63 +384,38 @@ fn value_to_numeric(v: &Value) -> PgNumeric {
     }
 }
 
-fn cmp_distinct_key(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Numeric(x), Value::Numeric(y)) => x.cmp_value(y),
-        (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp_pg(y),
-        _ => a.cmp(b),
+fn insert_sorted_key(vec: &mut Vec<DbspKey>, key: DbspKey) {
+    if let Err(pos) = vec.binary_search(&key) {
+        vec.insert(pos, key);
     }
 }
 
-fn insert_sorted_unique(vec: &mut Vec<DbspValue>, val: DbspValue) {
-    match vec.binary_search_by(|existing| cmp_distinct_key(&existing.0, &val.0)) {
-        Ok(pos) => {
-            if let (Value::Numeric(cur), Value::Numeric(incoming)) = (&mut vec[pos].0, &val.0)
-                && incoming.dscale() > cur.dscale()
-            {
-                *cur = cur.with_dscale(incoming.dscale());
-            }
-        }
-        Err(pos) => vec.insert(pos, val),
-    }
-}
-
-fn merge_sorted_unique(a: &[DbspValue], b: &[DbspValue]) -> Vec<DbspValue> {
+fn merge_sorted_keys(a: &[DbspKey], b: &[DbspKey]) -> Vec<DbspKey> {
     let mut out = a.to_vec();
-    for v in b {
-        insert_sorted_unique(&mut out, v.clone());
+    for k in b {
+        insert_sorted_key(&mut out, k.clone());
     }
     out
 }
 
-fn merge_min(a: &Option<DbspValue>, b: &Option<DbspValue>) -> Option<DbspValue> {
-    match (a, b) {
-        (None, x) | (x, None) => x.clone(),
-        (Some(va), Some(vb)) => {
-            let ord = cmp_non_null(&va.0, &vb.0)
-                .unwrap()
-                .then_with(|| va.0.cmp(&vb.0));
-            if ord == Ordering::Less {
-                Some(va.clone())
-            } else {
-                Some(vb.clone())
-            }
-        }
+fn insert_sorted_distinct_repr(
+    vec: &mut Vec<(DbspKey, ValReprSlot)>,
+    key: DbspKey,
+    repr: &ValReprSlot,
+) {
+    match vec.binary_search_by(|(existing, _)| existing.cmp(&key)) {
+        Ok(pos) => vec[pos].1.merge_in_place(repr),
+        Err(pos) => vec.insert(pos, (key, repr.clone())),
     }
 }
 
-fn merge_max(a: &Option<DbspValue>, b: &Option<DbspValue>) -> Option<DbspValue> {
-    match (a, b) {
-        (None, x) | (x, None) => x.clone(),
-        (Some(va), Some(vb)) => {
-            let ord = cmp_non_null(&va.0, &vb.0)
-                .unwrap()
-                .then_with(|| va.0.cmp(&vb.0));
-            if ord == Ordering::Greater {
-                Some(va.clone())
-            } else {
-                Some(vb.clone())
-            }
-        }
+fn merge_sorted_distinct_repr(
+    a: &[(DbspKey, ValReprSlot)],
+    b: &[(DbspKey, ValReprSlot)],
+) -> Vec<(DbspKey, ValReprSlot)> {
+    let mut out = a.to_vec();
+    for (k, repr) in b {
+        insert_sorted_distinct_repr(&mut out, k.clone(), repr);
     }
+    out
 }
