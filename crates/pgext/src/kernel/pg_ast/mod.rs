@@ -46,10 +46,11 @@ pub fn parse_and_extract_query(query_sql: &str) -> Result<PgQuery, String> {
     let c_sql =
         CString::new(trimmed).map_err(|_| "query SQL contains interior NUL byte".to_string())?;
 
-    PgTryBuilder::new(AssertUnwindSafe(|| {
+    let query_ptr = PgTryBuilder::new(AssertUnwindSafe(|| {
         // SAFETY: runs inside PG backend under `PgTryBuilder` with a valid
-        // NUL-terminated SQL string; raw pointers never escape this closure.
-        let query_ptr = unsafe {
+        // NUL-terminated SQL string; `query_ptr` stays in the current memory
+        // context and never escapes `parse_and_extract_query`.
+        unsafe {
             let raw_list =
                 pg_sys::raw_parser(c_sql.as_ptr(), pg_sys::RawParseMode::RAW_PARSE_DEFAULT);
             if extract::list_len(raw_list) != 1 {
@@ -77,10 +78,13 @@ pub fn parse_and_extract_query(query_sql: &str) -> Result<PgQuery, String> {
             if q.is_null() {
                 return Err("pg_analyze_and_rewrite_fixedparams returned null Query".to_string());
             }
-            q
-        };
-        extract::extract_query(query_ptr)
+            Ok(q)
+        }
     }))
     .catch_others(|err| Err(format!("SQL parse/analyze error: {err:?}")))
-    .execute()
+    .execute()?;
+
+    super::session::SessionContract::with_canonical_output_gucs(|| {
+        extract::extract_query(query_ptr)
+    })
 }

@@ -72,6 +72,10 @@ pub(super) fn init_bgw_worker(label: &str) -> Option<(String, LocalConnInfos)> {
     BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
     let pid = std::process::id() as i32;
     pgrx::log!("dogpaddle: {label} started (pid={pid}, database={dbname})");
+    if let Err(err) = crate::kernel::session::SessionContract::pin_bgw_spi() {
+        pgrx::warning!("dogpaddle[{label}]: failed to enforce session contract: {err}");
+        return None;
+    }
     match query_local_conninfos(&dbname) {
         Ok(info) => Some((dbname, info)),
         Err(err) => {

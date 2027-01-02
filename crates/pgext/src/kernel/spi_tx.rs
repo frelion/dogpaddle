@@ -171,8 +171,10 @@ pub fn query_local_conninfos(dbname: &str) -> Result<LocalConnInfos, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1");
 
-    let sql_conninfo = format!("host={host} port={port} dbname={dbname} user={user}");
-    let repl_conninfo = format!("{sql_conninfo} replication=database");
+    let base_sql_conninfo = format!("host={host} port={port} dbname={dbname} user={user}");
+    let sql_conninfo = super::session::SessionContract::decorate_conninfo(&base_sql_conninfo);
+    let repl_conninfo =
+        super::session::SessionContract::decorate_conninfo(&format!("{base_sql_conninfo} replication=database"));
     let shared_slot_name = if has_legacy_slot {
         dogpaddle_core::ports::SHARED_SLOT_NAME.to_string()
     } else {

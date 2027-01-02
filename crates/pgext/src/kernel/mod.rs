@@ -9,6 +9,7 @@ pub mod config;
 pub mod latch;
 pub mod pg_ast;
 pub mod repl;
+pub mod session;
 pub mod shmem;
 pub mod spi_tx;
 mod sql_ident;

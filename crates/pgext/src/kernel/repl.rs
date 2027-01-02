@@ -90,7 +90,7 @@ impl Drop for PqMemGuard {
 }
 
 impl PgConn {
-    pub fn connect(conninfo: &str) -> Result<Self, String> {
+    pub(super) fn connect(conninfo: &str) -> Result<Self, String> {
         let c_info =
             CString::new(conninfo).map_err(|_| "conninfo contains interior NUL byte".to_string())?;
         // SAFETY: `c_info` is a valid NUL-terminated string.
@@ -363,13 +363,13 @@ impl WalClientFactory for LibpqWalFactory {
     type Client = PgConn;
 
     fn connect(&self) -> Result<Self::Client, String> {
-        PgConn::connect(&self.repl_conninfo)
+        super::session::SessionContract::connect_repl(&self.repl_conninfo)
     }
 }
 
 impl SlotAdmin for LibpqWalFactory {
     fn drop_slot_if_exists(&self, slot_name: &str) -> Result<(), String> {
-        let conn = PgConn::connect(&self.repl_conninfo)?;
+        let conn = super::session::SessionContract::connect_repl(&self.repl_conninfo)?;
         conn.drop_slot_if_exists_impl(slot_name)
     }
 }
@@ -430,7 +430,7 @@ impl SnapshotScanner for LibpqSnapshotScanner {
         }
         let fetch_rows = chunk_size.max(1);
 
-        let conn = PgConn::connect(&self.sql_conninfo)?;
+        let conn = super::session::SessionContract::connect_sql(&self.sql_conninfo)?;
         conn.exec_ok("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
         conn.exec_ok(&format!("SET TRANSACTION SNAPSHOT '{snapshot_name}'"))?;
 

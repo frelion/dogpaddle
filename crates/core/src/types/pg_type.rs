@@ -141,30 +141,32 @@ impl PgType {
 }
 
 fn parse_pg_bytea_text(text: &str) -> Result<Vec<u8>, ValueError> {
-    if let Some(hex) = text.strip_prefix("\\x") {
-        if !hex.len().is_multiple_of(2) {
-            return Err(ValueError::InvalidValue {
-                ty: "bytea",
-                detail: "odd-length hex bytea".to_string(),
-            });
-        }
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        let bytes = hex.as_bytes();
-        for i in (0..bytes.len()).step_by(2) {
-            let hi = hex_nibble(bytes[i]).ok_or_else(|| ValueError::InvalidValue {
-                ty: "bytea",
-                detail: "invalid hex character".to_string(),
-            })?;
-            let lo = hex_nibble(bytes[i + 1]).ok_or_else(|| ValueError::InvalidValue {
-                ty: "bytea",
-                detail: "invalid hex character".to_string(),
-            })?;
-            out.push((hi << 4) | lo);
-        }
-        Ok(out)
-    } else {
-        Ok(text.as_bytes().to_vec())
+    let Some(hex) = text.strip_prefix("\\x") else {
+        return Err(ValueError::InvalidValue {
+            ty: "bytea",
+            detail: "expected hex-format bytea starting with \\x (session bytea_output must be hex)".to_string(),
+        });
+    };
+    if !hex.len().is_multiple_of(2) {
+        return Err(ValueError::InvalidValue {
+            ty: "bytea",
+            detail: "odd-length hex bytea".to_string(),
+        });
     }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i]).ok_or_else(|| ValueError::InvalidValue {
+            ty: "bytea",
+            detail: "invalid hex character".to_string(),
+        })?;
+        let lo = hex_nibble(bytes[i + 1]).ok_or_else(|| ValueError::InvalidValue {
+            ty: "bytea",
+            detail: "invalid hex character".to_string(),
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -173,5 +175,28 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytea_parse_requires_hex_prefix() {
+        assert_eq!(
+            PgType::Bytea.parse_text("\\x00ff").unwrap(),
+            Value::Bytea(vec![0x00, 0xff])
+        );
+        assert_eq!(PgType::Bytea.parse_text("\\x").unwrap(), Value::Bytea(vec![]));
+        for bad in ["\\000\\377", "abc", "\\\\", "00ff", "\\x0", "\\xzz"] {
+            assert!(
+                matches!(
+                    PgType::Bytea.parse_text(bad),
+                    Err(ValueError::InvalidValue { ty: "bytea", .. })
+                ),
+                "expected bytea parse error for {bad:?}"
+            );
+        }
     }
 }
